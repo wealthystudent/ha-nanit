@@ -95,6 +95,9 @@ CONF_SHOW_CARE_LOG_NOTES = "show_care_log_notes"
 # starts importing by itself.
 CONF_CARE_LOG_STATISTICS = "care_log_statistics_enabled"
 
+# Browsers get the camera's own WebRTC stream instead of go2rtc's (off by default).
+CONF_NATIVE_WEBRTC = "native_webrtc"
+
 
 def is_read_only(entry: ConfigEntry) -> bool:
     """Return whether the entry is in read-only mode (no device control at all)."""
@@ -120,6 +123,11 @@ def is_care_log_statistics_enabled(entry: ConfigEntry) -> bool:
     Off unless switched on in the options, and only by a stored True.
     """
     return entry.options.get(CONF_CARE_LOG_STATISTICS, False) is True
+
+
+def is_native_webrtc(entry: ConfigEntry) -> bool:
+    """Return whether browsers get the camera's own WebRTC stream."""
+    return entry.options.get(CONF_NATIVE_WEBRTC, False) is True
 
 
 def uses_external_go2rtc(hass: HomeAssistant) -> bool:

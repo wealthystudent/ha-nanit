@@ -46,6 +46,8 @@ enum RequestType {
   PUT_TCP_REQUEST = 45;
   GET_STING_START = 46;
   GET_LOGS_URI = 47;
+  // 48 is PUT_SETUP_NETWORK_AP in the Nanit app (Wi-Fi setup). Never send it.
+  PUT_REBOOT = 49;
   PUT_WEBRTC_SERVICE_MESSAGE = 50;
 }
 
@@ -236,6 +238,12 @@ message GetSettings {
   optional bool all = 1;
 }
 
+// Restarts the camera (the app's Settings > Advanced > Reboot camera).
+// The app always sends force = true.
+message Reboot {
+  optional bool force = 1;
+}
+
 // Signaling for the camera's own WebRTC stream (PUT_WEBRTC_SERVICE_MESSAGE).
 // Field numbers from the Nanit app's protobuf adapters. Mute (4) and stream
 // controls (5) are left out until something uses them.
@@ -294,6 +302,7 @@ message Request {
   optional Playback playback = 16;
   optional GetControl get_control = 17;
   optional GetLogs get_logs = 18;
+  optional Reboot reboot = 35;
   optional WebRtc webrtc = 36;
 }
 

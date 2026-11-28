@@ -1,15 +1,20 @@
-"""The hourly care log amounts behind the long-term statistics (pure, no recorder)."""
+"""The hourly care log amounts behind the long-term statistics, and how a read becomes them.
+
+Pure: no recorder. The amounts are worked out through the import's own
+read path (``read_stretch``), so its hour edges are tested with them.
+"""
 
 from __future__ import annotations
 
 import random
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from aionanit.models import CareLog
+from aionanit.models import CareLog, CareLogFetch
 from custom_components.nanit import care_log_hours, coordinator
 from custom_components.nanit.care_log_hours import (
     SERIES_UNITS,
@@ -19,11 +24,10 @@ from custom_components.nanit.care_log_hours import (
     SeriesUnit,
     entry_contribution,
     hour_start,
-    latest_by_uid,
     series_total,
-    sum_contributions,
     to_series_units,
 )
+from custom_components.nanit.care_log_import import read_pieces, read_stretch
 
 S = CareLogSeries
 # Synthetic: a Tuesday afternoon, long after every entry below.
@@ -42,11 +46,14 @@ def _hour(when: datetime) -> int:
     return int(when.replace(minute=0, second=0, microsecond=0).timestamp())
 
 
+EARLIEST = int(datetime(2014, 1, 1, tzinfo=UTC).timestamp())
+
+
 def hourly_amounts(logs: list[CareLog], *, now: datetime) -> HourlyAmounts:
-    """What every hour finished by ``now`` gained, one copy per entry."""
+    """What the import counts in every hour finished by ``now``, from one answer."""
     end = hour_start(now.timestamp())
-    contributions = (entry_contribution(log) for log in latest_by_uid(logs))
-    return sum_contributions(c for c in contributions if c is not None and c.hour < end)
+    fetch = CareLogFetch(logs=tuple(logs), start=EARLIEST, end=end, dropped=0)
+    return read_stretch([fetch], EARLIEST, end).amounts
 
 
 AT_9 = datetime(2026, 3, 10, 9, 10, tzinfo=UTC)
@@ -431,6 +438,70 @@ def test_hours_come_out_oldest_first() -> None:
     hours = list(hourly_amounts(logs, now=NOW).amounts)
     assert hours == sorted(hours)
     assert all(hour % 3600 == 0 for hour in hours)
+
+
+# ---------------------------------------------------------------------------
+# A read of a stretch: its pieces and its edges
+# ---------------------------------------------------------------------------
+
+END = _hour(AT_10)
+
+
+def _fetch(logs: list[CareLog], start: int, end: int, dropped: int = 0) -> CareLogFetch:
+    return CareLogFetch(logs=tuple(logs), start=start, end=end, dropped=dropped)
+
+
+def test_the_pieces_reach_the_end_itself_and_neighbours_share_one_second() -> None:
+    start = END - 200 * 24 * 3600
+    pieces = read_pieces(start, END)
+    assert pieces[0][0] == start
+    assert pieces[-1][1] == END
+    assert all(high - low <= 90 * 24 * 3600 for low, high in pieces)
+    assert all(left[1] == right[0] for left, right in pairwise(pieces))
+    assert read_pieces(END - 3600, END) == [(END - 3600, END)]
+
+
+def test_an_entry_in_the_last_fraction_of_a_second_counts_and_one_at_the_end_does_not() -> None:
+    logs = [
+        CareLog(uid="d1", log_type="diaper_change", timestamp=END - 0.5, baby_uid="b"),
+        CareLog(uid="d2", log_type="diaper_change", timestamp=float(END), baby_uid="b"),
+    ]
+    read = read_stretch([_fetch(logs, END - 3600, END)], END - 3600, END)
+    assert read.amounts.amounts == {END - 3600: {S.DIAPER_CHANGES: 1}}
+    # The one at the end is inside what was asked: it does not spoil the read.
+    assert read.confirmable is True
+
+
+def test_a_copy_outside_the_stretch_never_displaces_one_inside() -> None:
+    """The same entry at 9:10 and, later dated, at the end: the stretch keeps 9:10."""
+    logs = [
+        _log("d1", "diaper_change", AT_9),
+        CareLog(uid="d1", log_type="diaper_change", timestamp=float(END), baby_uid="b"),
+    ]
+    read = read_stretch([_fetch(logs, _hour(AT_9), END)], _hour(AT_9), END)
+    assert read.amounts.amounts == {_hour(AT_9): {S.DIAPER_CHANGES: 1}}
+
+
+@pytest.mark.parametrize(
+    ("problem", "confirmable"),
+    [
+        ("none", True),
+        ("unreadable_row", False),
+        ("counted_entry_outside_its_piece", False),
+        ("earlier_sleep_session", True),
+    ],
+)
+def test_what_a_read_can_confirm(problem: str, confirmable: bool) -> None:
+    logs = [_log("d1", "diaper_change", AT_9)]
+    if problem == "counted_entry_outside_its_piece":
+        logs.append(_log("old", "bottle_feed", AT_9 - timedelta(days=2), feed_amount_ml=30.0))
+    if problem == "earlier_sleep_session":
+        logs.append(_log("s1", "sleep", AT_9 - timedelta(hours=10), duration_s=36000.0))
+    fetch = _fetch(logs, _hour(AT_9), END, dropped=1 if problem == "unreadable_row" else 0)
+    read = read_stretch([fetch], _hour(AT_9), END)
+    assert read.confirmable is confirmable
+    # What is outside is never counted, whatever it is.
+    assert read.amounts.amounts == {_hour(AT_9): {S.DIAPER_CHANGES: 1}}
 
 
 # ---------------------------------------------------------------------------

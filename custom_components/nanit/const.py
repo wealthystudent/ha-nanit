@@ -87,6 +87,12 @@ CONF_STREAM_STILLS = "stream_stills"
 # who logged it. Not stored until the user changes it, and off until then.
 CONF_SHOW_CARE_LOG_NOTES = "show_care_log_notes"
 
+# Whether care log totals are imported into long-term statistics. Off unless
+# switched on in the options. A new key: earlier test builds of this feature
+# stored "import_care_log_statistics": true, which nothing reads, so no entry
+# starts importing by itself.
+CONF_CARE_LOG_STATISTICS = "care_log_statistics_enabled"
+
 
 def is_read_only(entry: ConfigEntry) -> bool:
     """Return whether the entry is in read-only mode (no device control at all)."""
@@ -104,6 +110,14 @@ def is_show_care_log_notes(entry: ConfigEntry) -> bool:
     Off unless switched on in the options.
     """
     return entry.options.get(CONF_SHOW_CARE_LOG_NOTES, False) is True
+
+
+def is_care_log_statistics_enabled(entry: ConfigEntry) -> bool:
+    """Return whether care log totals are imported into long-term statistics.
+
+    Off unless switched on in the options, and only by a stored True.
+    """
+    return entry.options.get(CONF_CARE_LOG_STATISTICS, False) is True
 
 
 def uses_external_go2rtc(hass: HomeAssistant) -> bool:

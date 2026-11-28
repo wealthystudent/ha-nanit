@@ -173,5 +173,9 @@ def test_webrtc_stall_is_judged_on_decoded_frames() -> None:
 
     assert "if (this._videoProgressed(video))" in card
     assert "getVideoPlaybackQuality().totalVideoFrames" in card
+    assert "if (framesMoved || frames > 0) this._frameCountMoves = true;" in card
     assert "return this._frameCountMoves ? framesMoved : timeMoved;" in card
+    assert "document.hidden" in card
+    # The bundle is the build of this source: the frame count and the hidden-tab check.
     assert "totalVideoFrames" in bundle
+    assert bundle.count("document.hidden") >= 2

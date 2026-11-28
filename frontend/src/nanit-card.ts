@@ -221,12 +221,16 @@ export class NanitCard extends LitElement {
   // clock: it keeps advancing, with readyState 4, after media stops arriving
   // (Chromium 158, with and without an audio track). Its decoded-frame count
   // does stop, so once that count has been seen to move on this mount it is
-  // the progress signal. HLS, and a browser that doesn't count, keep using
-  // currentTime.
+  // the progress signal. HLS, a browser that doesn't count, and a hidden tab
+  // (which a browser may stop decoding for) keep using currentTime.
   private _videoProgressed(video: HTMLVideoElement): boolean {
     const timeMoved = video.currentTime > this._lastVideoTime + STREAM_PROGRESS_EPSILON;
     if (timeMoved) this._lastVideoTime = video.currentTime;
-    if (!video.srcObject || typeof video.getVideoPlaybackQuality !== "function") {
+    if (
+      !video.srcObject ||
+      typeof video.getVideoPlaybackQuality !== "function" ||
+      document.hidden
+    ) {
       return timeMoved;
     }
     if (video !== this._frameVideo) {
@@ -238,7 +242,9 @@ export class NanitCard extends LitElement {
     const frames = video.getVideoPlaybackQuality().totalVideoFrames;
     const framesMoved = this._lastFrameCount >= 0 && frames > this._lastFrameCount;
     this._lastFrameCount = frames;
-    if (framesMoved) this._frameCountMoves = true;
+    // A count above 0 shows the browser counts, even if every frame so far
+    // arrived before the first read.
+    if (framesMoved || frames > 0) this._frameCountMoves = true;
     return this._frameCountMoves ? framesMoved : timeMoved;
   }
 
@@ -473,6 +479,7 @@ export class NanitCard extends LitElement {
     this._lastVideoTime = 0;
     this._lastFrameCount = -1;
     this._frameCountMoves = false;
+    this._frameVideo = undefined;
     this._sawProgress = false;
     this._stallStrikes = 0;
     this._startupStrikes = 0;
@@ -491,6 +498,7 @@ export class NanitCard extends LitElement {
     this._lastVideoTime = 0;
     this._lastFrameCount = -1;
     this._frameCountMoves = false;
+    this._frameVideo = undefined;
     this._sawProgress = false;
     this._stallStrikes = 0;
     this._startupStrikes = 0;

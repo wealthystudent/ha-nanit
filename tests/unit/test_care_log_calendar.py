@@ -2085,7 +2085,8 @@ def _labels(name: str) -> dict[str, dict[str, str]]:
 def test_the_labels_are_plain_text_and_the_same_in_both_files() -> None:
     labels = _labels("strings.json")
     assert _labels("en.json") == labels
-    assert {group: set(keys) for group, keys in labels.items()} == {
+    # The statistics' labels share the group; test_care_log_statistics pins them.
+    assert {group: set(keys) for group, keys in labels.items() if group != "statistic_name"} == {
         "event_title": {"diaper_change", "bottle_feed", "nursing", "pumping"},
         "event_detail": {"left_side", "right_side", "duration", "logged_at", "note", "logged_by"},
         "diaper_type": {"pee", "poo", "mixed", "dry"},

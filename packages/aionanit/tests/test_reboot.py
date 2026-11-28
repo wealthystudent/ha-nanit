@@ -46,6 +46,9 @@ class FakeCamera:
         self.ack: int | None = 200
         # The request type the answer carries; None echoes the request's.
         self.ack_type: int | None = None
+        self.ack_message = ""
+        # True sends an answer with no request type at all.
+        self.ack_untyped = False
         self.drop = False
         self.cam._transport = MagicMock()
         self.cam._transport.connected = True
@@ -61,14 +64,15 @@ class FakeCamera:
         if self.drop:
             loop.call_soon(self.cam._pending.cancel_all, NanitTransportError("Connection lost"))
         elif self.ack is not None:
-            frame = Message(
-                type=MessageType.RESPONSE,
-                response=Response(
-                    request_id=req.id,
-                    request_type=req.type if self.ack_type is None else self.ack_type,
-                    status_code=self.ack,
-                ),
-            ).SerializeToString()
+            response = Response(
+                request_id=req.id,
+                request_type=req.type if self.ack_type is None else self.ack_type,
+                status_code=self.ack,
+                status_message=self.ack_message,
+            )
+            if self.ack_untyped:
+                response.ClearField("request_type")
+            frame = Message(type=MessageType.RESPONSE, response=response).SerializePartialToString()
             loop.call_soon(self.cam._on_ws_message, frame)
 
     @property
@@ -178,11 +182,18 @@ async def test_cancel_while_sending_leaves_nothing_pending() -> None:
     assert fake.cam._pending.pending_count == 0
 
 
-async def test_another_apps_answer_with_our_id_is_not_ours() -> None:
+@pytest.mark.parametrize(
+    ("ack_type", "untyped"),
+    [(RequestType.PUT_STREAMING, False), (RequestType.GET_STATUS, False), (None, True)],
+)
+async def test_another_apps_answer_with_our_id_is_not_ours(
+    ack_type: int | None, untyped: bool
+) -> None:
     """The relay copies other apps' answers here, and ids are a small counter."""
     fake = FakeCamera()
     fake.ack = 403
-    fake.ack_type = RequestType.PUT_STREAMING
+    fake.ack_type = ack_type
+    fake.ack_untyped = untyped
 
     await fake.cam.async_reboot()
 
@@ -193,11 +204,13 @@ async def test_another_apps_answer_with_our_id_is_not_ours() -> None:
 async def test_refusal_raises() -> None:
     fake = FakeCamera()
     fake.ack = 403
+    fake.ack_message = "busy"
 
     with pytest.raises(NanitRebootRefused) as err:
         await fake.cam.async_reboot()
 
     assert err.value.status_code == 403
+    assert err.value.status_message == "busy"
     assert len(fake.sent) == 1
 
 

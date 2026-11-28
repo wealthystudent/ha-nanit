@@ -616,7 +616,14 @@ class NanitCamera:
             getattr(response, "status_message", ""),
         )
         if kind != RequestType.PUT_REBOOT:
-            # Another app's answer that shares our request id.
+            # Another app's answer that shares our request id, which the relay
+            # copies here. The camera's own answer then arrives unmatched.
+            _LOGGER.info(
+                "An answer of another type (%s) shared the restart's id, "
+                "so camera %s's own answer is unknown",
+                kind,
+                self._uid,
+            )
             return
         if isinstance(status, int) and status != 200:
             raise NanitRebootRefused(status, getattr(response, "status_message", ""))

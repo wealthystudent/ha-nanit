@@ -192,8 +192,10 @@ export class NanitCard extends LitElement {
     return false;
   }
 
-  private _hasWebRtcPlayer(streamEl: Element): boolean {
-    return streamEl.shadowRoot?.querySelector("ha-web-rtc-player") != null;
+  private _webRtcPlaying(streamEl: Element): boolean {
+    const player = streamEl.shadowRoot?.querySelector("ha-web-rtc-player:not(.hidden)");
+    const video = player?.shadowRoot?.querySelector("video") as HTMLVideoElement | null | undefined;
+    return video != null && video.readyState >= 2;
   }
 
   private _findStreamVideo(streamEl: Element): HTMLVideoElement | null {
@@ -294,11 +296,12 @@ export class NanitCard extends LitElement {
     const fellBack = this._lastRoute === "local" && route === "cloud";
     // The other way round the running stream has just been moved to the local
     // URL, which is publishing. A player on the old stream only notices once
-    // it stalls, so it is remounted now, picture or not. A WebRTC player is
-    // left alone: WebRTC is offered on the cloud route only as the camera's
-    // own stream, which never used Home Assistant's stream and keeps playing.
+    // it stalls, so it is remounted now, picture or not. A WebRTC player that
+    // is on screen and playing is left alone: on the cloud route that is the
+    // camera's own stream, which never used Home Assistant's stream. A failed
+    // one stays mounted but hidden next to HLS, which still needs the remount.
     const movedLocal =
-      this._lastRoute === "cloud" && route === "local" && !this._hasWebRtcPlayer(streamEl);
+      this._lastRoute === "cloud" && route === "local" && !this._webRtcPlaying(streamEl);
     if (route !== undefined) {
       if (route !== this._lastRoute) this._localHoldStartedAt = 0;
       this._lastRoute = route;

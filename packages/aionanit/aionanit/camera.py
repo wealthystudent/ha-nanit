@@ -17,7 +17,7 @@ from .exceptions import (
     NanitCameraUnavailable,
     NanitConnectionError,
     NanitError,
-    NanitRequestRefused,
+    NanitRebootRefused,
     NanitRequestTimeout,
     NanitTransportError,
     NanitWebRtcClosed,
@@ -566,7 +566,9 @@ class NanitCamera:
         restarting camera drops the socket, and a retry over the next
         connection would restart it again. So once the request has gone out,
         a lost or late answer is not an error. A refusal raises
-        ``NanitRequestRefused``, and a failed send ``NanitTransportError``.
+        ``NanitRebootRefused``, and a failed send ``NanitTransportError``.
+        The relay copies other apps' responses to this socket, so only an
+        answer of the restart's own type counts.
         """
         if self._stopped:
             raise NanitCameraUnavailable(f"Camera {self._uid} is stopped")
@@ -585,11 +587,14 @@ class NanitCamera:
         )
         try:
             response = await asyncio.wait_for(future, timeout=_DEFAULT_REQUEST_TIMEOUT)
-        except (NanitTransportError, TimeoutError) as err:
+        except NanitTransportError:
+            _LOGGER.info("Connection to camera %s dropped after the restart was sent", self._uid)
+            return
+        except TimeoutError:
             _LOGGER.info(
-                "Camera %s did not answer the restart (%s), it is probably restarting",
+                "No answer to the restart from camera %s within %.0f s",
                 self._uid,
-                type(err).__name__,
+                _DEFAULT_REQUEST_TIMEOUT,
             )
             return
         except asyncio.CancelledError:
@@ -602,8 +607,20 @@ class NanitCamera:
         finally:
             _ = self._pending.resolve(request_id, Response())
         status = getattr(response, "status_code", None)
+        kind = getattr(response, "request_type", None)
+        _LOGGER.debug(
+            "Answer to the restart from camera %s: type %s, status %s %s",
+            self._uid,
+            kind,
+            status,
+            getattr(response, "status_message", ""),
+        )
+        if kind != RequestType.PUT_REBOOT:
+            # Another app's answer that shares our request id.
+            return
         if isinstance(status, int) and status != 200:
-            raise NanitRequestRefused("PUT_REBOOT", status)
+            raise NanitRebootRefused(status, getattr(response, "status_message", ""))
+        _LOGGER.info("Camera %s accepted the restart", self._uid)
 
     async def async_get_stream_rtmps_url(self) -> str:
         """Build RTMPS URL with fresh token.

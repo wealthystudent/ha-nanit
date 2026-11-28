@@ -19,7 +19,7 @@ from pytest_homeassistant_custom_component.common import MockEntityPlatform
 
 from aionanit.exceptions import (
     NanitCameraUnavailable,
-    NanitRequestRefused,
+    NanitRebootRefused,
     NanitTransportError,
 )
 from aionanit.models import Baby
@@ -137,11 +137,10 @@ async def test_press_after_the_cooldown_restarts_again() -> None:
     ("error", "key"),
     [
         (NanitCameraUnavailable("not connected"), "restart_unavailable"),
-        (NanitRequestRefused("PUT_REBOOT", 403), "restart_refused"),
         (NanitTransportError("boom"), "restart_failed"),
     ],
 )
-async def test_failed_press_raises_and_does_not_start_the_cooldown(
+async def test_press_that_sent_nothing_raises_and_does_not_start_the_cooldown(
     error: Exception, key: str
 ) -> None:
     button, camera = _button()
@@ -154,6 +153,23 @@ async def test_failed_press_raises_and_does_not_start_the_cooldown(
     with patch(MONOTONIC, return_value=1001.0):
         await button.async_press()
     assert camera.async_reboot.await_count == 2
+
+
+async def test_a_refused_restart_still_starts_the_cooldown() -> None:
+    """The refusal comes after the restart went out, so a re-press is held off."""
+    button, camera = _button()
+    camera.async_reboot = AsyncMock(side_effect=NanitRebootRefused(403, "busy"))
+
+    with patch(MONOTONIC, return_value=1000.0), pytest.raises(HomeAssistantError) as err:
+        await button.async_press()
+    assert err.value.translation_key == "restart_refused"
+
+    camera.async_reboot = AsyncMock()
+    with patch(MONOTONIC, return_value=1010.0), pytest.raises(HomeAssistantError) as again:
+        await button.async_press()
+
+    assert again.value.translation_key == "restart_in_progress"
+    camera.async_reboot.assert_not_awaited()
 
 
 async def test_a_cancelled_press_still_starts_the_cooldown() -> None:

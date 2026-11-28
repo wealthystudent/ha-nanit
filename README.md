@@ -59,6 +59,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 👁️ Motion & sound detection
 - 💡 Night light switch
 - 🔌 Camera power switch
+- 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, and a calendar of the logged entries (see [Care Logs](#care-logs))
 
 **Sound & Light Machine** (works standalone or paired with a camera):
@@ -117,12 +118,22 @@ Each baby gets a read-only **Care log** calendar, on the camera's device (a baby
 
 With **Show notes and who logged each entry** on (it is off by default), each event's description also shows its note and "Logged by" the person's name and relation to the baby. Anyone who can read the calendar can see them, automations that use the calendar can copy them, and a voice assistant you expose the calendar to can receive them. On current Home Assistant versions a user needs read permission for the calendar; on 2025.12 any signed-in user can read calendar events. Home Assistant's debug logs and backups can hold copies of what an automation did with them. Home Assistant can also write a calendar answer, notes and names included, to its own log without any automation: with debug logging on for `homeassistant.components.websocket_api`, it logs every message it sends to an open calendar view, and when a browser can't keep up it logs an error that includes the last message waiting to be sent. Check the log before you share it. Even when this is off, the calendar shows care routines, times and amounts. Changing the choice reloads the integration and drops everything the calendar kept in memory.
 
+## Restarting the camera
+
+Each camera has a **Restart camera** button in its device's Configuration section. It sends the same restart as **Settings → Advanced → Reboot camera** in the Nanit app, so the camera goes offline for a minute or two.
+
+- A second press within two minutes is refused, so the camera isn't restarted again while it's coming back.
+- The press finishes once the restart has been sent. Home Assistant doesn't wait to see the camera come back.
+- It goes through Nanit's cloud connection, which Home Assistant always uses for the camera. The Nanit app only offers it while it's connected to the camera on your network.
+- The Nanit app only shows this option on second-generation cameras and later, so a first-generation camera may ignore or refuse it.
+- Don't put it on a schedule. The app sends it with its "force" flag set, which may also restart a camera in the middle of a firmware update.
+
 ## Read-only mode (optional)
 
 Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
 
 - You get the camera stream, temperature and humidity, motion and sound detection, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
-- There are no switches, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, change the night light or volume, or control a Sound & Light Machine.
+- There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
 

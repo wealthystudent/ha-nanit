@@ -15,7 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from aionanit import NanitCamera
 from aionanit.exceptions import (
     NanitCameraUnavailable,
-    NanitRequestRefused,
+    NanitRebootRefused,
     NanitTransportError,
 )
 
@@ -85,7 +85,9 @@ class NanitRestartButton(NanitEntity, ButtonEntity):
                 translation_domain=DOMAIN,
                 translation_key="restart_unavailable",
             ) from err
-        except NanitRequestRefused as err:
+        except NanitRebootRefused as err:
+            # It went out, so a re-press could restart a camera that did restart.
+            self._sent_at = time.monotonic()
             _LOGGER.warning("Camera %s refused the restart: %s", self._camera.uid, err)
             raise HomeAssistantError(
                 translation_domain=DOMAIN,

@@ -13,7 +13,7 @@ from aionanit.auth import TokenManager
 from aionanit.camera import NanitCamera
 from aionanit.exceptions import (
     NanitCameraUnavailable,
-    NanitRequestRefused,
+    NanitRebootRefused,
     NanitTransportError,
 )
 from aionanit.models import TransportKind
@@ -44,6 +44,8 @@ class FakeCamera:
         )
         self.raw: list[bytes] = []
         self.ack: int | None = 200
+        # The request type the answer carries; None echoes the request's.
+        self.ack_type: int | None = None
         self.drop = False
         self.cam._transport = MagicMock()
         self.cam._transport.connected = True
@@ -61,7 +63,11 @@ class FakeCamera:
         elif self.ack is not None:
             frame = Message(
                 type=MessageType.RESPONSE,
-                response=Response(request_id=req.id, request_type=req.type, status_code=self.ack),
+                response=Response(
+                    request_id=req.id,
+                    request_type=req.type if self.ack_type is None else self.ack_type,
+                    status_code=self.ack,
+                ),
             ).SerializeToString()
             loop.call_soon(self.cam._on_ws_message, frame)
 
@@ -103,7 +109,7 @@ async def test_any_status_but_200_is_a_refusal(status: int) -> None:
     fake = FakeCamera()
     fake.ack = status
 
-    with pytest.raises(NanitRequestRefused):
+    with pytest.raises(NanitRebootRefused):
         await fake.cam.async_reboot()
 
     assert len(fake.sent) == 1
@@ -172,14 +178,26 @@ async def test_cancel_while_sending_leaves_nothing_pending() -> None:
     assert fake.cam._pending.pending_count == 0
 
 
+async def test_another_apps_answer_with_our_id_is_not_ours() -> None:
+    """The relay copies other apps' answers here, and ids are a small counter."""
+    fake = FakeCamera()
+    fake.ack = 403
+    fake.ack_type = RequestType.PUT_STREAMING
+
+    await fake.cam.async_reboot()
+
+    assert len(fake.sent) == 1
+    assert fake.cam._pending.pending_count == 0
+
+
 async def test_refusal_raises() -> None:
     fake = FakeCamera()
     fake.ack = 403
 
-    with pytest.raises(NanitRequestRefused) as err:
+    with pytest.raises(NanitRebootRefused) as err:
         await fake.cam.async_reboot()
 
-    assert err.value.status == 403
+    assert err.value.status_code == 403
     assert len(fake.sent) == 1
 
 

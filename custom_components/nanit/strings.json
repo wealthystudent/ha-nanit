@@ -136,7 +136,7 @@
   },
   "exceptions": {
     "restart_in_progress": {
-      "message": "The camera was restarted less than two minutes ago. Wait for it to come back before restarting it again."
+      "message": "A restart was sent less than two minutes ago. Wait for the camera to come back before restarting it again."
     },
     "restart_unavailable": {
       "message": "The camera isn't connected right now, so it can't be restarted."

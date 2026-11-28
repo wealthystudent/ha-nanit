@@ -164,3 +164,14 @@ def test_bundled_card_contains_stream_liveness_watchdog() -> None:
 
     assert "data-stream-epoch" in bundle
     assert "ha-hls-player, ha-web-rtc-player" in bundle
+
+
+def test_webrtc_stall_is_judged_on_decoded_frames() -> None:
+    """A MediaStream's currentTime runs on the wall clock, so a frozen WebRTC view needs frames."""
+    card = _read(SRC_DIR / "nanit-card.ts")
+    bundle = _read(BUNDLE)
+
+    assert "if (this._videoProgressed(video))" in card
+    assert "getVideoPlaybackQuality().totalVideoFrames" in card
+    assert "return this._frameCountMoves ? framesMoved : timeMoved;" in card
+    assert "totalVideoFrames" in bundle

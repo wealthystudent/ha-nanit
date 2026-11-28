@@ -226,11 +226,15 @@ export class NanitCard extends LitElement {
   private _videoProgressed(video: HTMLVideoElement): boolean {
     const timeMoved = video.currentTime > this._lastVideoTime + STREAM_PROGRESS_EPSILON;
     if (timeMoved) this._lastVideoTime = video.currentTime;
-    if (
-      !video.srcObject ||
-      typeof video.getVideoPlaybackQuality !== "function" ||
-      document.hidden
-    ) {
+    if (!video.srcObject || typeof video.getVideoPlaybackQuality !== "function") {
+      return timeMoved;
+    }
+    if (document.hidden) {
+      // Keep the baseline current, so the first visible tick compares against
+      // the last hidden one rather than one from before the tab was hidden.
+      if (video === this._frameVideo) {
+        this._lastFrameCount = video.getVideoPlaybackQuality().totalVideoFrames;
+      }
       return timeMoved;
     }
     if (video !== this._frameVideo) {

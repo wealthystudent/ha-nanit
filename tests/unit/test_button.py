@@ -179,8 +179,10 @@ async def test_one_cameras_restart_does_not_hold_up_anothers(hass: HomeAssistant
     first, first_camera = _button("cam_a")
     second, second_camera = _button("cam_b")
     gate = asyncio.Event()
+    entered = asyncio.Event()
 
     async def slow() -> None:
+        entered.set()
         await gate.wait()
 
     first_camera.async_reboot = AsyncMock(side_effect=slow)
@@ -190,8 +192,7 @@ async def test_one_cameras_restart_does_not_hold_up_anothers(hass: HomeAssistant
             BUTTON_DOMAIN, "press", {"entity_id": first.entity_id}, blocking=True
         )
     )
-    for _ in range(5):
-        await asyncio.sleep(0)
+    await entered.wait()
     try:
         # Fails rather than hangs if presses were serialized across cameras.
         async with asyncio.timeout(2):

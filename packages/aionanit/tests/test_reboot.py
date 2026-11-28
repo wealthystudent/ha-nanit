@@ -153,6 +153,25 @@ async def test_caller_cancel_is_passed_on_and_leaves_nothing_pending(
     assert fake.cam._pending.pending_count == 0
 
 
+async def test_cancel_while_sending_leaves_nothing_pending() -> None:
+    fake = FakeCamera()
+    sending = asyncio.Event()
+
+    async def hang(_data: bytes) -> None:
+        sending.set()
+        await asyncio.Event().wait()
+
+    fake.cam._transport.async_send = AsyncMock(side_effect=hang)
+    task = asyncio.create_task(fake.cam.async_reboot())
+    await sending.wait()
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake.cam._pending.pending_count == 0
+
+
 async def test_refusal_raises() -> None:
     fake = FakeCamera()
     fake.ack = 403

@@ -98,6 +98,61 @@ def test_reboot_wire_bytes_match_the_app() -> None:
     assert b"\x10\x30" not in req_bytes  # never 48, the app's Wi-Fi setup command
 
 
+@pytest.mark.parametrize("status", [0, 201, 204, 400, 403, 500])
+async def test_any_status_but_200_is_a_refusal(status: int) -> None:
+    fake = FakeCamera()
+    fake.ack = status
+
+    with pytest.raises(NanitRequestRefused):
+        await fake.cam.async_reboot()
+
+    assert len(fake.sent) == 1
+
+
+def test_request_type_48_does_not_exist() -> None:
+    """48 is the app's Wi-Fi setup command, so it must never be named here."""
+    numbers = {v.number for v in RequestType.DESCRIPTOR.values}
+    assert 48 not in numbers
+    assert RequestType.Name(49) == "PUT_REBOOT"
+
+
+async def _waiting(fake: FakeCamera, monkeypatch: pytest.MonkeyPatch) -> asyncio.Task[None]:
+    fake.ack = None
+    monkeypatch.setattr(camera_module, "_DEFAULT_REQUEST_TIMEOUT", 5.0)
+    task = asyncio.create_task(fake.cam.async_reboot())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(fake.sent) == 1
+    assert not task.done()
+    return task
+
+
+async def test_stop_while_waiting_returns_quietly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """async_stop cancels pending requests; the restart has already gone out."""
+    fake = FakeCamera()
+    task = await _waiting(fake, monkeypatch)
+
+    fake.cam._stopped = True
+    fake.cam._pending.cancel_all()
+    await task
+
+    assert len(fake.sent) == 1
+    assert fake.cam._pending.pending_count == 0
+
+
+async def test_caller_cancel_is_passed_on_and_leaves_nothing_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeCamera()
+    task = await _waiting(fake, monkeypatch)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake.cam._pending.pending_count == 0
+
+
 async def test_refusal_raises() -> None:
     fake = FakeCamera()
     fake.ack = 403

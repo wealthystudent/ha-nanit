@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -23,7 +24,9 @@ from .const import DOMAIN
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity
 
-PARALLEL_UPDATES = 1
+# Presses are serialized per camera by the entity's own lock, so one camera's
+# restart doesn't wait for another's.
+PARALLEL_UPDATES = 0
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,9 +60,14 @@ class NanitRestartButton(NanitEntity, ButtonEntity):
         self._camera = camera
         self._attr_unique_id = f"{camera.uid}_restart"
         self._sent_at: float | None = None
+        self._press_lock = asyncio.Lock()
 
     async def async_press(self) -> None:
         """Send one restart, unless one was sent in the last two minutes."""
+        async with self._press_lock:
+            await self._async_press()
+
+    async def _async_press(self) -> None:
         now = time.monotonic()
         if self._sent_at is not None and now - self._sent_at < RESTART_COOLDOWN:
             raise HomeAssistantError(

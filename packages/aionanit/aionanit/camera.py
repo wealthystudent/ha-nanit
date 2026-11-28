@@ -586,13 +586,21 @@ class NanitCamera:
         try:
             response = await asyncio.wait_for(future, timeout=_DEFAULT_REQUEST_TIMEOUT)
         except (NanitTransportError, TimeoutError) as err:
-            _ = self._pending.resolve(request_id, Response())
             _LOGGER.info(
                 "Camera %s did not answer the restart (%s), it is probably restarting",
                 self._uid,
                 type(err).__name__,
             )
             return
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            # async_stop cancels pending requests, and the restart has gone out.
+            _LOGGER.info("Camera %s stopped before it answered the restart", self._uid)
+            return
+        finally:
+            _ = self._pending.resolve(request_id, Response())
         status = getattr(response, "status_code", None)
         if isinstance(status, int) and status != 200:
             raise NanitRequestRefused("PUT_REBOOT", status)

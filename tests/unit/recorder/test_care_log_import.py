@@ -14,7 +14,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from freezegun.api import FrozenDateTimeFactory
@@ -27,8 +27,9 @@ from homeassistant.components.recorder.statistics import (
     statistics_during_period,
 )
 from homeassistant.components.recorder.util import get_instance
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
@@ -41,6 +42,9 @@ from custom_components.nanit.care_log_hours import CareLogSeries
 from custom_components.nanit.care_log_import import CareLogImporter, _shared
 from custom_components.nanit.care_log_statistics import statistic_id, statistic_metadata
 from custom_components.nanit.const import CONF_CARE_LOG_STATISTICS, DOMAIN
+from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
+
+from ..conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v2
 
 S = CareLogSeries
 H = 3600
@@ -1120,3 +1124,90 @@ async def test_a_sign_in_that_has_read_comes_before_an_older_one_that_has_not(
     with pytest.raises(NanitConnectionError):
         await older.importer.async_run_baby(BABY, full=True)
     assert older.importer.is_writer(BABY.uid) is True
+
+
+# ---------------------------------------------------------------------------
+# With the integration's own setup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("options", "polling_off", "imports"),
+    [
+        ({}, False, False),
+        # What earlier test builds stored: nothing reads it.
+        ({"import_care_log_statistics": True}, False, False),
+        ({CONF_CARE_LOG_STATISTICS: True}, True, False),
+        ({CONF_CARE_LOG_STATISTICS: True}, False, True),
+    ],
+)
+async def test_setup_imports_only_with_the_setting_on_and_polling_on_and_unload_stops_it(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    mock_nanit_client: MagicMock,
+    options: dict[str, Any],
+    polling_off: bool,
+    imports: bool,
+) -> None:
+    baby = dataclasses.replace(MOCK_BABY_1, birth_date=BIRTH)
+    mock_nanit_client.async_get_babies = AsyncMock(return_value=[baby])
+    nanit = FakeNanit(BASE)
+    mock_nanit_client.async_get_calendar_result = AsyncMock(
+        side_effect=nanit.async_get_calendar_result
+    )
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=mock_entry_data_v2(),
+        version=2,
+        unique_id=MOCK_EMAIL,
+        options=options,
+        pref_disable_polling=polling_off,
+    )
+    entry.add_to_hass(hass)
+
+    with patch("custom_components.nanit.PLATFORMS", [Platform.SENSOR]):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await _settle(hass)
+        importer = entry.runtime_data.care_log_importer
+        hub = entry.runtime_data.hub
+        close = hub.async_close
+        stopped_first: list[bool] = []
+
+        async def close_after_the_importer() -> None:
+            stopped_first.append(importer is None or importer._stopping)
+            await close()
+
+        hub.async_close = close_after_the_importer
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+    assert stopped_first == [True]
+    assert entry.entry_id not in _shared(hass).importers
+    if importer is not None:
+        assert importer._unsubscribe == []
+    assert (importer is not None) is imports
+    assert (nanit.requests != []) is imports
+    assert (await _rows(hass, S.DIAPER_CHANGES, baby_code(baby.uid)) != []) is imports
+    # Unloaded: the next hourly tick reads nothing.
+    asked = len(nanit.requests)
+    async_fire_time_changed(hass, NOW + timedelta(hours=1))
+    await _settle(hass)
+    assert len(nanit.requests) == asked
+
+
+@pytest.mark.parametrize("on", [False, True])
+async def test_diagnostics_say_whether_the_import_is_on_and_how_it_went(on: bool) -> None:
+    importer = MagicMock()
+    importer.diagnostics.return_value = {"enabled": True, "babies": []}
+    entry = MagicMock(
+        data={},
+        options={},
+        runtime_data=MagicMock(
+            cameras={}, speakers={}, local_stream=None, care_log_importer=importer if on else None
+        ),
+    )
+
+    result = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+    assert result["care_log_statistics"] == (
+        {"enabled": True, "babies": []} if on else {"enabled": False}
+    )

@@ -20,6 +20,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from aionanit import NanitAuthError, NanitClient, NanitConnectionError, NanitMfaRequiredError
 
 from .const import (
+    CONF_CARE_LOG_STATISTICS,
     CONF_LOCAL_STREAM,
     CONF_LOCAL_STREAM_HOST,
     CONF_LOCAL_STREAM_PORT,
@@ -37,6 +38,7 @@ from .const import (
     DEFAULT_LOCAL_STREAM_PORT,
     DOMAIN,
     LOGGER,
+    is_care_log_statistics_enabled,
     is_read_only,
     is_show_care_log_notes,
     is_stream_stills,
@@ -400,7 +402,7 @@ class NanitOptionsFlow(OptionsFlow):
       2. Enter or clear the machine's IP for local connectivity
     - Read-only mode (account-wide)
     - Stills from the live stream (account-wide)
-    - Care log notes (account-wide)
+    - Care logs: the statistics import and the notes (account-wide)
 
     Only babies with a Sound & Light Machine are offered, since the camera's
     local port rejects the integration on current firmware (#176). Speaker
@@ -588,11 +590,12 @@ class NanitOptionsFlow(OptionsFlow):
     async def async_step_care_logs(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Choose whether the calendar shows care log notes and who logged each entry."""
+        """Choose whether care log statistics are imported and the calendar shows notes."""
         if user_input is not None:
-            # Merge over the existing options. The choice is stored
+            # Merge over the existing options. Both choices are stored
             # explicitly, on or off.
             new_options: dict[str, Any] = {**self.config_entry.options}
+            new_options[CONF_CARE_LOG_STATISTICS] = bool(user_input[CONF_CARE_LOG_STATISTICS])
             new_options[CONF_SHOW_CARE_LOG_NOTES] = bool(user_input[CONF_SHOW_CARE_LOG_NOTES])
             return self.async_create_entry(title="", data=new_options)
 
@@ -600,6 +603,10 @@ class NanitOptionsFlow(OptionsFlow):
             step_id="care_logs",
             data_schema=vol.Schema(
                 {
+                    vol.Required(
+                        CONF_CARE_LOG_STATISTICS,
+                        default=is_care_log_statistics_enabled(self.config_entry),
+                    ): cv.boolean,
                     vol.Required(
                         CONF_SHOW_CARE_LOG_NOTES,
                         default=is_show_care_log_notes(self.config_entry),

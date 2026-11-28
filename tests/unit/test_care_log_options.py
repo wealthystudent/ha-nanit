@@ -1,4 +1,4 @@
-"""The care log privacy choice: whether the calendar shows notes and who logged them."""
+"""The care log choices: the statistics import, and whether the calendar shows notes."""
 
 from __future__ import annotations
 
@@ -15,12 +15,14 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.nanit import _make_options_update_listener
 from custom_components.nanit import config_flow as nanit_config_flow
 from custom_components.nanit.const import (
+    CONF_CARE_LOG_STATISTICS,
     CONF_MFA_CODE,
     CONF_READ_ONLY,
     CONF_REFRESH_TOKEN,
     CONF_SHOW_CARE_LOG_NOTES,
     CONF_SPEAKER_IPS,
     DOMAIN,
+    is_care_log_statistics_enabled,
     is_show_care_log_notes,
 )
 from custom_components.nanit.hub import NanitHub
@@ -38,7 +40,8 @@ pytestmark = [
 
 _CREDENTIALS = {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD}
 
-# An option an earlier build of this feature stored. Nothing reads it now.
+# An option earlier test builds of the statistics import stored, true. Nothing
+# reads it: only the new key switches the import on.
 _LEFTOVER = "import_care_log_statistics"
 
 
@@ -81,6 +84,26 @@ def test_only_an_explicit_true_turns_the_choice_on(value: Any) -> None:
     assert is_show_care_log_notes(entry) is False
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, False),
+        ({_LEFTOVER: True}, False),
+        ({_LEFTOVER: True, CONF_CARE_LOG_STATISTICS: False}, False),
+        ({_LEFTOVER: True, CONF_CARE_LOG_STATISTICS: True}, True),
+        ({_LEFTOVER: False, CONF_CARE_LOG_STATISTICS: True}, True),
+        ({CONF_CARE_LOG_STATISTICS: "true"}, False),
+        ({CONF_CARE_LOG_STATISTICS: 1}, False),
+    ],
+)
+def test_only_the_new_key_set_to_true_turns_the_import_on(
+    options: dict[str, Any], expected: bool
+) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, options=options)
+
+    assert is_care_log_statistics_enabled(entry) is expected
+
+
 # ---------------------------------------------------------------------------
 # Sign-in
 # ---------------------------------------------------------------------------
@@ -92,6 +115,7 @@ async def test_sign_in_form_asks_nothing_about_care_logs(hass: HomeAssistant) ->
     assert result.get("step_id") == "credentials"
     fields = {str(key) for key in _as_dict(result)["data_schema"].schema}
     assert CONF_SHOW_CARE_LOG_NOTES not in fields
+    assert CONF_CARE_LOG_STATISTICS not in fields
     assert _LEFTOVER not in fields
 
 
@@ -108,6 +132,7 @@ async def test_new_sign_in_stores_nothing_about_care_logs(
     assert entry.options == {}
     assert CONF_SHOW_CARE_LOG_NOTES not in entry.data
     assert is_show_care_log_notes(entry) is False
+    assert is_care_log_statistics_enabled(entry) is False
 
 
 async def test_a_sign_in_with_a_verification_code_stores_nothing_about_care_logs(
@@ -253,27 +278,30 @@ async def _open_care_logs(hass: HomeAssistant, entry: MockConfigEntry) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("options", "expected"),
+    ("options", "statistics", "notes"),
     [
-        ({}, False),
-        ({CONF_SHOW_CARE_LOG_NOTES: False}, False),
-        ({CONF_SHOW_CARE_LOG_NOTES: True}, True),
-        ({_LEFTOVER: True, CONF_SHOW_CARE_LOG_NOTES: False}, False),
+        ({}, False, False),
+        ({CONF_SHOW_CARE_LOG_NOTES: True}, False, True),
+        ({CONF_CARE_LOG_STATISTICS: True}, True, False),
+        ({_LEFTOVER: True, CONF_SHOW_CARE_LOG_NOTES: False}, False, False),
     ],
 )
-async def test_options_page_shows_the_current_choice(
-    hass: HomeAssistant, options: dict[str, Any], expected: bool
+async def test_options_page_shows_the_current_choices(
+    hass: HomeAssistant, options: dict[str, Any], statistics: bool, notes: bool
 ) -> None:
     entry = _options_entry(hass, options)
 
     result = await _open_care_logs(hass, entry)
 
-    assert _schema_defaults(result) == {CONF_SHOW_CARE_LOG_NOTES: expected}
+    assert _schema_defaults(result) == {
+        CONF_CARE_LOG_STATISTICS: statistics,
+        CONF_SHOW_CARE_LOG_NOTES: notes,
+    }
 
 
-@pytest.mark.parametrize("show_notes", [True, False])
-async def test_options_page_saves_the_choice_explicitly_and_keeps_other_options(
-    hass: HomeAssistant, show_notes: bool
+@pytest.mark.parametrize(("statistics", "show_notes"), [(True, False), (False, True)])
+async def test_options_page_saves_the_choices_explicitly_and_keeps_other_options(
+    hass: HomeAssistant, statistics: bool, show_notes: bool
 ) -> None:
     other = {
         CONF_READ_ONLY: True,
@@ -285,12 +313,17 @@ async def test_options_page_saves_the_choice_explicitly_and_keeps_other_options(
 
     result = await _open_care_logs(hass, entry)
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_SHOW_CARE_LOG_NOTES: show_notes}
+        result["flow_id"],
+        {CONF_CARE_LOG_STATISTICS: statistics, CONF_SHOW_CARE_LOG_NOTES: show_notes},
     )
 
     result_data = _as_dict(result)
     assert result_data.get("type") is FlowResultType.CREATE_ENTRY
-    expected = {**other, CONF_SHOW_CARE_LOG_NOTES: show_notes}
+    expected = {
+        **other,
+        CONF_CARE_LOG_STATISTICS: statistics,
+        CONF_SHOW_CARE_LOG_NOTES: show_notes,
+    }
     assert result_data["data"] == expected
     assert dict(entry.options) == expected
 
@@ -304,7 +337,7 @@ async def test_saving_a_changed_choice_reloads_through_the_options_listener(
     with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
         result = await _open_care_logs(hass, entry)
         await hass.config_entries.options.async_configure(
-            result["flow_id"], {CONF_SHOW_CARE_LOG_NOTES: True}
+            result["flow_id"], {CONF_CARE_LOG_STATISTICS: True, CONF_SHOW_CARE_LOG_NOTES: False}
         )
         await hass.async_block_till_done()
 

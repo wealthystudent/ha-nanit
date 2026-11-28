@@ -1,10 +1,10 @@
 # Testing: Care Logs
 
-Step-by-step guide to check the care log sensors and calendar against the Nanit app, with the dev HA instance.
+Step-by-step guide to check the care log sensors, calendar and long-term statistics against the Nanit app, with the dev HA instance.
 
 **Related:** PR #220, Issue #49
 
-You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed) and some entries from the last few days. Part 5 logs one test entry in the Nanit app and deletes it again; nothing else changes your data.
+You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed) and some entries from the last few days. Part 6 logs one test entry in the Nanit app and deletes it again; nothing else changes your data.
 
 ---
 
@@ -16,7 +16,7 @@ These test the care log code without an account.
 just test all
 ```
 
-Expected: everything passes. The care log tests are `tests/unit/test_care_log*.py`, `tests/unit/test_care_logs.py` and the calendar tests in `packages/aionanit/tests/test_rest.py`.
+Expected: everything passes. The care log tests are `tests/unit/test_care_log*.py`, `tests/unit/test_care_logs.py`, the statistics import's in `tests/unit/recorder/` and the calendar tests in `packages/aionanit/tests/test_rest.py`.
 
 ---
 
@@ -33,7 +33,9 @@ Open http://localhost:8123, then:
 3. Enter your Nanit **email** and **password**, then the code Nanit sends you
 
 **Verify:**
-- [ ] **Settings → Devices & Services → Nanit → Configure → Care log notes** shows **Show notes and who logged each entry** unticked
+- [ ] **Settings → Devices & Services → Nanit → Configure → Care logs** shows **Save diaper, feeding and pumping totals for long-term charts** and **Show notes and who logged each entry**, both unticked
+
+Then tick **Save diaper, feeding and pumping totals for long-term charts** and submit. The integration reloads.
 
 ---
 
@@ -59,35 +61,55 @@ Open **Calendar** and tick the baby's **Care log** calendar.
 
 ---
 
-## Part 5 — A new entry and a deleted one
+## Part 5 — Long-term statistics
 
-1. In the Nanit app, log a diaper change dated earlier today
+The first import reads the whole history in the background, a few seconds for a young baby.
+
+- [ ] **Developer tools → Statistics** (**Settings → Tools → Statistics** on newer versions) lists the baby's statistics, such as "<baby name> Bottle volume" and "<baby name> Wet diapers"
+- [ ] A **Statistics graph** card with "<baby name> Diaper changes", chart type **Bar**, period **Day** and stat type **Change** shows one bar per day; a few past days match the app's count of entries that started that day
+
+---
+
+## Part 6 — A new entry and a deleted one
+
+1. In the Nanit app, log a diaper change dated earlier today, in an hour that has already ended, such as two hours ago
 
 - [ ] Within about 5 minutes: **Diaper changes today** goes up by one and the calendar shows the entry (reopen the calendar or reload the page: an open view can keep its answer for up to 5 minutes)
+- [ ] By about 10 minutes past the next full hour: today's bar for "<baby name> Diaper changes" goes up by one
 
 2. Delete that entry in the app
 
 - [ ] Within about 5 minutes: the sensor and the calendar drop it
+- [ ] By about 15 minutes past the next full hour: the bar drops it too (a lowered number waits for a second read, 5 minutes after the first, that agrees)
 
 ---
 
-## Part 6 — Restart
+## Part 7 — Restart
 
 ```bash
 just dev restart
 ```
 
 - [ ] The sensors come back with the same values
+- [ ] The charts are unchanged
 
 ---
 
-## Part 7 — Stop the dev instance
+## Part 8 — Import off
+
+1. In **Configure → Care logs**, untick **Save diaper, feeding and pumping totals for long-term charts** and submit
+
+- [ ] The statistics are still listed and charted, and stop updating
+
+---
+
+## Part 9 — Stop the dev instance
 
 ```bash
 just dev stop
 ```
 
-To wipe all state for a fresh test next time:
+To wipe all state, including the imported statistics, for a fresh test next time:
 
 ```bash
 just dev reset

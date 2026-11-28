@@ -59,7 +59,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 👁️ Motion & sound detection
 - 💡 Night light switch
 - 🔌 Camera power switch
-- 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, and a calendar of the logged entries (see [Care Logs](#care-logs))
+- 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
 
 **Sound & Light Machine** (works standalone or paired with a camera):
 - Power, sound, and light switches
@@ -91,7 +91,7 @@ The diaper changes, bottles, nursing and pumping sessions you log in the Nanit a
 
 The volume sensors report millilitres, which Home Assistant shows in fluid ounces when your unit system is US customary. The "today" sensors start again from zero at midnight in Home Assistant's time zone.
 
-The sensors are read-only: entries are added, changed and deleted in the Nanit app. A change to an entry from the last 24 hours, including one logged after the fact, shows up within 5 minutes. A change to an entry from the last 7 days shows up after the integration next reloads. If the account has no Care Logs from the last 7 days when the sensors are first added, they are added disabled. Enable them under **Settings → Devices & Services → Nanit → Entities** once you start logging. If Nanit can't be reached for them when the integration starts, the sensors are added enabled, show unavailable, and fill in at the first poll that succeeds. If Nanit refuses a request for a baby's Care Logs (HTTP 403, for example for an account whose role can't read them), the sensors show unavailable and the integration asks again once an hour instead of every 5 minutes, or at once when it reloads. If Nanit asks it to slow down (HTTP 429), it asks nothing for as long as Nanit asks, at least 5 minutes and at most 24 hours (15 minutes when Nanit gives no wait it can read); during a wait of more than an hour the sensors check once an hour whether it is over. Either answer holds back every request for that baby's Care Logs on that sign-in, the sensors' and the calendar's alike, whichever of them got it.
+The sensors are read-only: entries are added, changed and deleted in the Nanit app. A change to an entry from the last 24 hours, including one logged after the fact, shows up within 5 minutes. A change to an entry from the last 7 days shows up after the integration next reloads. If the account has no Care Logs from the last 7 days when the sensors are first added, they are added disabled. Enable them under **Settings → Devices & Services → Nanit → Entities** once you start logging. If Nanit can't be reached for them when the integration starts, the sensors are added enabled, show unavailable, and fill in at the first poll that succeeds. If Nanit refuses a request for a baby's Care Logs (HTTP 403, for example for an account whose role can't read them), the sensors show unavailable and the integration asks again once an hour instead of every 5 minutes, or at once when it reloads. If Nanit asks it to slow down (HTTP 429), it asks nothing for as long as Nanit asks, at least 5 minutes and at most 24 hours (15 minutes when Nanit gives no wait it can read); during a wait of more than an hour the sensors check once an hour whether it is over. Either answer holds back every request for that baby's Care Logs on that sign-in, the sensors', the calendar's and the statistics import's alike, whichever of them got it.
 
 A few limits to know about:
 
@@ -99,11 +99,11 @@ A few limits to know about:
 - A nursing session counts toward the day it started, even when it runs past midnight.
 - The "today" sensors start again at the first poll after midnight, so up to 5 minutes late.
 - An entry dated up to an hour in the future already counts.
-- The "today" sensors don't record long-term statistics: theirs would run low whenever an entry is logged after midnight for the day before. The Nanit app is the record.
+- The "today" sensors don't record long-term statistics: theirs would run low whenever an entry is logged after midnight for the day before. For charts over time, use the [care log statistics](#care-log-statistics).
 
 Like any sensor, these are kept in Home Assistant's history, visible to everyone who can use your Home Assistant, and available to voice assistants you expose them to.
 
-**Settings → Devices & Services → Nanit → Configure → Care log notes** has one choice, **Show notes and who logged each entry**, for the [care log calendar](#care-log-calendar). It is off until you turn it on, and setup doesn't ask about it. Changing it reloads the integration.
+**Settings → Devices & Services → Nanit → Configure → Care logs** has two choices: **Save diaper, feeding and pumping totals for long-term charts**, for the [care log statistics](#care-log-statistics), and **Show notes and who logged each entry**, for the [care log calendar](#care-log-calendar). Both are off until you turn them on, and setup doesn't ask about them. Changing either reloads the integration.
 
 ### Care log calendar
 
@@ -116,6 +116,38 @@ Each baby gets a read-only **Care log** calendar, on the camera's device (a baby
 - The calendar never has a current event: its state is always off, so nothing from an entry reaches Home Assistant's history that way.
 
 With **Show notes and who logged each entry** on (it is off by default), each event's description also shows its note and "Logged by" the person's name and relation to the baby. Anyone who can read the calendar can see them, automations that use the calendar can copy them, and a voice assistant you expose the calendar to can receive them. On current Home Assistant versions a user needs read permission for the calendar; on 2025.12 any signed-in user can read calendar events. Home Assistant's debug logs and backups can hold copies of what an automation did with them. Home Assistant can also write a calendar answer, notes and names included, to its own log without any automation: with debug logging on for `homeassistant.components.websocket_api`, it logs every message it sends to an open calendar view, and when a browser can't keep up it logs an error that includes the last message waiting to be sent. Check the log before you share it. Even when this is off, the calendar shows care routines, times and amounts. Changing the choice reloads the integration and drops everything the calendar kept in memory.
+
+### Care log statistics
+
+With **Save diaper, feeding and pumping totals for long-term charts** on, each baby's care logs are kept as hourly long-term statistics in Home Assistant's recorder, for charts over weeks and months. Each baby gets up to 18:
+
+- Diaper changes, one for each type (pee, poo, mixed and dry), and wet diapers (pee and mixed) and dirty diapers (poo and mixed), as doctors count them: a mixed diaper counts in four
+- Bottle feeds and bottle volume
+- Nursing sessions and nursing time, together and for each side
+- Pumping sessions, pumped volume (together and for each side) and pumping time
+
+Counts are numbers of entries, volumes are in mL and times in minutes. The names begin with the baby's name, such as "Nursery Bottle volume", and the ids look like `nanit:<code>_bottle_volume`, where the code is a one-way code made from the baby's Nanit id, not the id itself. A statistic starts at the hour of its first entry, and a kind never logged gets none. Pick them in a **Statistics graph** card, or find them in **Developer tools → Statistics** (**Settings → Tools → Statistics** on newer Home Assistant versions).
+
+To chart a daily total, add a **Statistics graph** card with the statistic, set the period to **Day**, the chart type to **Bar** and the stat type to **Change**: each bar is that day's total. Week and month work the same way. These statistics are running totals, so **Sum** draws the total since the statistic began instead, which only goes up.
+
+How it reads and writes:
+
+- An entry counts in the hour it is dated. A nursing or pumping session's whole time counts in the hour it started. The rows are on UTC hours, so in a time zone offset from UTC by 30 or 45 minutes a daily bar can include a slice of the neighbouring day.
+- About 5 minutes after each hour, the import reads the last 25 hours from Nanit, so a new entry is on the chart soon after its hour ends. Once a day, after every restart or reload, and after Home Assistant was off for more than a day, it reads the whole history instead, one request per 90 days: from 30 days before the earlier of the baby's birth date and the date the baby was added to Nanit, or three years back when Nanit gives neither. An edit to an older entry shows after that read. If that read fails, or its two reads disagree, the next one waits 3 hours. That read also reaches back to the start of the month (in Home Assistant's time zone) of the first hour already stored, if that is earlier, so every stored hour is checked. If Home Assistant's clock goes back, the import waits until it has caught up with the hours already stored.
+- Anything that would lower a number (a deleted entry, a smaller amount, an entry moved to another hour) is written only after a second read, at least 5 minutes later, agrees with the first on every entry. When the two don't agree, nothing is written for that baby until a later read. A read that holds a row Nanit sent in a form the integration can't use, or a diaper, feeding or pumping entry dated outside the range asked for, can't confirm such a change. An amount or time that can't be used holds that volume or time statistic as it is until Nanit sends a usable one, so an amount moved meanwhile can't count twice; the entry still counts in the count statistics.
+- An entry moved from more than a day back into the last 25 hours counts twice until the next read of the whole history.
+- Writes aren't read back from the recorder. A write that is lost, or that the recorder applies late, is put right by the next read of the whole history.
+- Requests wait out Nanit's refusals and slow-downs as the sensors' do (see above). Nothing is read or written while the recorder isn't recording, for example after the `recorder.disable` action, or while polling is turned off in the entry's system options.
+
+Two Nanit sign-ins in this Home Assistant that see the same baby share one set of statistics, written by one of them: of the sign-ins with the import on that have read the baby's care logs, the one added to Home Assistant first. If that one is removed, turned off or fails to start, the other carries on the same statistics, and from its next read of the whole history they follow what that account reads from Nanit. A refusal or slow-down for the writing sign-in doesn't hand over.
+
+Privacy and control:
+
+- The statistics show care routines, times and amounts to anyone who can read statistics in this Home Assistant. The recorder's include and exclude settings don't apply to them, and they stay until you delete them.
+- Each baby adds up to 18 rows per hour from its first entry on: roughly 160,000 rows and 11 MB of database for a year.
+- Turning **Save diaper, feeding and pumping totals for long-term charts** off stops the import and keeps what was already imported. With another Nanit sign-in that sees the baby and has the import on, that one carries on.
+- To delete them for good, in this order: turn the import off on every Nanit sign-in that sees the baby, restart Home Assistant, then in **Developer tools → Statistics** search for the baby's name, select the statistics and choose **Delete selected statistics**. The restart makes sure no write of the import is still on its way to the recorder.
+- With debug logging turned on for Home Assistant's recorder, the log shows each write in full: the statistic names with the baby's name, the ids, and every hour's numbers (never notes or caregiver names). Check such a log before you share it.
 
 ## Read-only mode (optional)
 
@@ -263,7 +295,7 @@ Good to know:
 1. Go to **Settings → Devices & Services → Nanit**, open the three dot menu on the entry, and choose **Delete**. This removes all Nanit devices and entities and deletes the stored account tokens.
 2. If you installed through HACS, also remove the repository there: **HACS → Nanit → three dot menu → Remove**, then restart Home Assistant.
 
-The integration keeps no other state on disk. If you use the bundled dashboard card in YAML mode, remove its resource entry as well.
+The integration keeps no other state on disk. If you use the bundled dashboard card in YAML mode, remove its resource entry as well. Care log statistics, if the import was on, stay in the recorder until you delete them: restart Home Assistant after removing the integration, then delete them in **Developer tools → Statistics** (see [Care log statistics](#care-log-statistics)).
 
 ## Contributing
 

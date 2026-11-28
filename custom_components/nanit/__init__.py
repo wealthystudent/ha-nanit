@@ -20,6 +20,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from aionanit.exceptions import NanitAuthError, NanitConnectionError
 
 from .baby_code import BABY_CODE_LENGTH, baby_code
+from .care_log_import import CareLogImporter
 from .const import (
     CONF_BABY_NAME,
     CONF_BABY_UID,
@@ -34,6 +35,7 @@ from .const import (
     LOGGER,
     PLATFORMS,
     READ_ONLY_PLATFORMS,
+    is_care_log_statistics_enabled,
     is_read_only,
     unloaded_marker,
 )
@@ -60,6 +62,8 @@ class NanitData:
     # The local stream receiver's state for this entry, None when local
     # streaming is off or the receiver could not bind.
     local_stream: LocalStreamEntry | None = None
+    # The care log statistics import, None when it is off or polling is.
+    care_log_importer: CareLogImporter | None = None
 
 
 type NanitConfigEntry = ConfigEntry[NanitData]
@@ -112,12 +116,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
     if local_stream is not None:
         # Runs on unload and on a setup that fails from here on.
         entry.async_on_unload(lambda: async_unload_local_stream(hass, local_stream))
+    importer = (
+        CareLogImporter(hass, entry, hub)
+        if is_care_log_statistics_enabled(entry) and not entry.pref_disable_polling
+        else None
+    )
     entry.runtime_data = NanitData(
         hub=hub,
         cameras=hub.camera_data,
         speakers=hub.speaker_data,
         platforms=list(platforms),
         local_stream=local_stream,
+        care_log_importer=importer,
     )
 
     await _async_migrate_sl_identities(hass, entry, hub)
@@ -155,6 +165,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
     # subscribed to the connections the hub is about to close, and would
     # otherwise start their 30s "still disconnected" timers.
     async def _async_close_on_stop(_event: Event) -> None:
+        if importer is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(importer.async_stop())
         coordinators: list[NanitPushCoordinator | NanitSoundLightCoordinator] = [
             *(cam.push_coordinator for cam in entry.runtime_data.cameras.values()),
             *(speaker.coordinator for speaker in entry.runtime_data.speakers.values()),
@@ -179,6 +192,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
     # listed must be registered before another baby's are removed.
     _async_remove_stale_care_log_entities(hass, entry, hub)
 
+    if importer is not None:
+        importer.async_start()
+        entry.async_on_unload(importer.async_stop)
+
     return True
 
 
@@ -191,6 +208,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> bo
         entry, entry.runtime_data.platforms
     )
     if unload_ok:
+        # Before the hub closes: a run under way ends, a database read
+        # included, while the client it reads Nanit with still works.
+        if (importer := entry.runtime_data.care_log_importer) is not None:
+            await importer.async_stop()
         await entry.runtime_data.hub.async_close()
     return unload_ok
 

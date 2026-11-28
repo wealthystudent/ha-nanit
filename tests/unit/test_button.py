@@ -9,9 +9,13 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.components.button import DOMAIN as BUTTON_DOMAIN
 from homeassistant.components.button import ButtonDeviceClass
 from homeassistant.const import EntityCategory, Platform
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.setup import async_setup_component
+from pytest_homeassistant_custom_component.common import MockEntityPlatform
 
 from aionanit.exceptions import (
     NanitCameraUnavailable,
@@ -19,19 +23,21 @@ from aionanit.exceptions import (
     NanitTransportError,
 )
 from aionanit.models import Baby
+from custom_components.nanit import button as button_module
 from custom_components.nanit.button import RESTART_COOLDOWN, NanitRestartButton
-
-NANIT = Path(__file__).resolve().parents[2] / "custom_components" / "nanit"
 from custom_components.nanit.const import PLATFORMS, READ_ONLY_PLATFORMS
 
 MONOTONIC = "custom_components.nanit.button.time.monotonic"
+NANIT = Path(__file__).resolve().parents[2] / "custom_components" / "nanit"
 
 
-def _button() -> tuple[NanitRestartButton, MagicMock]:
+def _button(uid: str = "cam_1") -> tuple[NanitRestartButton, MagicMock]:
     coordinator = MagicMock()
-    coordinator.camera = MagicMock(uid="cam_1", baby_uid="baby_1")
-    coordinator.baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
-    camera = MagicMock(uid="cam_1")
+    coordinator.camera = MagicMock(uid=uid, baby_uid=f"baby_{uid}")
+    coordinator.baby = Baby(uid=f"baby_{uid}", name=f"Nursery {uid}", camera_uid=uid)
+    coordinator.last_update_success = True
+    coordinator.connected = True
+    camera = MagicMock(uid=uid)
     camera.async_reboot = AsyncMock()
     return NanitRestartButton(coordinator, camera), camera
 
@@ -148,3 +154,52 @@ async def test_failed_press_raises_and_does_not_start_the_cooldown(
     with patch(MONOTONIC, return_value=1001.0):
         await button.async_press()
     assert camera.async_reboot.await_count == 2
+
+
+async def test_a_cancelled_press_still_starts_the_cooldown() -> None:
+    """A press cancelled while waiting may have sent the restart already."""
+    button, camera = _button()
+    camera.async_reboot = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with patch(MONOTONIC, return_value=1000.0), pytest.raises(asyncio.CancelledError):
+        await button.async_press()
+    camera.async_reboot = AsyncMock()
+    with patch(MONOTONIC, return_value=1010.0), pytest.raises(HomeAssistantError) as err:
+        await button.async_press()
+
+    assert err.value.translation_key == "restart_in_progress"
+    camera.async_reboot.assert_not_awaited()
+
+
+async def test_one_cameras_restart_does_not_hold_up_anothers(hass: HomeAssistant) -> None:
+    assert await async_setup_component(hass, BUTTON_DOMAIN, {})
+    platform = MockEntityPlatform(
+        hass, domain=BUTTON_DOMAIN, platform_name="nanit", platform=button_module
+    )
+    first, first_camera = _button("cam_a")
+    second, second_camera = _button("cam_b")
+    gate = asyncio.Event()
+
+    async def slow() -> None:
+        await gate.wait()
+
+    first_camera.async_reboot = AsyncMock(side_effect=slow)
+    await platform.async_add_entities([first, second])
+    pressing = hass.async_create_task(
+        hass.services.async_call(
+            BUTTON_DOMAIN, "press", {"entity_id": first.entity_id}, blocking=True
+        )
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    try:
+        # Fails rather than hangs if presses were serialized across cameras.
+        async with asyncio.timeout(2):
+            await hass.services.async_call(
+                BUTTON_DOMAIN, "press", {"entity_id": second.entity_id}, blocking=True
+            )
+    finally:
+        gate.set()
+        await pressing
+
+    second_camera.async_reboot.assert_awaited_once()

@@ -577,7 +577,7 @@ class NanitCamera:
         future = self._pending.track(request_id)
         try:
             await self._transport.async_send(data)
-        except NanitTransportError:
+        except BaseException:
             _ = self._pending.resolve(request_id, Response())
             raise
         _LOGGER.info(

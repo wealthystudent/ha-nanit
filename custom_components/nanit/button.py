@@ -76,6 +76,10 @@ class NanitRestartButton(NanitEntity, ButtonEntity):
             )
         try:
             await self._camera.async_reboot()
+        except asyncio.CancelledError:
+            # It may have gone out already, so don't let a re-press restart it again.
+            self._sent_at = time.monotonic()
+            raise
         except NanitCameraUnavailable as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,

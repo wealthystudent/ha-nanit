@@ -425,6 +425,44 @@ async def test_removal_closes_open_views(hass: HomeAssistant) -> None:
     assert fake.closed == [fake.offers[0][0]]
 
 
+async def test_removal_unregisters_native_put_back_during_core_unregister(
+    hass: HomeAssistant,
+) -> None:
+    """A refresh while core awaits the unregister attaches the provider again."""
+    entity, _local, camera, fake = _native_entity(hass)
+    gate = asyncio.Event()
+    close = fake.async_webrtc_close
+
+    async def slow_close(session_id: int) -> None:
+        await gate.wait()
+        await close(session_id)
+
+    with _no_go2rtc(), patch.object(NanitCameraEntity, "async_write_ha_state"):
+        await entity.async_refresh_providers()
+        provider = entity._native_provider
+        assert provider is not None
+        await entity.async_handle_async_webrtc_offer(OFFER, "ha0", lambda _m: None)
+        camera.async_webrtc_close = slow_close
+
+        async def core_removal() -> None:
+            # Camera.async_internal_will_remove_from_hass, minus Entity's part.
+            assert entity._webrtc_provider is not None
+            await entity._webrtc_provider.async_unregister_camera(entity)
+            entity._webrtc_provider = None
+
+        removal = hass.async_create_task(core_removal())
+        await asyncio.sleep(0)
+        await entity.async_refresh_providers()
+        gate.set()
+        await removal
+        await entity.async_will_remove_from_hass()
+        sent: list[WebRTCMessage] = []
+        await provider.async_handle_async_webrtc_offer(entity, OFFER, "late", sent.append)
+
+    assert len(fake.offers) == 1
+    assert isinstance(sent[0], WebRTCError)
+
+
 @pytest.mark.usefixtures("source_ip")
 @pytest.mark.parametrize(("views", "grows"), [(1, False), (0, True)])
 async def test_busy_with_our_own_views_does_not_grow_the_backoff(

@@ -245,8 +245,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._removed = False
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         self._derived_stop_attempts = 0
-        # WebRTC is offered only on the local route (see
-        # _async_get_supported_webrtc_provider). _provider_route is the route
+        # go2rtc's WebRTC is offered only on the local route (see
+        # _async_get_supported_webrtc_provider); the camera's own WebRTC, when
+        # that option is on, is the provider on every route. _provider_route is the route
         # the provider is being picked for, _settled_route the one the last
         # finished refresh picked it for, and _published_route the one
         # stream_route reports.
@@ -299,7 +300,8 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def async_refresh_providers(self, *, write_state: bool = True) -> None:
         """Pick the WebRTC provider for the current route, then report the route.
 
-        On a flip to local, stream_route changes only once the provider is
+        With the camera's own WebRTC on, that provider is kept on every route.
+        Otherwise, on a flip to local, stream_route changes only once the provider is
         registered, so the card's player sees WebRTC when it asks. A flip to
         cloud has already taken the provider away (_detach_provider_for_cloud).
         """
@@ -388,7 +390,7 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def _async_get_supported_webrtc_provider[T](
         self, fn: Callable[[HomeAssistant, Camera], Coroutine[None, None, T | None]]
     ) -> T | None:
-        """Offer WebRTC only on the local route.
+        """Offer go2rtc's WebRTC only on the local route.
 
         go2rtc panics on the Nanit cloud stream (AlexxIT/go2rtc#2061), which
         takes WebRTC down for every camera, so cloud views use HLS.
@@ -569,6 +571,11 @@ class NanitCameraEntity(NanitEntity, Camera):
                 if self._webrtc_provider is not None:
                     self._detach(self._webrtc_provider)
                     self._webrtc_provider = None
+                native = self._native_provider
+                if native is not None and not any(p is native for p in self._detached_providers):
+                    # A refresh while core awaited its unregister attaches it
+                    # again after core has let go of it.
+                    self._detach(native)
                 await self._async_unregister_detached()
 
     def _invalidate_stream(self, reason: str = "state change") -> None:

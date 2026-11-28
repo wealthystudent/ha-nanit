@@ -59,9 +59,9 @@
           "manual_speaker": "Add Sound & Light Machine by ID",
           "read_only": "Read-only mode",
           "local_stream": "Local streaming",
+          "native_webrtc": "Camera's own WebRTC stream",
           "stream_stills": "Stills from the live stream",
-          "care_logs": "Care logs",
-          "native_webrtc": "Camera's own WebRTC stream"
+          "care_logs": "Care logs"
         }
       },
       "device": {

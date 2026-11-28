@@ -403,6 +403,8 @@ class NanitOptionsFlow(OptionsFlow):
       1. Select whose machine to configure (if more than one baby has one)
       2. Enter or clear the machine's IP for local connectivity
     - Read-only mode (account-wide)
+    - Local streaming (account-wide)
+    - The camera's own WebRTC stream (account-wide)
     - Stills from the live stream (account-wide)
     - Care logs: the statistics import and the notes (account-wide)
 
@@ -431,9 +433,9 @@ class NanitOptionsFlow(OptionsFlow):
                 "manual_speaker",
                 "read_only",
                 "local_stream",
+                "native_webrtc",
                 "stream_stills",
                 "care_logs",
-                "native_webrtc",
             ],
         )
 

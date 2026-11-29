@@ -40,7 +40,7 @@ from .const import (
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
 from .device_links import async_get_device
 from .frontend import async_register_card
-from .hub import CameraData, NanitHub, SpeakerData
+from .hub import CameraData, NanitHub, SpeakerData, _clean_uid
 from .local_stream import LocalStreamEntry, async_setup_local_stream, async_unload_local_stream
 from .log_redaction import async_install_stream_token_filter, async_remove_stream_token_filter
 from .sanitize import display_name
@@ -407,10 +407,14 @@ async def _async_migrate_sl_identities(
     if not hub.babies_complete and isinstance(stored_map, dict):
         # A baby whose /babies row could not be read is missing from the
         # resolved map but not from the account, so its saved pairing stays.
-        # A speaker this setup placed, or is saving as unpaired, is not kept twice.
+        # A speaker this setup placed, or is saving as unpaired, is not kept twice,
+        # and a legacy camera key of a baby read this setup is not kept at all.
         placed = set(new_map.values())
+        read_cameras = {baby.camera_uid for baby in hub.babies if baby.camera_uid}
         for key, uid in stored_map.items():
-            if key in new_map or uid in placed:
+            if _clean_uid(key) is None or _clean_uid(uid) is None:
+                continue
+            if key in new_map or key in read_cameras or uid in placed:
                 continue
             if uid in hub.unpaired_speakers:
                 moved_to_unpaired = True

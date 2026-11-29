@@ -109,6 +109,11 @@ async def async_get_config_entry_diagnostics(
         "cameras": async_redact_data(cameras_diag, TO_REDACT),
         "speaker_count": len(speakers_diag),
         "speakers": async_redact_data(speakers_diag, TO_REDACT),
+        "care_log_statistics": (
+            importer.diagnostics()
+            if (importer := entry.runtime_data.care_log_importer) is not None
+            else {"enabled": False}
+        ),
         "local_streaming": (
             async_redact_data(local.diagnostics(), TO_REDACT)
             if (local := entry.runtime_data.local_stream) is not None

@@ -181,6 +181,9 @@ class NanitCamera:
 
         self._state: CameraState = CameraState()
         self._pending: PendingRequests = PendingRequests()
+        # Restarts waiting for their answer. Only a PUT_REBOOT answer may
+        # resolve these ids, since the relay copies other apps' answers here.
+        self._reboot_ids: set[int] = set()
         self._transport: WsTransport = WsTransport(
             session,
             self._on_ws_message,
@@ -570,18 +573,26 @@ class NanitCamera:
         gone out, a lost or late answer is not an error. A refusal raises
         ``NanitRebootRefused``, and a failed send ``NanitTransportError``.
         The relay copies other apps' responses to this socket, so only an
-        answer of the restart's own type counts.
+        answer of the restart's own type resolves it. A connection that has
+        heard nothing for longer than the stale threshold is likely dead, so
+        it raises ``NanitCameraUnavailable`` there too, and sends nothing.
         """
         if self._stopped:
             raise NanitCameraUnavailable(f"Camera {self._uid} is stopped")
         if not self._transport.connected:
             raise NanitCameraUnavailable(f"Camera {self._uid} is not connected")
+        if self._transport.idle_seconds > _STALE_CONNECTION_THRESHOLD:
+            raise NanitCameraUnavailable(
+                f"Camera {self._uid} sent nothing for {self._transport.idle_seconds:.0f} s"
+            )
         request_id = self._pending.next_id()
         data = build_request(request_id, RequestType.PUT_REBOOT, reboot=Reboot(force=True))
         future = self._pending.track(request_id)
+        self._reboot_ids.add(request_id)
         try:
             await self._transport.async_send(data)
         except BaseException:
+            self._reboot_ids.discard(request_id)
             _ = self._pending.resolve(request_id, Response())
             raise
         _LOGGER.info(
@@ -608,26 +619,15 @@ class NanitCamera:
             _LOGGER.info("Camera %s stopped before it answered the restart", self._uid)
             return
         finally:
+            self._reboot_ids.discard(request_id)
             _ = self._pending.resolve(request_id, Response())
         status = getattr(response, "status_code", None)
-        kind = getattr(response, "request_type", None)
         _LOGGER.debug(
-            "Answer to the restart from camera %s: type %s, status %s %s",
+            "Answer to the restart from camera %s: status %s %s",
             self._uid,
-            kind,
             status,
             getattr(response, "status_message", ""),
         )
-        if kind != RequestType.PUT_REBOOT:
-            # Another app's answer that shares our request id, which the relay
-            # copies here. The camera's own answer then arrives unmatched.
-            _LOGGER.info(
-                "An answer of another type (%s) shared the restart's id, "
-                "so camera %s's own answer is unknown",
-                kind,
-                self._uid,
-            )
-            return
         if isinstance(status, int) and status != 200:
             raise NanitRebootRefused(status, getattr(response, "status_message", ""))
         _LOGGER.info("Camera %s accepted the restart", self._uid)
@@ -1080,6 +1080,17 @@ class NanitCamera:
         # RESPONSE — resolve pending request future.
         response = extract_response(msg)
         if response is not None:
+            if (
+                response.request_id in self._reboot_ids
+                and response.request_type != RequestType.PUT_REBOOT
+            ):
+                # Another app's answer sharing a restart's id: not ours.
+                _LOGGER.debug(
+                    "Ignoring an answer of type %s with a restart's id %s",
+                    response.request_type,
+                    response.request_id,
+                )
+                return
             resolved = self._pending.resolve(response.request_id, response)
             if not resolved:
                 _LOGGER.debug(

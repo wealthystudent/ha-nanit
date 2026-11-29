@@ -49,6 +49,8 @@ class FakeCamera:
         self.ack_message = ""
         # True sends an answer with no request type at all.
         self.ack_untyped = False
+        # Another app's answer with our id, sent before the camera's own.
+        self.foreign_first: int | None = None
         self.drop = False
         self.cam._transport = MagicMock()
         self.cam._transport.connected = True
@@ -60,10 +62,13 @@ class FakeCamera:
     async def _send(self, data: bytes) -> None:
         self.raw.append(data)
         req = decode_message(data).request
-        loop = asyncio.get_running_loop()
-        if self.drop:
-            loop.call_soon(self.cam._pending.cancel_all, NanitTransportError("Connection lost"))
-        elif self.ack is not None:
+        frames: list[bytes] = []
+        if self.foreign_first is not None:
+            foreign = Response(request_id=req.id, request_type=self.foreign_first, status_code=200)
+            frames.append(
+                Message(type=MessageType.RESPONSE, response=foreign).SerializePartialToString()
+            )
+        if not self.drop and self.ack is not None:
             response = Response(
                 request_id=req.id,
                 request_type=req.type if self.ack_type is None else self.ack_type,
@@ -72,8 +77,19 @@ class FakeCamera:
             )
             if self.ack_untyped:
                 response.ClearField("request_type")
-            frame = Message(type=MessageType.RESPONSE, response=response).SerializePartialToString()
-            loop.call_soon(self.cam._on_ws_message, frame)
+            frames.append(
+                Message(type=MessageType.RESPONSE, response=response).SerializePartialToString()
+            )
+
+        def deliver() -> None:
+            # One callback, as when the receive loop reads buffered frames
+            # back to back before the waiting restart runs again.
+            for frame in frames:
+                self.cam._on_ws_message(frame)
+            if self.drop:
+                self.cam._pending.cancel_all(NanitTransportError("Connection lost"))
+
+        asyncio.get_running_loop().call_soon(deliver)
 
     @property
     def sent(self) -> list[Request]:
@@ -187,18 +203,56 @@ async def test_cancel_while_sending_leaves_nothing_pending() -> None:
     [(RequestType.PUT_STREAMING, False), (RequestType.GET_STATUS, False), (None, True)],
 )
 async def test_another_apps_answer_with_our_id_is_not_ours(
-    ack_type: int | None, untyped: bool
+    ack_type: int | None, untyped: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The relay copies other apps' answers here, and ids are a small counter."""
     fake = FakeCamera()
     fake.ack = 403
     fake.ack_type = ack_type
     fake.ack_untyped = untyped
+    monkeypatch.setattr(camera_module, "_DEFAULT_REQUEST_TIMEOUT", 0.05)
 
     await fake.cam.async_reboot()
 
     assert len(fake.sent) == 1
     assert fake.cam._pending.pending_count == 0
+
+
+async def test_refusal_after_another_apps_answer_still_raises() -> None:
+    """Another app's answer with our id doesn't end the wait for the camera's own."""
+    fake = FakeCamera(TransportKind.CLOUD)
+    fake.foreign_first = RequestType.PUT_STREAMING
+    fake.ack = 403
+
+    with pytest.raises(NanitRebootRefused):
+        await fake.cam.async_reboot()
+
+    assert len(fake.sent) == 1
+    assert fake.cam._pending.pending_count == 0
+
+
+async def test_drop_after_another_apps_answer_is_not_resent() -> None:
+    fake = FakeCamera(TransportKind.CLOUD)
+    fake.foreign_first = RequestType.PUT_STREAMING
+    fake.drop = True
+
+    await fake.cam.async_reboot()
+
+    assert len(fake.sent) == 1
+    assert fake.cam._pending.pending_count == 0
+    assert fake.cam._reboot_ids == set()
+
+
+async def test_quiet_connection_sends_nothing() -> None:
+    """A session that heard nothing past the stale threshold is likely dead."""
+    fake = FakeCamera(TransportKind.CLOUD)
+    fake.cam._transport.idle_seconds = camera_module._STALE_CONNECTION_THRESHOLD + 1
+
+    with pytest.raises(NanitCameraUnavailable):
+        await fake.cam.async_reboot()
+
+    assert fake.raw == []
+    fake.cam._async_reconnect.assert_not_awaited()
 
 
 async def test_refusal_raises() -> None:

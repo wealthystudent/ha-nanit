@@ -41,7 +41,7 @@ from .local_stream import (
     PUBLISH_WAIT,
     LocalStreamCamera,
 )
-from .log_redaction import async_attach_to_camera_stream, async_detach_from_camera_stream
+from .log_redaction import async_attach_to_camera_stream
 
 PARALLEL_UPDATES = 0
 
@@ -446,7 +446,6 @@ class NanitCameraEntity(NanitEntity, Camera):
         (stopped) camera, which resurrects its WebSocket and redirects the
         camera's push away from the replacement entity's stream.
         """
-        async_detach_from_camera_stream(self.entity_id)
         self._removed = True
         self._invalidate_stream("entity removal")
         if self._local is not None:

@@ -562,10 +562,12 @@ class NanitCamera:
         over whichever connection is up (the app sends it locally, and the
         integration's cameras use the relay). It raises
         ``NanitCameraUnavailable`` when no connection is up, and never opens
-        one for it. It is sent at most once and never through a reconnect: a
-        restarting camera drops the socket, and a retry over the next
-        connection would restart it again. So once the request has gone out,
-        a lost or late answer is not an error. A refusal raises
+        one for it. It is sent at most once and never through a reconnect.
+        The usual request path reconnects and sends again when no answer
+        comes in time or the socket drops. A camera may restart without an
+        answer reaching us, and a local connection drops when it does, so
+        that retry could restart it a second time. So once the request has
+        gone out, a lost or late answer is not an error. A refusal raises
         ``NanitRebootRefused``, and a failed send ``NanitTransportError``.
         The relay copies other apps' responses to this socket, so only an
         answer of the restart's own type counts.
@@ -592,7 +594,8 @@ class NanitCamera:
             return
         except TimeoutError:
             _LOGGER.info(
-                "No answer to the restart from camera %s within %.0f s",
+                "No answer to the restart from camera %s within %.0f s. "
+                "A camera can restart without answering, so this alone isn't a failure",
                 self._uid,
                 _DEFAULT_REQUEST_TIMEOUT,
             )

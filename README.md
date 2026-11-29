@@ -123,7 +123,7 @@ With **Show notes and who logged each entry** on (it is off by default), each ev
 Each camera has a **Restart camera** button in its device's Configuration section. It sends the same restart as **Settings → camera → Advanced → Reboot camera** in the Nanit app. The camera goes offline while it restarts, and the app allows it about two minutes to come back.
 
 - A second press within two minutes is refused, so the camera isn't restarted again while it's coming back.
-- The press waits up to 10 seconds for the camera to answer, and shows an error if the camera refuses. Home Assistant doesn't wait to see the camera come back.
+- The press waits up to 10 seconds for an answer and shows an error if the camera refuses. A camera can restart without answering. In one test no answer came back from a Pro, which stopped streaming about 20 seconds after the press and was back about 90 seconds after it. Home Assistant doesn't wait to see the camera come back.
 - It goes through Nanit's cloud connection, which Home Assistant always uses for the camera. The Nanit app only offers it while it's connected to the camera on your network.
 - The Nanit app only shows this option on second-generation cameras and later, so a first-generation camera may ignore or refuse it.
 - Don't put it on a schedule. The app sends it with its "force" flag set, which may also restart a camera in the middle of a firmware update.

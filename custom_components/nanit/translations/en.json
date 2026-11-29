@@ -121,7 +121,7 @@
           "show_care_log_notes": "Show notes and who logged each entry"
         },
         "data_description": {
-          "care_log_statistics_enabled": "Keeps hourly totals of diaper changes, wet and dirty diapers, bottles, nursing and pumping as long-term statistics, for charts over weeks and months with the Statistics graph card. Reads the history from Nanit once a day and the last day every hour. Anyone who can read statistics can see them. Turning it off stops the import and keeps what is stored.",
+          "care_log_statistics_enabled": "Keeps hourly totals as long-term statistics, which you can chart with the Statistics graph card. Anyone who can read statistics can see them. Turning this off stops saving new totals and keeps the ones already saved.",
           "show_care_log_notes": "Adds each entry's note and who logged it to the calendar. Anyone who can read the calendar can see them, including automations and voice assistants. They aren't stored, so turning this on or off applies to every entry, old ones included."
         }
       }

@@ -96,6 +96,19 @@ class NanitWebRtcRefused(NanitError):
         self.status_message = status_message
 
 
+class NanitRebootRefused(NanitError):
+    """The camera answered a restart with a non-200 status.
+
+    The restart had already been sent when this is raised.
+    """
+
+    def __init__(self, status_code: int, status_message: str = "") -> None:
+
+        super().__init__(f"Camera refused the restart: {status_code} {status_message}".rstrip())
+        self.status_code = status_code
+        self.status_message = status_message
+
+
 class NanitWebRtcClosed(NanitError):
     """A WebRTC session ended before the camera answered its offer."""
 

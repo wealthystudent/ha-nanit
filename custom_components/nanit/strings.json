@@ -137,6 +137,18 @@
     }
   },
   "exceptions": {
+    "restart_in_progress": {
+      "message": "A restart was sent less than two minutes ago. Wait for the camera to come back before restarting it again."
+    },
+    "restart_unavailable": {
+      "message": "The camera isn't connected right now, so it can't be restarted."
+    },
+    "restart_refused": {
+      "message": "The camera refused the restart."
+    },
+    "restart_failed": {
+      "message": "Could not send the restart to the camera."
+    },
     "auth_failed": {
       "message": "Authentication failed: {error}"
     },
@@ -466,6 +478,11 @@
       },
       "camera_power": {
         "name": "Camera Power"
+      }
+    },
+    "button": {
+      "restart": {
+        "name": "Restart camera"
       }
     },
     "switch": {

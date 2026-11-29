@@ -17,6 +17,7 @@ from .exceptions import (
     NanitCameraUnavailable,
     NanitConnectionError,
     NanitError,
+    NanitRebootRefused,
     NanitRequestTimeout,
     NanitTransportError,
     NanitWebRtcClosed,
@@ -53,6 +54,7 @@ from .parsers import (
 from .proto import (
     ControlNightLight,
     ControlSensorDataTransfer,
+    Reboot,
     StreamingStatus,
     WebRtc,
     WebRtcClose,
@@ -552,6 +554,83 @@ class NanitCamera:
     # ------------------------------------------------------------------
     # Streaming
     # ------------------------------------------------------------------
+
+    async def async_reboot(self) -> None:
+        """Restart the camera, as the Nanit app's "Reboot camera" does.
+
+        Sends ``PUT_REBOOT`` with ``force`` set, which is what the app sends,
+        over whichever connection is up (the app sends it locally, and the
+        integration's cameras use the relay). It raises
+        ``NanitCameraUnavailable`` when no connection is up, and never opens
+        one for it. It is sent at most once and never through a reconnect.
+        The usual request path reconnects and sends again when no answer
+        comes in time or the socket drops. A camera may restart without an
+        answer reaching us, and a local connection drops when it does, so
+        that retry could restart it a second time. So once the request has
+        gone out, a lost or late answer is not an error. A refusal raises
+        ``NanitRebootRefused``, and a failed send ``NanitTransportError``.
+        The relay copies other apps' responses to this socket, so only an
+        answer of the restart's own type counts.
+        """
+        if self._stopped:
+            raise NanitCameraUnavailable(f"Camera {self._uid} is stopped")
+        if not self._transport.connected:
+            raise NanitCameraUnavailable(f"Camera {self._uid} is not connected")
+        request_id = self._pending.next_id()
+        data = build_request(request_id, RequestType.PUT_REBOOT, reboot=Reboot(force=True))
+        future = self._pending.track(request_id)
+        try:
+            await self._transport.async_send(data)
+        except BaseException:
+            _ = self._pending.resolve(request_id, Response())
+            raise
+        _LOGGER.info(
+            "Sent a restart to camera %s via %s", self._uid, self._transport.transport_kind.name
+        )
+        try:
+            response = await asyncio.wait_for(future, timeout=_DEFAULT_REQUEST_TIMEOUT)
+        except NanitTransportError:
+            _LOGGER.info("Connection to camera %s dropped after the restart was sent", self._uid)
+            return
+        except TimeoutError:
+            _LOGGER.info(
+                "No answer to the restart from camera %s within %.0f s. "
+                "A camera can restart without answering, so this alone isn't a failure",
+                self._uid,
+                _DEFAULT_REQUEST_TIMEOUT,
+            )
+            return
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                raise
+            # async_stop cancels pending requests, and the restart has gone out.
+            _LOGGER.info("Camera %s stopped before it answered the restart", self._uid)
+            return
+        finally:
+            _ = self._pending.resolve(request_id, Response())
+        status = getattr(response, "status_code", None)
+        kind = getattr(response, "request_type", None)
+        _LOGGER.debug(
+            "Answer to the restart from camera %s: type %s, status %s %s",
+            self._uid,
+            kind,
+            status,
+            getattr(response, "status_message", ""),
+        )
+        if kind != RequestType.PUT_REBOOT:
+            # Another app's answer that shares our request id, which the relay
+            # copies here. The camera's own answer then arrives unmatched.
+            _LOGGER.info(
+                "An answer of another type (%s) shared the restart's id, "
+                "so camera %s's own answer is unknown",
+                kind,
+                self._uid,
+            )
+            return
+        if isinstance(status, int) and status != 200:
+            raise NanitRebootRefused(status, getattr(response, "status_message", ""))
+        _LOGGER.info("Camera %s accepted the restart", self._uid)
 
     async def async_get_stream_rtmps_url(self) -> str:
         """Build RTMPS URL with fresh token.

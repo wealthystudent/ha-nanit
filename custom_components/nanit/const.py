@@ -17,6 +17,7 @@ LOGGER = logging.getLogger(__package__)
 PLATFORMS = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
+    Platform.BUTTON,
     Platform.SWITCH,
     Platform.NUMBER,
     Platform.LIGHT,
@@ -27,7 +28,8 @@ PLATFORMS = [
 ]
 
 # Read-only mode: only the platforms that observe. No platform here controls
-# device settings (camera power/sleep, night light, volume, Sound & Light).
+# device settings (camera power/sleep, night light, volume, Sound & Light)
+# or restarts the camera.
 # The care log calendar only reads, so it stays.
 READ_ONLY_PLATFORMS = [
     Platform.SENSOR,

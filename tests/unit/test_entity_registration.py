@@ -50,6 +50,9 @@ from custom_components.nanit import (
     binary_sensor as binary_sensor_platform,
 )
 from custom_components.nanit import (
+    button as button_platform,
+)
+from custom_components.nanit import (
     calendar as calendar_platform,
 )
 from custom_components.nanit import (
@@ -277,7 +280,7 @@ async def _setup_and_capture(
 
 
 # ---------------------------------------------------------------------------
-# Snapshot tests -- 9 platforms x 3 scenarios
+# Snapshot tests -- 10 platforms x 3 scenarios
 # ---------------------------------------------------------------------------
 
 
@@ -329,6 +332,18 @@ class TestEntityRegistration:
     ) -> None:
         entities = await _setup_and_capture(binary_sensor_platform, scenario_factory())
         assert _serialize_entities(entities) == snapshot
+
+    async def test_button(
+        self,
+        scenario_name: str,
+        scenario_factory: Any,
+        snapshot: SnapshotAssertion,
+    ) -> None:
+        scenario = scenario_factory()
+        entities = await _setup_and_capture(button_platform, scenario)
+        assert _serialize_entities(entities) == snapshot
+        # One restart button per camera
+        assert len(entities) == len(scenario[0])
 
     async def test_switch(
         self,

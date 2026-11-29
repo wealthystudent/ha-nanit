@@ -162,6 +162,7 @@ async def test_read_only_removes_control_entities_and_keeps_observe_ones(
         ent_reg.async_get_or_create("number", DOMAIN, f"{uid}_volume", config_entry=entry),
         ent_reg.async_get_or_create("select", DOMAIN, f"{uid}_sound", config_entry=entry),
         ent_reg.async_get_or_create("media_player", DOMAIN, f"{uid}_speaker", config_entry=entry),
+        ent_reg.async_get_or_create("button", DOMAIN, f"{uid}_restart", config_entry=entry),
     ]
 
     # Entities of other config entries must never be swept: another

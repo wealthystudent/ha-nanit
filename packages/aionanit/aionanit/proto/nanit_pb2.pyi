@@ -70,6 +70,9 @@ class Playback(google.protobuf.message.Message):
     track: Soundtrack
     current: Soundtrack
 
+class Reboot(google.protobuf.message.Message):
+    force: bool
+
 class Request(google.protobuf.message.Message):
     id: int
     type: int
@@ -84,6 +87,7 @@ class Request(google.protobuf.message.Message):
     playback: Playback
     get_control: GetControl
     get_logs: GetLogs
+    reboot: Reboot
     webrtc: WebRtc
 
 class RequestType:
@@ -131,6 +135,7 @@ class RequestType:
     PUT_TCP_REQUEST: int
     GET_STING_START: int
     GET_LOGS_URI: int
+    PUT_REBOOT: int
     PUT_WEBRTC_SERVICE_MESSAGE: int
     @staticmethod
     def Name(number: int) -> str: ...

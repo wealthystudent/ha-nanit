@@ -113,6 +113,44 @@
     }),
   ])
 # ---
+# name: TestEntityRegistration.test_button[baseline]
+  list([
+    dict({
+      'class': 'NanitRestartButton',
+      'device_class': <ButtonDeviceClass.RESTART: 'restart'>,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': <EntityCategory.CONFIG: 'config'>,
+      'translation_key': 'restart',
+      'unique_id': 'cam_1_restart',
+    }),
+  ])
+# ---
+# name: TestEntityRegistration.test_button[full]
+  list([
+    dict({
+      'class': 'NanitRestartButton',
+      'device_class': <ButtonDeviceClass.RESTART: 'restart'>,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': <EntityCategory.CONFIG: 'config'>,
+      'translation_key': 'restart',
+      'unique_id': 'cam_1_restart',
+    }),
+  ])
+# ---
+# name: TestEntityRegistration.test_button[speaker_only]
+  list([
+  ])
+# ---
 # name: TestEntityRegistration.test_calendar[baseline]
   list([
   ])

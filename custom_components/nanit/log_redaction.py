@@ -121,11 +121,10 @@ def camera_stream_logger(entity_id: str) -> str:
 
 @callback
 def async_attach_to_camera_stream(entity_id: str) -> None:
-    """Mask the token in this camera's stream log lines."""
+    """Mask the token in this camera's stream log lines.
+
+    The filter stays when the entity goes away: the worker of the stream it
+    dropped logs its source as it stops, after the removal. A reload adds the
+    same entity_id again, and the shared filter is not added twice.
+    """
     logging.getLogger(camera_stream_logger(entity_id)).addFilter(_FILTER)
-
-
-@callback
-def async_detach_from_camera_stream(entity_id: str) -> None:
-    """Stop filtering this camera's stream logger, when the entity goes away."""
-    logging.getLogger(camera_stream_logger(entity_id)).removeFilter(_FILTER)

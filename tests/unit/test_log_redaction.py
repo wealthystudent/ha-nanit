@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib
 import logging
 import sys
+import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import av
@@ -281,7 +283,9 @@ async def test_real_stream_error_is_masked_on_the_camera_stream_logger(
     assert MASKED in caplog.text
 
 
-async def test_camera_entity_filters_its_stream_logger_while_added(hass: HomeAssistant) -> None:
+async def test_camera_entity_keeps_filtering_its_stream_logger_after_removal(
+    hass: HomeAssistant,
+) -> None:
     coordinator = _push_coordinator(_camera_state(sleep_mode=False))
     entity = NanitCameraEntity(coordinator, MagicMock(uid="cam_1"))
     entity.hass = hass
@@ -293,4 +297,55 @@ async def test_camera_entity_filters_its_stream_logger_while_added(hass: HomeAss
 
     with patch.object(CoordinatorEntity, "async_will_remove_from_hass", AsyncMock()):
         await entity.async_will_remove_from_hass()
-    assert _filters_on(CAMERA_STREAM_LOGGER) == []
+    assert len(_filters_on(CAMERA_STREAM_LOGGER)) == 1
+
+    # A reload adds the same entity_id again.
+    with patch.object(CoordinatorEntity, "async_added_to_hass", AsyncMock()):
+        await entity.async_added_to_hass()
+    assert len(_filters_on(CAMERA_STREAM_LOGGER)) == 1
+
+
+async def test_removed_camera_masks_the_token_as_its_preloaded_stream_stops(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Removal ends a preloaded worker, which logs its source after the entity is gone."""
+    from homeassistant.components.camera import DynamicStreamSettings
+    from homeassistant.components.stream import create_stream
+    from homeassistant.setup import async_setup_component
+
+    assert await async_setup_component(hass, "stream", {})
+    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
+    entity = NanitCameraEntity(coordinator, MagicMock(uid="cam_1"))
+    entity.hass = hass
+    entity.entity_id = CAMERA
+    with patch.object(CoordinatorEntity, "async_added_to_hass", AsyncMock()):
+        await entity.async_added_to_hass()
+    caplog.set_level(logging.DEBUG, logger=CAMERA_STREAM_LOGGER)
+
+    def healthy_worker(*args: Any) -> None:
+        quit_event = args[-1]
+        for _ in range(1000):
+            if quit_event.is_set():
+                return
+            time.sleep(0.01)
+
+    with (
+        patch("homeassistant.components.stream.worker.stream_worker", healthy_worker),
+        patch("homeassistant.components.stream.KeyFrameConverter"),
+    ):
+        stream = create_stream(
+            hass, URL, {}, DynamicStreamSettings(preload_stream=True), stream_label=CAMERA
+        )
+        await stream.start()
+        thread = stream._thread
+        assert thread is not None
+        entity.stream = stream
+        caplog.clear()
+        with patch.object(CoordinatorEntity, "async_will_remove_from_hass", AsyncMock()):
+            await entity.async_will_remove_from_hass()
+        await hass.async_block_till_done()
+        await hass.async_add_executor_job(thread.join, 10)
+
+    assert not thread.is_alive()
+    assert TOKEN not in caplog.text
+    assert MASKED in caplog.text

@@ -55,6 +55,8 @@ export class NanitCard extends LitElement {
   private _lastFrameCount = -1;
   private _frameCountMoves = false;
   private _frameVideo?: HTMLVideoElement;
+  // The <video> that _lastVideoTime was read from.
+  private _timeVideo?: HTMLVideoElement;
   private _sawProgress = false;
   private _stallStrikes = 0;
   private _startupStrikes = 0;
@@ -224,6 +226,18 @@ export class NanitCard extends LitElement {
   // the progress signal. HLS, a browser that doesn't count, and a hidden tab
   // (which a browser may stop decoding for) keep using currentTime.
   private _videoProgressed(video: HTMLVideoElement): boolean {
+    // A new clock, which the old baseline would read as a stall while it
+    // plays. A WebRTC player that takes over from HLS starts near 0, below the
+    // HLS position, so another <video> starts over as on a fresh mount. A
+    // player that restarts its source on the same <video> (a WebRTC retry, a
+    // new HLS url) moves the clock back, so the baseline follows it down, and
+    // a frozen clock that steps back still never counts as progress.
+    if (video !== this._timeVideo) {
+      this._timeVideo = video;
+      this._lastVideoTime = 0;
+    } else if (video.currentTime + STREAM_PROGRESS_EPSILON < this._lastVideoTime) {
+      this._lastVideoTime = video.currentTime;
+    }
     const timeMoved = video.currentTime > this._lastVideoTime + STREAM_PROGRESS_EPSILON;
     if (timeMoved) this._lastVideoTime = video.currentTime;
     if (!video.srcObject || typeof video.getVideoPlaybackQuality !== "function") {
@@ -445,6 +459,7 @@ export class NanitCard extends LitElement {
     // Judge progress from the current position — pre-suspend history must not
     // count for or against the probe verdict.
     if (video) {
+      this._timeVideo = video;
       this._lastVideoTime = video.currentTime;
       if (video.srcObject && typeof video.getVideoPlaybackQuality === "function") {
         this._lastFrameCount = video.getVideoPlaybackQuality().totalVideoFrames;
@@ -484,6 +499,7 @@ export class NanitCard extends LitElement {
     this._lastFrameCount = -1;
     this._frameCountMoves = false;
     this._frameVideo = undefined;
+    this._timeVideo = undefined;
     this._sawProgress = false;
     this._stallStrikes = 0;
     this._startupStrikes = 0;
@@ -503,6 +519,7 @@ export class NanitCard extends LitElement {
     this._lastFrameCount = -1;
     this._frameCountMoves = false;
     this._frameVideo = undefined;
+    this._timeVideo = undefined;
     this._sawProgress = false;
     this._stallStrikes = 0;
     this._startupStrikes = 0;

@@ -183,3 +183,24 @@ def test_webrtc_stall_is_judged_on_decoded_frames() -> None:
     assert "totalVideoFrames" in bundle
     assert bundle.count("document.hidden") >= 2
     assert "===this._frameVideo&&(this._lastFrameCount=" in bundle
+
+
+def test_a_swapped_video_starts_its_own_time_baseline() -> None:
+    """A new clock (a swapped <video> or a restarted source) starts near 0, below the old position."""
+    card = _read(SRC_DIR / "nanit-card.ts")
+    bundle = _read(BUNDLE)
+
+    progressed = card.split("private _videoProgressed(", 1)[1].split("const timeMoved", 1)[0]
+    new_video, went_back = progressed.split("} else if (", 1)
+    assert "if (video !== this._timeVideo) {" in new_video
+    assert "this._lastVideoTime = 0;" in new_video
+    assert went_back.startswith(
+        "video.currentTime + STREAM_PROGRESS_EPSILON < this._lastVideoTime)"
+    )
+    assert "this._lastVideoTime = video.currentTime;" in went_back
+    # Both stream resets forget the video, and the resume probe claims the one it reads.
+    assert card.count("this._timeVideo = undefined;") == 2
+    resume = card.split("pre-suspend history must not", 1)[1].split("_resumeProbeUntil", 1)[0]
+    assert "this._timeVideo = video;" in resume
+    assert "!==this._timeVideo?(this._timeVideo=" in bundle
+    assert ".currentTime+.05<this._lastVideoTime&&(this._lastVideoTime=" in bundle

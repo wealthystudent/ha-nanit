@@ -1018,6 +1018,134 @@ async def test_emptied_speaker_map_is_persisted_when_moved_to_unpaired(
     assert entry.data["unpaired_speakers"] == {"spk_4": "Nursery"}
 
 
+async def test_unread_baby_keeps_its_pairing_while_a_moved_speaker_leaves_the_map(
+    hass: HomeAssistant,
+) -> None:
+    """With a /babies row unread, its saved pairing stays and an unpaired speaker still goes."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "speaker_uid_map": {"baby_4": "spk_4", "baby_5": "spk_5"}}
+    )
+    hub = _migration_hub(speaker_uid_map={}, unpaired_speakers={"spk_4": "Nursery"})
+    hub.babies_complete = False
+    hub.unpaired_from_map = {"spk_4"}
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {"baby_5": "spk_5"}
+    assert entry.data["unpaired_speakers"] == {"spk_4": "Nursery"}
+
+
+async def test_unread_baby_drops_a_saved_pairing_its_speaker_now_unpaired(
+    hass: HomeAssistant,
+) -> None:
+    """A saved pairing whose speaker this setup saves as unpaired is not kept as well."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "speaker_uid_map": {"baby_4": "spk_4", "baby_5": "spk_5"}}
+    )
+    hub = _migration_hub(unpaired_speakers={"spk_5": "Den"})
+    hub.babies_complete = False
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {"baby_4": "spk_4"}
+    assert entry.data["unpaired_speakers"] == {"spk_5": "Den"}
+
+
+async def test_unread_baby_speaker_now_unpaired_can_empty_the_map(hass: HomeAssistant) -> None:
+    """Dropping the only saved pairing for an unpaired speaker writes the empty map."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "speaker_uid_map": {"baby_5": "spk_5"}}
+    )
+    hub = _migration_hub(speaker_uid_map={}, unpaired_speakers={"spk_5": "Den"})
+    hub.babies_complete = False
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {}
+    assert entry.data["unpaired_speakers"] == {"spk_5": "Den"}
+
+
+async def test_complete_setup_drops_a_saved_pairing_of_a_baby_not_on_the_account(
+    hass: HomeAssistant,
+) -> None:
+    """With every /babies row read, a saved pairing of a missing baby is still dropped."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "speaker_uid_map": {"baby_4": "spk_4", "baby_9": "spk_9"}}
+    )
+    hub = _migration_hub()
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {"baby_4": "spk_4"}
+
+
+async def test_unread_baby_setup_keeps_the_live_pairing_over_a_saved_one(
+    hass: HomeAssistant,
+) -> None:
+    """A baby read this setup keeps its new speaker, not the one saved for it before."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "speaker_uid_map": {"baby_4": "spk_old", "baby_5": "spk_5"}}
+    )
+    hub = _migration_hub()
+    hub.babies_complete = False
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {"baby_4": "spk_4", "baby_5": "spk_5"}
+
+
+async def test_unread_baby_setup_does_not_keep_a_speaker_placed_elsewhere(
+    hass: HomeAssistant,
+) -> None:
+    """A speaker saved for an unread baby but now paired with a read one is only kept there."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "speaker_uid_map": {"baby_5": "spk_4"}}
+    )
+    hub = _migration_hub()
+    hub.babies_complete = False
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {"baby_4": "spk_4"}
+
+
+async def test_unread_baby_setup_drops_the_legacy_pairing_of_a_read_camera(
+    hass: HomeAssistant,
+) -> None:
+    """A legacy camera key of a baby read this setup is dropped, an unread one's is kept."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, "speaker_uid_map": {"cam_4": "spk_old", "cam_5": "spk_5"}}
+    )
+    hub = _migration_hub()
+    hub.babies_complete = False
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {"baby_4": "spk_4", "cam_5": "spk_5"}
+
+
+async def test_unread_baby_setup_skips_a_malformed_saved_pairing(hass: HomeAssistant) -> None:
+    """A saved pairing that is not a uid is left out instead of failing setup."""
+    entry = _migration_entry(hass)
+    hass.config_entries.async_update_entry(
+        entry,
+        data={**entry.data, "speaker_uid_map": {"baby_5": ["spk_5"], "baby_6": "spk_6"}},
+    )
+    hub = _migration_hub()
+    hub.babies_complete = False
+
+    await _async_migrate_sl_identities(hass, entry, hub)
+
+    assert entry.data["speaker_uid_map"] == {"baby_4": "spk_4", "baby_6": "spk_6"}
+
+
 async def test_empty_speaker_map_from_a_collapse_is_not_persisted(hass: HomeAssistant) -> None:
     entry = _migration_entry(hass)
     hass.config_entries.async_update_entry(

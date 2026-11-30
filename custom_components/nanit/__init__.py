@@ -42,7 +42,7 @@ from .const import (
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
 from .device_links import async_get_device
 from .frontend import async_register_card
-from .hub import CameraData, NanitHub, SpeakerData
+from .hub import CameraData, NanitHub, SpeakerData, _clean_uid
 from .local_stream import LocalStreamEntry, async_setup_local_stream, async_unload_local_stream
 from .log_redaction import async_install_stream_token_filter, async_remove_stream_token_filter
 from .sanitize import display_name
@@ -423,14 +423,32 @@ async def _async_migrate_sl_identities(
     # consumed the legacy camera-keyed shape. Persisting earlier would
     # destroy the pairing a crashed or interrupted first boot still needs.
     stored_map = entry.data.get("speaker_uid_map", {})
+    new_map = dict(hub.speaker_uid_map)
+    moved_to_unpaired = bool(hub.unpaired_from_map)
+    if not hub.babies_complete and isinstance(stored_map, dict):
+        # A baby whose /babies row could not be read is missing from the
+        # resolved map but not from the account, so its saved pairing stays.
+        # A speaker this setup placed, or is saving as unpaired, is not kept twice,
+        # and a legacy camera key of a baby read this setup is not kept at all.
+        placed = set(new_map.values())
+        read_cameras = {baby.camera_uid for baby in hub.babies if baby.camera_uid}
+        for key, uid in stored_map.items():
+            if _clean_uid(key) is None or _clean_uid(uid) is None:
+                continue
+            if key in new_map or key in read_cameras or uid in placed:
+                continue
+            if uid in hub.unpaired_speakers:
+                moved_to_unpaired = True
+            else:
+                new_map[key] = uid
     # An empty map is only written when this setup emptied it on purpose
     # (speakers moved to unpaired), never after a resolution collapse.
-    if (hub.speaker_uid_map or hub.unpaired_from_map) and hub.speaker_uid_map != stored_map:
+    if (new_map or moved_to_unpaired) and new_map != stored_map:
         hass.config_entries.async_update_entry(
             entry,
-            data={**entry.data, "speaker_uid_map": hub.speaker_uid_map},
+            data={**entry.data, "speaker_uid_map": new_map},
         )
-        LOGGER.debug("Persisted speaker UID map for %d speaker(s)", len(hub.speaker_uid_map))
+        LOGGER.debug("Persisted speaker UID map for %d speaker(s)", len(new_map))
 
     # Unpaired speakers are persisted for the same reason: a failed lookup
     # on a later boot falls back to this list instead of dropping them.

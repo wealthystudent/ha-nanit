@@ -573,18 +573,12 @@ class NanitCamera:
         gone out, a lost or late answer is not an error. A refusal raises
         ``NanitRebootRefused``, and a failed send ``NanitTransportError``.
         The relay copies other apps' responses to this socket, so only an
-        answer of the restart's own type resolves it. A connection that has
-        heard nothing for longer than the stale threshold is likely dead, so
-        it raises ``NanitCameraUnavailable`` there too, and sends nothing.
+        answer of the restart's own type resolves it.
         """
         if self._stopped:
             raise NanitCameraUnavailable(f"Camera {self._uid} is stopped")
         if not self._transport.connected:
             raise NanitCameraUnavailable(f"Camera {self._uid} is not connected")
-        if self._transport.idle_seconds > _STALE_CONNECTION_THRESHOLD:
-            raise NanitCameraUnavailable(
-                f"Camera {self._uid} sent nothing for {self._transport.idle_seconds:.0f} s"
-            )
         request_id = self._pending.next_id()
         data = build_request(request_id, RequestType.PUT_REBOOT, reboot=Reboot(force=True))
         future = self._pending.track(request_id)

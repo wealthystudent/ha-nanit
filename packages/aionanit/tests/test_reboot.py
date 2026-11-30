@@ -243,18 +243,6 @@ async def test_drop_after_another_apps_answer_is_not_resent() -> None:
     assert fake.cam._reboot_ids == set()
 
 
-async def test_quiet_connection_sends_nothing() -> None:
-    """A session that heard nothing past the stale threshold is likely dead."""
-    fake = FakeCamera(TransportKind.CLOUD)
-    fake.cam._transport.idle_seconds = camera_module._STALE_CONNECTION_THRESHOLD + 1
-
-    with pytest.raises(NanitCameraUnavailable):
-        await fake.cam.async_reboot()
-
-    assert fake.raw == []
-    fake.cam._async_reconnect.assert_not_awaited()
-
-
 async def test_refusal_raises() -> None:
     fake = FakeCamera()
     fake.ack = 403

@@ -73,7 +73,7 @@ A run, per baby:
    out would be cleared. Each chunk of stored rows is read again just before
    its write, and when it is no longer what the decision saw (a late write
    landed), the run stops there, so nothing is lowered that a second read
-   has not confirmed.
+   has not confirmed, unless a write is still queued then (below).
 
 Writes are not read back. A write that is lost, or lands after a newer one,
 is repaired by the next full run that reads the stored rows after it has

@@ -678,7 +678,10 @@ async def test_the_first_stored_row_is_the_earliest_of_the_baby_s_series_only(
         async_add_external_statistics(
             hass,
             statistic_metadata(code, series, "Nursery"),
-            [StatisticData(start=when, state=1.0, sum=1.0)],
+            [
+                StatisticData(start=when, state=1.0, sum=1.0),
+                StatisticData(start=when + timedelta(days=1), state=1.0, sum=2.0),
+            ],
         )
     await async_wait_recording_done(hass)
     read = partial(care_log_import._read_first_stored, hass)

@@ -512,3 +512,124 @@ async def test_reconnect_reinit_failure_is_contained() -> None:
     await camera._async_on_reconnected()
 
     camera._async_enable_sensor_push.assert_not_awaited()
+
+
+def _probing_camera(
+    probe_error: BaseException | None = None,
+) -> tuple[NanitCamera, MagicMock, MagicMock]:
+    """A cloud-connected camera with a local IP, ready for _local_probe_loop.
+
+    Returns the camera, its main transport and the temporary probe transport.
+    """
+    camera, _ = _make_camera()
+    camera._stopped = False
+    camera._local_ip = "192.168.1.50"
+    camera._pending = MagicMock()
+
+    transport = MagicMock()
+    transport.transport_kind = TransportKind.CLOUD
+    transport.async_connect_local = AsyncMock()
+    transport.async_connect_cloud = AsyncMock()
+    camera._transport = transport
+    camera._async_request_initial_state = AsyncMock()
+    camera._async_enable_sensor_push = AsyncMock()
+
+    probe = MagicMock()
+    probe.async_connect_local = AsyncMock(side_effect=probe_error)
+    probe.async_close = AsyncMock()
+    return camera, transport, probe
+
+
+async def _run_probe_loop(camera: NanitCamera, probe: MagicMock, *, ticks: int) -> int:
+    """Run the probe loop for at most `ticks` probe intervals; return the sleeps."""
+    sleeps = 0
+
+    async def _tick(_delay: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps > ticks:
+            camera._stopped = True
+
+    with (
+        patch("aionanit.camera.asyncio.sleep", AsyncMock(side_effect=_tick)),
+        patch("aionanit.camera.WsTransport", MagicMock(return_value=probe)),
+    ):
+        await asyncio.wait_for(camera._local_probe_loop(), timeout=1.0)
+    return sleeps
+
+
+@pytest.mark.asyncio
+async def test_local_probe_promotes_to_local_and_stops() -> None:
+    camera, transport, probe = _probing_camera()
+
+    sleeps = await _run_probe_loop(camera, probe, ticks=3)
+
+    assert sleeps == 1  # stopped probing once on local
+    probe.async_connect_local.assert_awaited_once_with("192.168.1.50", "test_token")
+    probe.async_close.assert_awaited_once()
+    (err,), _ = camera._pending.cancel_all.call_args
+    assert isinstance(err, NanitTransportError)
+    transport.async_connect_local.assert_awaited_once_with("192.168.1.50", "test_token")
+    transport.async_connect_cloud.assert_not_awaited()
+    camera._async_request_initial_state.assert_awaited_once()
+    camera._async_enable_sensor_push.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "probe_error",
+    [NanitConnectionError("refused"), NanitTransportError("reset"), TimeoutError()],
+)
+async def test_local_probe_failure_stays_on_cloud(probe_error: BaseException) -> None:
+    camera, transport, probe = _probing_camera(probe_error)
+
+    sleeps = await _run_probe_loop(camera, probe, ticks=2)
+
+    assert sleeps == 3  # kept probing every interval
+    assert probe.async_connect_local.await_count == 2
+    assert probe.async_close.await_count == 2
+    camera._pending.cancel_all.assert_not_called()
+    transport.async_connect_local.assert_not_awaited()
+    transport.async_connect_cloud.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_local_promotion_restores_cloud() -> None:
+    camera, transport, probe = _probing_camera()
+    transport.async_connect_local.side_effect = NanitConnectionError("403")
+
+    sleeps = await _run_probe_loop(camera, probe, ticks=1)
+
+    assert sleeps == 2  # still probing after the restore
+    transport.async_connect_cloud.assert_awaited_once_with("cam_uid_1", "test_token")
+    camera._async_enable_sensor_push.assert_awaited_once()
+    camera._async_request_initial_state.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_probe_loop_survives_failed_cloud_restore() -> None:
+    """Local promotion and the cloud restore both fail: the loop keeps going.
+
+    The transport is left down here; the health check watchdog brings it
+    back (test_health_check_schedules_recovery_when_disconnected).
+    """
+    camera, transport, probe = _probing_camera()
+    transport.async_connect_local.side_effect = NanitConnectionError("403")
+    transport.async_connect_cloud.side_effect = NanitConnectionError("cloud down")
+
+    sleeps = await _run_probe_loop(camera, probe, ticks=2)
+
+    assert sleeps == 3
+    assert transport.async_connect_cloud.await_count == 2
+    camera._async_enable_sensor_push.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_local_probe_stops_when_already_local() -> None:
+    camera, transport, probe = _probing_camera()
+    transport.transport_kind = TransportKind.LOCAL
+
+    sleeps = await _run_probe_loop(camera, probe, ticks=3)
+
+    assert sleeps == 1
+    probe.async_connect_local.assert_not_awaited()

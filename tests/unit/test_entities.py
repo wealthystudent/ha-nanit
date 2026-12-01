@@ -430,6 +430,119 @@ async def test_media_player_set_volume_level_calls_set_settings_with_volume() ->
     camera.async_set_settings.assert_awaited_once_with(volume=42)
 
 
+_MP_MONOTONIC = "custom_components.nanit.media_player.time.monotonic"
+
+
+def _media_player(playing: bool, track: str | None = "Waves.wav") -> NanitMediaPlayer:
+    coordinator = _push_coordinator(
+        _camera_state(playback=PlaybackState(playing=playing, current_track=track))
+    )
+    camera = MagicMock(uid="cam_1")
+    camera.async_start_playback = AsyncMock()
+    camera.async_stop_playback = AsyncMock()
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    return entity
+
+
+def _push_playback(
+    entity: NanitMediaPlayer, playing: bool, track: str | None = "Waves.wav"
+) -> None:
+    entity.coordinator.data = _camera_state(
+        playback=PlaybackState(playing=playing, current_track=track)
+    )
+    entity._handle_coordinator_update()
+
+
+async def test_media_player_play_is_optimistic_until_grace_expires() -> None:
+    entity = _media_player(playing=False)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_media_play()
+        assert entity.state is MediaPlayerState.PLAYING
+
+    # The camera never confirmed: once the grace window ends, its state wins.
+    with patch(_MP_MONOTONIC, return_value=116.0):
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_stale_push_is_suppressed_during_grace() -> None:
+    entity = _media_player(playing=True)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_media_stop()
+    with patch(_MP_MONOTONIC, return_value=105.0):
+        _push_playback(entity, playing=True)  # stale echo from before the stop
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_confirming_push_ends_grace() -> None:
+    entity = _media_player(playing=False)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+    with patch(_MP_MONOTONIC, return_value=101.0):
+        _push_playback(entity, playing=True, track="Birds.wav")
+    # Grace is over, so a later stop from the camera shows right away.
+    with patch(_MP_MONOTONIC, return_value=102.0):
+        _push_playback(entity, playing=False, track="Birds.wav")
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_push_after_grace_is_accepted() -> None:
+    entity = _media_player(playing=False)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+    with patch(_MP_MONOTONIC, return_value=120.0):
+        _push_playback(entity, playing=False, track="Waves.wav")
+        assert entity.state is MediaPlayerState.IDLE
+        assert entity.source == "Waves.wav"
+
+
+async def test_media_player_select_source_shows_track_during_grace() -> None:
+    entity = _media_player(playing=False, track="Waves.wav")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+    with patch(_MP_MONOTONIC, return_value=110.0):
+        assert entity.state is MediaPlayerState.PLAYING
+        assert entity.source == "Birds.wav"
+    with patch(_MP_MONOTONIC, return_value=116.0):
+        assert entity.source == "Waves.wav"
+
+
+async def test_media_player_failed_play_rolls_back() -> None:
+    entity = _media_player(playing=False)
+    entity._camera.async_start_playback.side_effect = RuntimeError("camera offline")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        with pytest.raises(RuntimeError):
+            await entity.async_media_play()
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_failed_stop_rolls_back() -> None:
+    entity = _media_player(playing=True)
+    entity._camera.async_stop_playback.side_effect = RuntimeError("camera offline")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        with pytest.raises(RuntimeError):
+            await entity.async_media_stop()
+        assert entity.state is MediaPlayerState.PLAYING
+
+
+async def test_media_player_failed_select_source_rolls_back() -> None:
+    entity = _media_player(playing=False, track="Waves.wav")
+    entity._camera.async_start_playback.side_effect = RuntimeError("camera offline")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        with pytest.raises(RuntimeError):
+            await entity.async_select_source("Birds.wav")
+        assert entity.state is MediaPlayerState.IDLE
+        assert entity.source == "Waves.wav"
+
+
 async def test_camera_entity_is_on_false_when_sleep_mode_enabled(
     hass: HomeAssistant,
 ) -> None:

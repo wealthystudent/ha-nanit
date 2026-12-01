@@ -11,7 +11,14 @@ import pytest
 
 from aionanit.exceptions import NanitConnectionError, NanitTransportError
 from aionanit.models import ConnectionState, TransportKind
-from aionanit.ws.transport import WsTransport
+from aionanit.proto import Message, MessageType
+from aionanit.ws.protocol import build_keepalive, decode_message
+from aionanit.ws.transport import (
+    _BACKOFF_FACTOR,
+    _INITIAL_BACKOFF,
+    _MAX_BACKOFF,
+    WsTransport,
+)
 
 
 def _make_transport(
@@ -861,3 +868,216 @@ class TestCloseDuringReconnect:
             if not task.done() and "WsTransport" in task.get_coro().__qualname__
         ]
         assert left == []
+        await t.async_close()
+
+
+def _fed_ws() -> tuple[AsyncMock, asyncio.Queue[aiohttp.WSMessage | BaseException]]:
+    """A connected mock WebSocket whose frames the test feeds through a queue.
+
+    The receive loop keeps reading until the test queues a close frame or an
+    exception, so it can be checked while it is still running.
+    """
+    queue: asyncio.Queue[aiohttp.WSMessage | BaseException] = asyncio.Queue()
+    mock_ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+    mock_ws.closed = False
+
+    async def _aiter(self_=None):
+        while True:
+            item = await queue.get()
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    mock_ws.__aiter__ = _aiter
+    return mock_ws, queue
+
+
+def _binary(data: bytes) -> aiohttp.WSMessage:
+    return aiohttp.WSMessage(aiohttp.WSMsgType.BINARY, data, None)
+
+
+async def _drain() -> None:
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+class TestRecvLoopResilience:
+    async def test_malformed_frame_does_not_kill_the_connection(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """One bad protobuf frame is dropped; the loop and socket stay up."""
+        decoded: list[Message] = []
+        t, session, _, conn_cb = _make_transport(
+            on_message=MagicMock(side_effect=lambda data: decoded.append(decode_message(data)))
+        )
+        mock_ws, frames = _fed_ws()
+        session.ws_connect = AsyncMock(return_value=mock_ws)
+        await t.async_connect_cloud("cam1", "tok1")
+        t._reconnect_loop = AsyncMock()
+
+        frames.put_nowait(_binary(b"\xff\xff\xff"))
+        frames.put_nowait(_binary(build_keepalive()))
+        await _drain()
+
+        assert [m.type for m in decoded] == [MessageType.KEEPALIVE]
+        assert "Ignoring malformed Nanit WebSocket frame" in caplog.text
+        assert t._recv_task is not None and not t._recv_task.done()
+        assert t.connected is True
+        t._reconnect_loop.assert_not_called()
+        assert conn_cb.call_args[0][0] == ConnectionState.CONNECTED
+
+        await t.async_close()
+
+    @pytest.mark.parametrize(
+        "msg_type",
+        [
+            aiohttp.WSMsgType.CLOSE,
+            aiohttp.WSMsgType.CLOSING,
+            aiohttp.WSMsgType.CLOSED,
+            aiohttp.WSMsgType.ERROR,
+        ],
+    )
+    async def test_close_or_error_frame_schedules_reconnect(
+        self, msg_type: aiohttp.WSMsgType
+    ) -> None:
+        t, session, msg_cb, _ = _make_transport()
+        mock_ws, frames = _fed_ws()
+        mock_ws.exception = MagicMock(return_value=None)
+        session.ws_connect = AsyncMock(return_value=mock_ws)
+        await t.async_connect_cloud("cam1", "tok1")
+        t._reconnect_loop = AsyncMock()
+
+        frames.put_nowait(aiohttp.WSMessage(msg_type, None, None))
+        frames.put_nowait(_binary(b"\x08\x00"))  # never read: the loop has stopped
+        await _drain()
+
+        assert t._recv_task is not None and t._recv_task.done()
+        t._reconnect_loop.assert_awaited_once()
+        msg_cb.assert_not_called()
+
+        await t.async_close()
+
+    async def test_read_exception_schedules_reconnect(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        t, session, _, _ = _make_transport()
+        mock_ws, frames = _fed_ws()
+        session.ws_connect = AsyncMock(return_value=mock_ws)
+        await t.async_connect_cloud("cam1", "tok1")
+        t._reconnect_loop = AsyncMock()
+
+        frames.put_nowait(aiohttp.ClientPayloadError("truncated frame"))
+        await _drain()
+
+        assert "Recv loop error" in caplog.text
+        t._reconnect_loop.assert_awaited_once()
+
+        await t.async_close()
+
+    async def test_no_reconnect_after_explicit_close(self) -> None:
+        t, session, _, _ = _make_transport()
+        mock_ws, frames = _fed_ws()
+        session.ws_connect = AsyncMock(return_value=mock_ws)
+        await t.async_connect_cloud("cam1", "tok1")
+        t._reconnect_loop = AsyncMock()
+        t._closed = True
+
+        frames.put_nowait(aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, None, None))
+        await _drain()
+
+        t._reconnect_loop.assert_not_called()
+        await t.async_close()
+
+
+class TestKeepalive:
+    async def test_sends_keepalive_frames(self) -> None:
+        t, session, _, _ = _make_transport()
+        mock_ws, _frames = _fed_ws()
+        session.ws_connect = AsyncMock(return_value=mock_ws)
+
+        with patch("aionanit.ws.transport._KEEPALIVE_INTERVAL", 0):
+            await t.async_connect_cloud("cam1", "tok1")
+            await _drain()
+
+        mock_ws.send_bytes.assert_awaited_with(build_keepalive())
+        await t.async_close()
+
+    async def test_send_failure_closes_and_reconnects(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        t, session, _, _ = _make_transport()
+        mock_ws, _frames = _fed_ws()
+        mock_ws.send_bytes = AsyncMock(side_effect=ConnectionResetError("gone"))
+        session.ws_connect = AsyncMock(return_value=mock_ws)
+
+        with patch("aionanit.ws.transport._KEEPALIVE_INTERVAL", 0):
+            await t.async_connect_cloud("cam1", "tok1")
+            t._reconnect_loop = AsyncMock()
+            await _drain()
+
+        assert "Keepalive send failed" in caplog.text
+        mock_ws.close.assert_awaited()
+        assert t._keepalive_task is not None and t._keepalive_task.done()
+        t._reconnect_loop.assert_awaited_once()
+
+        await t.async_close()
+
+
+class TestReconnectBackoff:
+    async def test_backs_off_between_failed_attempts(self) -> None:
+        t, session, _, conn_cb = _make_transport()
+        t._url = "wss://api.nanit.com/focus/cameras/cam1/user_connect"
+        t._headers = {"Authorization": "Bearer token"}
+        t._transport_kind = TransportKind.CLOUD
+        t._closed = False
+
+        mock_ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+        mock_ws.closed = False
+        mock_ws.__aiter__ = MagicMock(return_value=iter([]))
+        session.ws_connect = AsyncMock(
+            side_effect=[aiohttp.ClientError("down"), TimeoutError(), mock_ws]
+        )
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        t._reconnect_task = asyncio.current_task()
+        with (
+            patch("aionanit.ws.transport.asyncio.sleep", side_effect=_record_sleep),
+            patch("aionanit.ws.transport.random.random", return_value=0.5),
+        ):
+            await t._reconnect_loop()
+
+        assert session.ws_connect.await_count == 3
+        # The loop grows the backoff before its first sleep, so the first wait is
+        # already one step up from _INITIAL_BACKOFF. That is how the code works today.
+        first = _INITIAL_BACKOFF * _BACKOFF_FACTOR
+        assert sleeps == pytest.approx([first + 0.5, first * _BACKOFF_FACTOR + 0.5])
+        assert conn_cb.call_args[0] == (ConnectionState.CONNECTED, TransportKind.CLOUD, None)
+
+        await t.async_close()
+
+    async def test_backoff_is_capped(self) -> None:
+        t, session, _, _ = _make_transport()
+        t._url = "wss://api.nanit.com/focus/cameras/cam1/user_connect"
+        t._closed = False
+        session.ws_connect = AsyncMock(side_effect=aiohttp.ClientError("down"))
+        sleeps: list[float] = []
+
+        async def _record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+            if len(sleeps) == 12:
+                t._closed = True
+
+        t._reconnect_task = asyncio.current_task()
+        with (
+            patch("aionanit.ws.transport.asyncio.sleep", side_effect=_record_sleep),
+            patch("aionanit.ws.transport.random.random", return_value=0.0),
+        ):
+            await t._reconnect_loop()
+
+        assert sleeps[-1] == _MAX_BACKOFF
+        assert sleeps == sorted(sleeps)
+
+        await t.async_close()

@@ -339,8 +339,9 @@ def _read_stored_from(hass: HomeAssistant, sids: set[str], hour: int) -> bool:
 def _read_first_stored(hass: HomeAssistant, sids: set[str]) -> int | None:
     """Return the hour of the first stored row of any of some statistics, None without rows.
 
-    One row per statistic, from the recorder's index on its id and start:
-    asking for months would load every hourly row to build them.
+    Rows before ``HISTORY_EARLIEST`` are left out, as a full run reads no
+    earlier. One row per statistic, from the recorder's index on its id and
+    start: asking for months would load every hourly row to build them.
     """
     with session_scope(hass=hass, read_only=True) as session:
         metadata = get_instance(hass).statistics_meta_manager.get_many(session, statistic_ids=sids)
@@ -350,7 +351,10 @@ def _read_first_stored(hass: HomeAssistant, sids: set[str]) -> int | None:
             if (
                 start := session.scalar(
                     select(Statistics.start_ts)
-                    .where(Statistics.metadata_id == metadata_id)
+                    .where(
+                        Statistics.metadata_id == metadata_id,
+                        Statistics.start_ts >= HISTORY_EARLIEST.timestamp(),
+                    )
                     .order_by(Statistics.start_ts)
                     .limit(1)
                 )

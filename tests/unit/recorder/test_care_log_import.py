@@ -669,10 +669,13 @@ async def test_a_full_run_reads_back_to_the_first_stored_row(
 async def test_the_first_stored_row_is_the_earliest_of_the_baby_s_series_only(
     recorder_mock: Recorder, hass: HomeAssistant
 ) -> None:
+    """The earliest row since HISTORY_EARLIEST, in a series between others, one without rows."""
     other = baby_code("another_baby")
     for code, series, when in (
         (CODE, S.DIAPER_CHANGES, _at(TUE, 3)),
         (CODE, S.BOTTLE_VOLUME, _at(MON, 9)),
+        (CODE, S.NURSING_TIME, _at(TUE, 5)),
+        (CODE, S.PUMPING_TIME, datetime(2013, 12, 30, 23, tzinfo=UTC)),
         (other, S.BOTTLE_VOLUME, _at(MON, 2)),
     ):
         async_add_external_statistics(
@@ -683,6 +686,8 @@ async def test_the_first_stored_row_is_the_earliest_of_the_baby_s_series_only(
                 StatisticData(start=when + timedelta(days=1), state=1.0, sum=2.0),
             ],
         )
+    # Metadata without rows.
+    async_add_external_statistics(hass, statistic_metadata(CODE, S.PUMPED_VOLUME, "Nursery"), [])
     await async_wait_recording_done(hass)
     read = partial(care_log_import._read_first_stored, hass)
     sids = {statistic_id(CODE, series) for series in CareLogSeries}

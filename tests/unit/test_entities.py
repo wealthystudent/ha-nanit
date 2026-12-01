@@ -852,6 +852,24 @@ async def test_reconnect_within_grace_cancels_timer(hass: HomeAssistant) -> None
     assert coordinator.async_update_listeners.call_count == baseline_calls
 
 
+@pytest.mark.asyncio
+async def test_manual_refresh_returns_the_camera_state(hass: HomeAssistant) -> None:
+    """update_entity refreshes a push coordinator without failing it."""
+    entry = MockConfigEntry(domain="nanit", data={}, version=2, unique_id="test@example.com")
+    entry.add_to_hass(hass)
+
+    camera = MagicMock(uid="cam_1", baby_uid="baby_1")
+    camera.state = _camera_state(temperature=21.0)
+    coordinator = NanitPushCoordinator(hass, entry, camera, MOCK_BABY_1)
+    coordinator.async_set_updated_data(camera.state)
+    camera.state = _camera_state(temperature=23.0)
+
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.data is camera.state
+
+
 def test_camera_keeps_stream_on_reconnection() -> None:
     from datetime import UTC, datetime
 

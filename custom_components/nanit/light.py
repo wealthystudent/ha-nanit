@@ -40,6 +40,12 @@ _COMMAND_GRACE_PERIOD: float = 15.0
 _BRIGHTNESS_SCALE: tuple[float, float] = (1, 100)
 
 
+def _device_brightness(ha_brightness: int) -> int:
+    """Return the camera's 1-100 night light brightness for an HA brightness."""
+    # Never 0: brightness 1 and 2 would floor to 0, which the camera's scale lacks.
+    return max(1, int(brightness_to_value(_BRIGHTNESS_SCALE, ha_brightness)))
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: NanitConfigEntry,
@@ -137,9 +143,7 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
                         self._command_is_on = None
                         self._attr_is_on = new_is_on
                     if self._command_brightness is not None and new_device_brightness is not None:
-                        expected_device = int(
-                            brightness_to_value(_BRIGHTNESS_SCALE, self._command_brightness)
-                        )
+                        expected_device = _device_brightness(self._command_brightness)
                         if new_device_brightness == expected_device:
                             self._command_brightness = None
                             self._attr_brightness = value_to_brightness(
@@ -182,7 +186,7 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
 
         try:
             if ATTR_BRIGHTNESS in kwargs:
-                device_val = int(brightness_to_value(_BRIGHTNESS_SCALE, kwargs[ATTR_BRIGHTNESS]))
+                device_val = _device_brightness(kwargs[ATTR_BRIGHTNESS])
                 await self._camera.async_set_settings(night_light_brightness=device_val)
             await self._camera.async_set_control(night_light=NightLightState.ON)
         except Exception:

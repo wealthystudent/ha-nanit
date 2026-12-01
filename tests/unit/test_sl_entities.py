@@ -1423,6 +1423,30 @@ async def test_night_light_turn_on_with_brightness_calls_settings_and_control() 
     assert entity.brightness == 128
 
 
+@pytest.mark.parametrize("ha_brightness", [1, 2])
+async def test_night_light_lowest_brightness_sends_one_not_zero(ha_brightness: int) -> None:
+    """The camera's scale starts at 1, so the lowest HA brightness must not send 0."""
+    entity, camera = _night_light_entity(night_light=NightLightState.OFF)
+
+    await entity.async_turn_on(**{ATTR_BRIGHTNESS: ha_brightness})
+
+    camera.async_set_settings.assert_awaited_once_with(night_light_brightness=1)
+
+    # The camera's echo of 1 confirms the command.
+    entity.coordinator.data = CameraState(
+        sensors=SensorState(temperature=22.5, humidity=50.0, light=100),
+        settings=SettingsState(
+            volume=50, sleep_mode=False, night_vision=True, night_light_brightness=1
+        ),
+        control=ControlState(night_light=NightLightState.ON),
+        connection=ConnectionInfo(state=ConnectionState.CONNECTED),
+    )
+    entity._handle_coordinator_update()
+
+    assert entity._command_brightness is None
+    assert entity.brightness == value_to_brightness(_BRIGHTNESS_SCALE, 1)
+
+
 async def test_night_light_turn_on_reverts_on_error() -> None:
     entity, camera = _night_light_entity(night_light=NightLightState.OFF)
     camera.async_set_control.side_effect = RuntimeError("fail")

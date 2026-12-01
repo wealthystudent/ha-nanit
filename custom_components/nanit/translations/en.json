@@ -133,7 +133,8 @@
       "speaker_already_found": "This machine is already found automatically and needs no ID."
     },
     "abort": {
-      "no_speakers": "This account has no Sound & Light Machine paired with a baby. Unpaired machines are found automatically and need no address."
+      "no_speakers": "This account has no Sound & Light Machine paired with a baby. Unpaired machines are found automatically and need no address.",
+      "not_loaded": "Nanit is not set up right now, so its devices are unknown. Try again once the integration has loaded."
     }
   },
   "exceptions": {

@@ -994,6 +994,43 @@ async def test_options_flow_selector_lists_only_babies_with_a_speaker(
     assert result_data["data"][CONF_SPEAKER_IPS] == {"spk_2": "192.168.1.26"}
 
 
+async def test_options_flow_ip_branch_aborts_when_the_entry_is_not_loaded(
+    hass: HomeAssistant,
+) -> None:
+    """An entry that failed setup or is retrying has no hub, so the IP branch aborts."""
+    hass = await _resolve_hass(hass)
+    entry = MockConfigEntry(domain=DOMAIN, options={})
+    entry.add_to_hass(hass)
+
+    result = await _open_device_options(hass, entry)
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "not_loaded"
+
+
+async def test_options_flow_ip_step_aborts_when_the_entry_unloads_meanwhile(
+    hass: HomeAssistant,
+) -> None:
+    """The entry unloading between opening the IP form and saving it aborts the flow."""
+    hass = await _resolve_hass(hass)
+    entry = MockConfigEntry(domain=DOMAIN, options={})
+    entry.runtime_data = SimpleNamespace(
+        hub=SimpleNamespace(babies=[_BABY_WITH_SPEAKER], speaker_uid_map={"baby_1": "spk_1"})
+    )
+    entry.add_to_hass(hass)
+
+    result = await _open_device_options(hass, entry)
+    assert result.get("step_id") == "camera_ip"
+    del entry.runtime_data
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_SPEAKER_IP: "192.168.1.26"}
+    )
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "not_loaded"
+    assert CONF_SPEAKER_IPS not in entry.options
+
+
 async def test_options_flow_selector_skips_a_camera_only_baby(hass: HomeAssistant) -> None:
     """With one speaker baby among camera-only ones, the selector is skipped."""
     hass = await _resolve_hass(hass)

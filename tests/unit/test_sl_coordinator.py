@@ -223,6 +223,21 @@ class TestRestoreState:
         sl.restore_state.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_manual_refresh_returns_the_machine_state(hass: HomeAssistant) -> None:
+    """update_entity refreshes the push coordinator without failing it."""
+    entry = _make_entry(hass)
+    sl = _make_mock_sound_light(connected=True)
+    coord = NanitSoundLightCoordinator(hass, entry, sl, MOCK_BABY_1)
+    coord.async_set_updated_data(SoundLightFullState(power_on=False))
+    sl.state = SoundLightFullState(power_on=True)
+
+    await coord.async_refresh()
+
+    assert coord.last_update_success is True
+    assert coord.data is sl.state
+
+
 class TestClampRestoredValue:
     """Tests for _clamp_restored_value validation/clamping."""
 

@@ -559,7 +559,7 @@ class NanitHub:
             "Reloading integration to register entities.",
             ", ".join(display_name(b.name, b.uid) for b in recovered),
         )
-        self._hass.async_create_task(self._hass.config_entries.async_reload(self._entry.entry_id))
+        self._hass.config_entries.async_schedule_reload(self._entry.entry_id)
 
     async def async_get_babies_tolerant(self) -> list[Baby]:
         """Fetch babies, tolerating rows without a camera.

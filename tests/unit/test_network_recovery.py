@@ -54,6 +54,19 @@ async def test_recovered_camera_schedules_reload_once(
         assert mock_reload.await_count == 1
 
 
+async def test_recovered_camera_reload_goes_through_schedule_reload(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """The recovered camera reload goes through HA's async_schedule_reload."""
+    baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1", camera_connected=True)
+    entry = _make_entry(hass)
+
+    with patch.object(hass.config_entries, "async_schedule_reload") as schedule_reload:
+        _make_hub(hass, entry, {"cam_1"})._async_reload_recovered_cameras([baby])
+
+    schedule_reload.assert_called_once_with(entry.entry_id)
+
+
 async def test_reload_marker_survives_the_reload(
     hass: HomeAssistant, mock_nanit_client: MagicMock
 ) -> None:

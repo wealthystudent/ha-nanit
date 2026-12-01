@@ -142,6 +142,10 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
         self.connected = self.camera.connected
         self.async_set_updated_data(self.camera.state)
 
+    async def _async_update_data(self) -> CameraState:
+        """Return the current state for a manual refresh such as update_entity."""
+        return self.camera.state
+
     @callback
     def _on_camera_event(self, event: CameraEvent) -> None:
         """Handle a push event from NanitCamera.subscribe()."""
@@ -821,6 +825,10 @@ class NanitSoundLightCoordinator(DataUpdateCoordinator[SoundLightFullState]):
                 )
 
         self.async_set_updated_data(state)
+
+    async def _async_update_data(self) -> SoundLightFullState:
+        """Return the current state for a manual refresh such as update_entity."""
+        return self.sound_light.state
 
     async def _async_restore_state(self) -> SoundLightFullState | None:
         """Load persisted S&L state from HA storage."""

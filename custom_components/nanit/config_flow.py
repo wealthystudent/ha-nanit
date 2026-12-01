@@ -44,7 +44,7 @@ from .const import (
     is_stream_stills,
     local_stream_default,
 )
-from .hub import _clean_uid
+from .hub import NanitHub, _clean_uid
 from .sanitize import display_name
 
 # Home Assistant types its flow schemas with probatio from 2026.10. At runtime
@@ -413,9 +413,16 @@ class NanitOptionsFlow(OptionsFlow):
         """Initialize."""
         self._selected_baby_uid: str = ""
 
-    def _selected_baby(self) -> Any:
+    def _hub(self) -> NanitHub | None:
+        """Return the entry's hub, or None when the entry is not loaded."""
+        hub: NanitHub | None = getattr(
+            getattr(self.config_entry, "runtime_data", None), "hub", None
+        )
+        return hub
+
+    def _selected_baby(self, hub: NanitHub) -> Any:
         """Return the Baby row for the current selection, or None."""
-        for baby in self.config_entry.runtime_data.hub.babies:
+        for baby in hub.babies:
             if baby.uid == self._selected_baby_uid:
                 return baby
         return None
@@ -454,7 +461,7 @@ class NanitOptionsFlow(OptionsFlow):
             uid = _normalize_speaker_uid(str(user_input.get(CONF_SPEAKER_UID, "")))
             name = str(user_input.get(CONF_MANUAL_SPEAKER_NAME, "")).strip()
             speaker_ip = str(user_input.get(CONF_SPEAKER_IP, "")).strip()
-            hub = getattr(getattr(self.config_entry, "runtime_data", None), "hub", None)
+            hub = self._hub()
             paired = {u.upper() for u in getattr(hub, "speaker_uid_map", {}).values()}
             unpaired = {u.upper() for u in getattr(hub, "unpaired_speakers", {})}
             if uid is None:
@@ -617,7 +624,9 @@ class NanitOptionsFlow(OptionsFlow):
 
     async def async_step_device(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Select which baby's devices to configure."""
-        hub = self.config_entry.runtime_data.hub
+        hub = self._hub()
+        if hub is None:
+            return self.async_abort(reason="not_loaded")
         # Only Sound & Light Machines take a local IP (#176).
         babies = [baby for baby in hub.babies if hub.speaker_uid_map.get(baby.uid)]
 
@@ -653,8 +662,10 @@ class NanitOptionsFlow(OptionsFlow):
         """Configure IPs for the selected baby's devices."""
         errors: dict[str, str] = {}
 
-        hub = self.config_entry.runtime_data.hub
-        baby = self._selected_baby()
+        hub = self._hub()
+        if hub is None:
+            return self.async_abort(reason="not_loaded")
+        baby = self._selected_baby(hub)
         speaker_uid: str | None = hub.speaker_uid_map.get(baby.uid) if baby else None
         if baby is None or speaker_uid is None:
             return self.async_abort(reason="no_speakers")

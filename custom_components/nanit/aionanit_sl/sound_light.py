@@ -33,7 +33,7 @@ import dataclasses
 import logging
 import struct
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, TypedDict
 
 import aiohttp
 
@@ -133,6 +133,7 @@ def _command_to_device_fields(kwargs: dict[str, Any]) -> dict[str, Any]:
 # used when a rollback must return a field to "never known" (the view entry
 # is popped, and the published model field must go back to None too).
 _VIEW_TO_MODEL: dict[str, tuple[str, ...]] = {
+    "current_sound": ("sound_on",),
     "is_on": ("power_on",),
     "brightness": ("brightness",),
     "volume": ("volume",),
@@ -141,6 +142,14 @@ _VIEW_TO_MODEL: dict[str, tuple[str, ...]] = {
     "hue": ("color_r",),
     "saturation": ("color_g",),
 }
+
+
+class _Restores(TypedDict, total=False):
+    """Remembered restore values a batch snapshots (see _apply_optimistic_state)."""
+
+    track: tuple[str | None, str | None]  # (_last_track, published current_track)
+    color: dict[str, float] | None
+    brightness: float | None
 
 
 def _has_usable_state(state: dict[str, Any]) -> bool:
@@ -192,11 +201,14 @@ class NanitSoundLight:
         # The snapshot accumulates alongside the pending batch and travels
         # with it into the flush, so overlapping batches can't clear or
         # restore each other's rollback baselines. Flush tasks live in a set
-        # so a second batch can't orphan a still-running first flush.
+        # so a second batch can't orphan a still-running first flush. The
+        # send lock keeps batches reaching the device in the order queued.
         self._pending_commands: dict[str, Any] = {}
         self._pending_snapshot: dict[str, Any] = {}
+        self._pending_restores: _Restores = {}
         self._flush_handle: asyncio.TimerHandle | None = None
         self._flush_tasks: set[asyncio.Task[None]] = set()
+        self._send_lock = asyncio.Lock()
         self._pinned_fields: dict[str, tuple[Any, float]] = {}
 
         # Last-known-good values for restores: light ON must re-send explicit
@@ -350,6 +362,7 @@ class NanitSoundLight:
             self._flush_handle = None
         self._pending_commands.clear()
         self._pending_snapshot.clear()
+        self._pending_restores = {}
         self._pinned_fields.clear()
 
         tasks = [
@@ -461,13 +474,15 @@ class NanitSoundLight:
         if track_name == _NO_SOUND:
             self._queue_command({"sound": _NO_SOUND})
             return
-        self._last_track = track_name
         current = self._device_view.get("current_sound")
         # Before the first device frame, restored state may know sound is on.
         playing = current != _NO_SOUND if current is not None else self._state.sound_on is True
         if playing:
             self._queue_command({"sound": track_name})
+            # Set after queuing so a rollback can restore the previous track.
+            self._last_track = track_name
             return
+        self._last_track = track_name
         # Sound is off (or unknown): publish the preference without sending.
         # The device keeps reporting "No sound", which leaves current_track
         # alone in the state mapping, so the pick sticks in the select.
@@ -479,9 +494,10 @@ class NanitSoundLight:
     async def async_set_brightness(self, brightness: float) -> None:
         """Set light brightness (0.0-1.0)."""
         self._ensure_started()
+        self._queue_command({"brightness": brightness})
+        # Set after queuing so a rollback can restore the previous brightness.
         if brightness > 0:
             self._last_brightness = brightness
-        self._queue_command({"brightness": brightness})
 
     async def async_set_volume(self, volume: float) -> None:
         """Set sound volume (0.0-1.0)."""
@@ -490,12 +506,13 @@ class NanitSoundLight:
     async def async_set_color(self, color_a: float, color_b: float) -> None:
         """Set light color (hue and saturation, both 0.0-1.0)."""
         self._ensure_started()
+        self._queue_command({"color": {"noColor": False, "hue": color_a, "saturation": color_b}})
+        # Set after queuing so a rollback can restore the previous color.
         self._last_color = {
             "hue": color_a,
             "saturation": color_b,
             "brightness": self._device_view.get("brightness") or 1.0,
         }
-        self._queue_command({"color": {"noColor": False, "hue": color_a, "saturation": color_b}})
 
     # ------------------------------------------------------------------
     # Internal: command coalescing, pins, rollback
@@ -544,27 +561,33 @@ class NanitSoundLight:
 
         The batch takes its rollback baselines with it, so a batch that
         finishes (either way) can't clear or restore fields belonging to a
-        newer batch still being accumulated or sent.
+        newer batch still being accumulated or sent. Batches go out one at
+        a time in queue order: a batch waiting for the lock leaves its
+        fields pending, so they join the next send instead of overtaking
+        the one in flight.
         """
-        kwargs = dict(self._pending_commands)
-        snapshot = dict(self._pending_snapshot)
-        self._pending_commands.clear()
-        self._pending_snapshot.clear()
-        if not kwargs:
-            return
+        async with self._send_lock:
+            kwargs = dict(self._pending_commands)
+            snapshot = dict(self._pending_snapshot)
+            restores = self._pending_restores
+            self._pending_commands.clear()
+            self._pending_snapshot.clear()
+            self._pending_restores = {}
+            if not kwargs:
+                return
 
-        try:
-            await self._api.send_control_command(self._speaker_uid, **kwargs)
-            # The command's ack already confirms receipt, and the device
-            # pushes the resulting state on its own; the 30s poll reconciles.
-        except Exception as err:
-            _LOGGER.error(
-                "Control command failed for %s (%s): %s, rolling back",
-                self._speaker_uid,
-                type(err).__name__,
-                err,
-            )
-            self._rollback_optimistic_state(snapshot)
+            try:
+                await self._api.send_control_command(self._speaker_uid, **kwargs)
+                # The command's ack already confirms receipt, and the device
+                # pushes the resulting state on its own; the 30s poll reconciles.
+            except Exception as err:
+                _LOGGER.error(
+                    "Control command failed for %s (%s): %s, rolling back",
+                    self._speaker_uid,
+                    type(err).__name__,
+                    err,
+                )
+                self._rollback_optimistic_state(snapshot, restores)
 
     def _apply_optimistic_state(self, kwargs: dict[str, Any]) -> None:
         """Apply a command's fields to the published state immediately.
@@ -574,6 +597,18 @@ class NanitSoundLight:
         """
         fields = _command_to_device_fields(kwargs)
         expiry = asyncio.get_running_loop().time() + COMMAND_PIN_SECONDS
+
+        # The remembered track, color and brightness go back with the batch
+        # too, so a failed change doesn't become the next sound-on or
+        # light-on pick. "No sound" never changes the remembered track.
+        if fields.get("current_sound", _NO_SOUND) != _NO_SOUND:
+            self._pending_restores.setdefault(
+                "track", (self._last_track, self._state.current_track)
+            )
+        if "hue" in fields or "saturation" in fields:
+            self._pending_restores.setdefault("color", self._last_color)
+        if "brightness" in fields:
+            self._pending_restores.setdefault("brightness", self._last_brightness)
 
         for key, value in fields.items():
             if key not in self._pending_snapshot:
@@ -585,21 +620,27 @@ class NanitSoundLight:
 
         self._publish()
 
-    def _rollback_optimistic_state(self, snapshot: dict[str, Any]) -> None:
+    def _rollback_optimistic_state(self, snapshot: dict[str, Any], restores: _Restores) -> None:
         """Undo a failed batch's optimistic state so the UI doesn't lie.
 
         Scoped to the batch: only its fields are restored and only their
         pins released. A field a NEWER pending batch has since re-claimed
-        belongs to that batch now and is left alone. A field that had no
-        known value before the command is returned to unknown in the
-        published state too (the presence-based publish can't remove it).
+        belongs to that batch now and is left alone, but this batch's value
+        never landed, so that batch takes over this one's baselines. A
+        field that had no known value before the command is returned to
+        unknown in the published state too (the presence-based publish
+        can't remove it). The remembered track, color and brightness go
+        back to their values before the batch, and the published track
+        with them.
         """
         if not snapshot:
             return
         state_updates: dict[str, Any] = {}
         for key, value in snapshot.items():
             if key in self._pending_snapshot:
-                continue  # a newer batch owns this field now
+                # A newer batch owns this field now.
+                self._pending_snapshot[key] = value
+                continue
             self._pinned_fields.pop(key, None)
             if value is None:
                 self._device_view.pop(key, None)
@@ -607,6 +648,27 @@ class NanitSoundLight:
                     state_updates[model_field] = None
             else:
                 self._device_view[key] = value
+
+        owned = self._pending_snapshot
+        pending = self._pending_restores
+        if "track" in restores:
+            # A newer sound off owns current_sound but leaves the track
+            # alone, so it would never use the handed-over track restore.
+            if "current_sound" in owned and self._pending_commands.get("sound") != _NO_SOUND:
+                pending["track"] = restores["track"]
+            else:
+                self._last_track, state_updates["current_track"] = restores["track"]
+        if "color" in restores:
+            if "hue" in owned or "saturation" in owned:
+                pending["color"] = restores["color"]
+            else:
+                self._last_color = restores["color"]
+        if "brightness" in restores:
+            if "brightness" in owned:
+                pending["brightness"] = restores["brightness"]
+            else:
+                self._last_brightness = restores["brightness"]
+
         view = self._device_view
         if ("is_on" not in view or "brightness" not in view) and any(
             key in snapshot for key in ("is_on", "brightness", "no_color")

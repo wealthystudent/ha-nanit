@@ -11,6 +11,7 @@ suites against in-process fake servers.
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -24,6 +25,8 @@ from custom_components.nanit.aionanit_sl.models import (
     SoundLightFullState,
 )
 from custom_components.nanit.aionanit_sl.sound_light import NanitSoundLight
+from custom_components.nanit.aionanit_sl.sound_light_pb2 import Message
+from custom_components.nanit.aionanit_sl.transport import TRANSPORT_REMOTE
 
 
 def _make_sound_light(
@@ -643,6 +646,254 @@ class TestReviewRegressions:
         await _flushed(sl)
 
         assert sl.state.brightness is None
+
+    async def test_failed_sound_off_with_unknown_prior_returns_to_unknown(self) -> None:
+        """Restored state says sound is on but the live view is empty. A
+        failed sound off must not leave sound published as off."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl.restore_state(SoundLightFullState(sound_on=True, current_track="Ocean"))
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_sound_on(False)
+        assert sl.state.sound_on is False  # optimistic
+        await _flushed(sl)
+
+        assert sl.state.sound_on is None
+        assert sl.state.current_track == "Ocean"
+
+    async def test_track_pick_during_failed_sound_off_survives(self) -> None:
+        """A pick made while sound shows off is only a preference. A failed
+        sound off must not wipe it, since "No sound" never changes the track."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl.restore_state(SoundLightFullState(sound_on=True, current_track="Ocean"))
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_sound_on(False)
+        await sl.async_set_track("Wind")
+        await _flushed(sl)
+
+        assert sl.state.current_track == "Wind"
+        assert sl._last_track == "Wind"
+
+    async def test_failed_brightness_change_keeps_previous_light_on_brightness(self) -> None:
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"is_on": True, "brightness": 0.5}
+        sl._ingest_device_state()
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_brightness(0.9)
+        await _flushed(sl)
+
+        assert sl.state.brightness == 0.5
+        api.send_control_command.side_effect = None
+        await sl.async_set_brightness(0)
+        await _flushed(sl)
+        await sl.async_set_light_enabled(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs["brightness"] == 0.5
+
+    @pytest.mark.parametrize("known", [False, True])
+    async def test_failed_track_change_restores_track_and_preference(self, known: bool) -> None:
+        """A failed track change goes back to the previous track in the
+        select, and the next sound on plays that track, not the failed one."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl.restore_state(SoundLightFullState(sound_on=True, current_track="Ocean"))
+        if known:
+            api.get_device_state.return_value = {"current_sound": "Ocean"}
+            sl._ingest_device_state()
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_track("Rain")
+        assert sl.state.current_track == "Rain"  # optimistic
+        await _flushed(sl)
+
+        assert sl.state.current_track == "Ocean"
+        assert sl.state.sound_on is (True if known else None)
+        api.send_control_command.side_effect = None
+        await sl.async_set_sound_on(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs == {"sound": "Ocean"}
+
+    async def test_failed_color_change_keeps_previous_light_on_color(self) -> None:
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"hue": 0.0, "saturation": 1.0, "brightness": 0.5}
+        sl._ingest_device_state()
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_color(0.6, 1.0)
+        await _flushed(sl)
+
+        assert sl.state.color_r == 0.0
+        api.send_control_command.side_effect = None
+        await sl.async_set_light_enabled(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs["color"] == {
+            "noColor": False,
+            "hue": 0.0,
+            "saturation": 1.0,
+        }
+
+
+class _OrderWs:
+    """Fake socket that records each command's volume and acks it."""
+
+    closed = False
+
+    def __init__(self, api: Any, sent: list[float]) -> None:
+        self._api = api
+        self._sent = sent
+
+    async def send(self, data: bytes) -> None:
+        msg = Message()
+        msg.ParseFromString(data)
+        self._sent.append(round(msg.request.settings.volume, 2))
+        future = self._api._pending_responses["L101TEST"][msg.request.id]
+        asyncio.get_running_loop().call_soon(future.set_result, 200)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class TestSendOrder:
+    async def test_commands_reach_the_device_in_queue_order(self, monkeypatch) -> None:
+        """While the local socket is still connecting, a newer command must
+        not overtake the older one on the already open relay socket."""
+        sl = _make_sound_light()
+        api = sl._api
+        api.register_device("L101TEST")
+        sl._stopped = False
+        sent: list[float] = []
+
+        async def fake_connect(_device_info: dict[str, Any], transport: str) -> None:
+            if transport == TRANSPORT_REMOTE:
+                api._websockets[api._conn_key("L101TEST", transport)] = _OrderWs(api, sent)
+                api._mark_attached("L101TEST")
+            else:
+                await asyncio.sleep(0.3)  # mDNS resolve and local handshake
+
+        monkeypatch.setattr(api, "_connect_transport", fake_connect)
+
+        await sl.async_set_volume(0.3)
+        await asyncio.sleep(0.1)  # the first send is still connecting
+        await sl.async_set_volume(0.8)
+        await _flushed(sl)
+
+        assert sent == [0.3, 0.8]
+        assert sl.state.volume == 0.8
+        await api.close()
+
+    @pytest.mark.parametrize("second_fails", [False, True])
+    async def test_failed_send_keeps_fields_queued_behind_it(self, second_fails: bool) -> None:
+        """A batch waiting for the send in flight still owns its fields, so
+        the first batch's rollback can't overwrite them. If it fails too, it
+        rolls back to the value before the first batch, which never landed."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl._device_view = {"volume": 0.2}
+        sl._publish()
+        release = asyncio.Event()
+
+        async def send(_uid: str, **kwargs: Any) -> None:
+            if kwargs["volume"] == 0.3:
+                await release.wait()
+                raise ConnectionError("dropped")
+            if second_fails:
+                raise ConnectionError("unreachable")
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_volume(0.3)
+        await asyncio.sleep(0.05)  # first batch in flight
+        await sl.async_set_volume(0.8)
+        await asyncio.sleep(0.05)  # second flush is waiting for the first
+        release.set()
+        await _flushed(sl)
+
+        assert [c.kwargs for c in api.send_control_command.await_args_list] == [
+            {"volume": 0.3},
+            {"volume": 0.8},
+        ]
+        assert sl.state.volume == (0.2 if second_fails else 0.8)
+
+    async def test_two_failed_track_changes_restore_the_first_track(self) -> None:
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"current_sound": "Ocean"}
+        sl._ingest_device_state()
+        release = asyncio.Event()
+
+        async def send(_uid: str, **kwargs: Any) -> None:
+            if kwargs["sound"] == "Rain":
+                await release.wait()
+            raise ConnectionError("unreachable")
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_track("Rain")
+        await asyncio.sleep(0.05)  # first batch in flight
+        await sl.async_set_track("Wind")
+        await asyncio.sleep(0.05)
+        release.set()
+        await _flushed(sl)
+
+        assert sl.state.current_track == "Ocean"
+        assert sl._last_track == "Ocean"
+
+    async def test_failed_track_change_then_sound_off_restores_track(self) -> None:
+        """The sound off waiting behind a failed track change owns the sound
+        but not the track, so the track goes back right away."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"current_sound": "Ocean"}
+        sl._ingest_device_state()
+        release = asyncio.Event()
+
+        async def send(_uid: str, **kwargs: Any) -> None:
+            if kwargs["sound"] == "Rain":
+                await release.wait()
+                raise ConnectionError("dropped")
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_track("Rain")
+        await asyncio.sleep(0.05)  # first batch in flight
+        await sl.async_set_sound_on(False)
+        await asyncio.sleep(0.05)
+        release.set()
+        await _flushed(sl)
+
+        assert sl.state.sound_on is False
+        assert sl.state.current_track == "Ocean"
+        await sl.async_set_sound_on(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs == {"sound": "Ocean"}
+
+    async def test_stop_does_not_hang_on_queued_flushes(self) -> None:
+        """Stopping with one send in flight and one waiting for the lock
+        cancels both and still closes the transport."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+
+        async def send(_uid: str, **_kwargs: Any) -> None:
+            await asyncio.Event().wait()
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_volume(0.3)
+        await asyncio.sleep(0.05)
+        await sl.async_set_volume(0.8)
+        await asyncio.sleep(0.05)
+        assert len(sl._flush_tasks) == 2
+
+        await asyncio.wait_for(sl.async_stop(), timeout=1)
+
+        api.close.assert_awaited_once()
+        assert not sl._flush_tasks
 
 
 class TestDiagnostics:

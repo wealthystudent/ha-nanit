@@ -47,7 +47,9 @@ camera:
   volume, and light sends one message instead of four racing ones. Commanded
   fields are pinned for up to 30s so the device's lagging state reports can't
   flip a just-issued value back. A pin releases as soon as the device
-  confirms the value.
+  confirms the value. Combined writes go out one at a time in the order they
+  were queued, so a newer one can't overtake an older one while a socket
+  reconnects. Commands made while one is in flight join the next write.
 - **Dual sockets, prefer local.** The cloud relay and a direct LAN socket
   (mDNS-discovered address, trust-all TLS on port 442, per-speaker device
   token auth) can both be open at once. Sends prefer local. Reconnects use

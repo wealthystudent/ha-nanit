@@ -4129,6 +4129,7 @@ async def test_stopped_cloud_push_is_removed_from_storage(hass: HomeAssistant) -
     _store_push(hass, entry, {"url": "rtmps://cloud/old", "at": time.time() - 60})
     local = _local_entry(hass, entry).camera("cam_1")
     entity, camera = _stored_entity(hass, entry, local)
+    local.channel.wait_for_publish = AsyncMock(return_value=False)
     entity._handle_local_cooldown_end()
     await hass.async_block_till_done()
     camera.async_stop_streaming.assert_awaited_once_with(
@@ -4592,8 +4593,9 @@ async def test_repair_retry_during_a_trial_still_switches_on_publish(
 
 
 async def test_missed_trial_with_no_hls_viewer_asks_for_the_cloud_again(
-    hass: HomeAssistant, source_ip: Any
+    hass: HomeAssistant, source_ip: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(camera_module, "_STOP_SETTLE_DELAY", 0.0)
     local = _local_entry(hass, _entry(hass)).camera("cam_1")
     entity, camera = await _cloud_push(hass, local)  # no HLS stream at all
     local.cooldown_until = 0.0

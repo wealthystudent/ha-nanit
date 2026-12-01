@@ -196,6 +196,15 @@ def mock_nanit_client():
         client.rest_client = MagicMock()
         client.rest_client.async_get_events = AsyncMock(return_value=[])
 
+        # The hub's raw /babies read for speaker uids: an account with no speakers.
+        babies_resp = MagicMock()
+        babies_resp.raise_for_status = MagicMock()
+        babies_resp.json = AsyncMock(return_value={"babies": []})
+        babies_cm = MagicMock()
+        babies_cm.__aenter__ = AsyncMock(return_value=babies_resp)
+        babies_cm.__aexit__ = AsyncMock(return_value=False)
+        client.rest_client.session.get = MagicMock(return_value=babies_cm)
+
         mock_cloud_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
         mock_net_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
 

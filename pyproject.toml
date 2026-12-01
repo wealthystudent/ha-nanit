@@ -146,4 +146,4 @@ venv = ".venv"
 typeCheckingMode = "standard"
 
 [tool.coverage.run]
-omit = ["custom_components/nanit/aionanit_sl/*"]
+omit = ["*_pb2.py"]

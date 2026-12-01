@@ -644,37 +644,52 @@ def card_check(touched: bool, *, clean: bool) -> Check:
 
 
 def protobuf_check(touched: bool) -> Check:
-    """Regenerate the S&L protobuf module in a scratch folder and compare, like CI."""
+    """Regenerate both protobuf modules in a scratch folder and compare, like CI."""
     if not touched:
         return Check("skip", "protobuf", "no protobuf change")
-    protoc = run("protoc", "--version") if shutil.which("protoc") else None
-    if not protoc or "29.5" not in protoc.stdout:
+    # Resolve protoc as generate_proto.py does, so both modules use the same one.
+    protoc = shutil.which(os.environ.get("PROTOC") or "protoc")
+    version = run(protoc, "--version") if protoc else None
+    if not protoc or not version or "29.5" not in version.stdout:
         return Check("ci", "protobuf", "protoc 29.5 not found here; CI's drift check runs it")
     sl = ROOT / "custom_components" / "nanit" / "aionanit_sl"
+    camera = ROOT / "packages" / "aionanit" / "aionanit" / "proto"
     with tempfile.TemporaryDirectory() as out:
-        result = run(
-            "protoc",
-            f"--python_out={out}",
-            f"--pyi_out={out}",
-            f"--proto_path={sl}",
-            str(sl / "sound_light.proto"),
-        )
-        if result.returncode != 0:
-            return Check(
-                "fail", "protobuf", _tail(result.stdout + result.stderr), "Fix the .proto."
-            )
+        # nanit_pb2.pyi is maintained by hand (see generate_proto.py), so it isn't compared.
+        for command in (
+            (
+                protoc,
+                f"--python_out={out}",
+                f"--pyi_out={out}",
+                f"--proto_path={sl}",
+                str(sl / "sound_light.proto"),
+            ),
+            ("uv", "run", "python", "packages/aionanit/scripts/generate_proto.py", "--out", out),
+        ):
+            result = run(*command)
+            if result.returncode != 0:
+                return Check(
+                    "fail",
+                    "protobuf",
+                    _tail(result.stdout + result.stderr),
+                    "Fix what the output names: the .proto, or protoc 29.5 and ruff for"
+                    " generate_proto.py.",
+                )
         stale = [
-            name
-            for name in ("sound_light_pb2.py", "sound_light_pb2.pyi")
-            if not (sl / name).exists()
-            or (sl / name).read_bytes() != (Path(out) / name).read_bytes()
+            path.name
+            for path in (
+                sl / "sound_light_pb2.py",
+                sl / "sound_light_pb2.pyi",
+                camera / "nanit_pb2.py",
+            )
+            if not path.exists() or path.read_bytes() != (Path(out) / path.name).read_bytes()
         ]
     if stale:
         return Check(
             "fail",
             "protobuf",
             f"{', '.join(stale)} doesn't match the .proto",
-            "Regenerate with protoc 29.5.",
+            "Regenerate with protoc 29.5 (generate_proto.py for nanit_pb2.py).",
         )
     return Check("pass", "protobuf", "generated code matches the .proto")
 

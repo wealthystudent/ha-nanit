@@ -33,7 +33,7 @@ just verify areas    # what a change to each part of the repo must show
 | `tests` | integration tests, 80% coverage floor | |
 | `library` | aionanit tests | |
 | `card` | the committed card bundle matches `frontend/src` (when the card changed) | `just card` |
-| `protobuf` | generated code matches the `.proto` (when it changed, with protoc 29.5) | regenerate |
+| `protobuf` | generated code matches the `.proto` (when it changed, with protoc 29.5); the hand maintained `nanit_pb2.pyi` isn't compared | regenerate: `packages/aionanit/scripts/generate_proto.py` for the camera |
 | `tree` | nothing uncommitted, so the receipt describes what you push | commit what belongs to the change, delete or ignore the rest; never commit local data with tokens |
 | `signed` | every commit on the branch is signed | [Signed commits](../CONTRIBUTING.md#signed-commits) |
 | `credit` | no AI co-author trailers or "generated with" lines | reword the commit |
@@ -79,7 +79,7 @@ test takes: `account` is a Nanit login, `camera` a camera, `speaker` a Sound
 | Camera connection and login (`connection`) | camera | The scenarios from docs/CONNECTION_RELIABILITY.md that the change affects (network drop, Home Assistant restart, token refresh), each with the log showing the recovery. Name the camera model and firmware. |
 | Sound & Light machine (`sound-light`) | speaker | Run it against a real Sound & Light machine (name its firmware) and confirm each AGENTS.md invariant the change touches still holds. |
 | Logs, diagnostics and names (`privacy`) | account | Download diagnostics and a debug log from a dev Home Assistant and confirm no token, password, email or stream URL appears in them. |
-| Protobuf messages (`protobuf`) | none | None beyond the areas of the code that uses them. Regenerate with protoc 29.5, never by hand. |
+| Protobuf messages (`protobuf`) | none | None beyond the areas of the code that uses them. Regenerate with protoc 29.5, never by hand; nanit_pb2.pyi is the exception, kept by hand to match nanit.proto. |
 | Dependencies (`dependencies`) | none | A supply chain review of each added or bumped package, written in the PR (docs/SECURITY_AUDIT_CHECKLIST.md section 10). |
 | CI, releases and dev tools (`tooling`) | none | How the changed workflow or tool was run: a link to the run, or the command and its output. |
 | Agent rules (`agent-rules`) | none | None. The owner reviews and approves the diff itself. |

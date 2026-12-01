@@ -274,6 +274,30 @@ jobs:
           fi
           echo "sound_light_pb2.py and .pyi are up to date"
 
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          # Only ruff is installed here, and this job is part of the release
+          # gate: no shared cache to read from or write to.
+          enable-cache: false
+
+      - name: Check camera protobuf is in sync with its .proto
+        # The script formats with the locked ruff, which is all the lint
+        # group installs. nanit_pb2.pyi is maintained by hand (protoc's stub
+        # fails mypy strict), so only nanit_pb2.py is compared.
+        run: |
+          uv run --locked --only-group lint python packages/aionanit/scripts/generate_proto.py
+          if ! git diff --quiet packages/aionanit/aionanit/proto/; then
+            echo "nanit_pb2.py differs from what generate_proto.py makes (nanit.proto, protoc 29.5, the locked ruff)."
+            echo "Regenerate with packages/aionanit/scripts/generate_proto.py and commit."
+            git diff packages/aionanit/aionanit/proto/
+            exit 1
+          fi
+          echo "nanit_pb2.py is up to date"
+
   frontend-drift:
     name: Card Bundle Drift Check
     runs-on: ubuntu-latest

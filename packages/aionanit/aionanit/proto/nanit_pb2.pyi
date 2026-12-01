@@ -1,7 +1,8 @@
 """Type stubs for generated protobuf module (nanit_pb2).
 
-Auto-generated stubs — DO NOT EDIT by hand.
-Regenerate via: scripts/generate_proto.py or mypy-protobuf.
+Maintained by hand to match proto/nanit.proto: update it when the .proto changes.
+protoc's --pyi_out stub types enum fields as enum classes, and the callers that
+pass ints then fail mypy strict. scripts/generate_proto.py only writes nanit_pb2.py.
 """
 
 import google.protobuf.message

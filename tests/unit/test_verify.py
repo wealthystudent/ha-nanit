@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -74,6 +75,7 @@ def test_areas_match_by_path() -> None:
     assert _names(["frontend/src/nanit-card.ts"]) == ["card"]
     assert _names(["custom_components/nanit/aionanit_sl/transport.py"]) == ["sound-light"]
     assert _names(["packages/aionanit/aionanit/camera.py"]) == ["streaming", "connection"]
+    assert _names(["packages/aionanit/scripts/generate_proto.py"]) == ["protobuf"]
 
 
 def test_fallback_areas_only_cover_what_nothing_else_does() -> None:
@@ -101,6 +103,60 @@ def test_docs_table_matches_the_areas_file() -> None:
     assert table.strip() == verify.areas_markdown().strip(), (
         "Regenerate the table in docs/VERIFYING.md with `just verify areas --markdown`."
     )
+
+
+# ─── Protobuf drift ───────────────────────────────────────────────────
+
+
+def _fake_protoc(
+    monkeypatch: pytest.MonkeyPatch, camera_module: bytes, env_protoc: str | None = None
+) -> None:
+    """Stand in for protoc 29.5 and generate_proto.py, writing the given nanit_pb2.py.
+
+    protoc is on PATH, or at env_protoc when given (as $PROTOC).
+    """
+    sl = ROOT / "custom_components" / "nanit" / "aionanit_sl"
+    protoc = env_protoc or "/usr/bin/protoc"
+    if env_protoc:
+        monkeypatch.setenv("PROTOC", env_protoc)
+    else:
+        monkeypatch.delenv("PROTOC", raising=False)
+
+    def fake_run(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        if args == (protoc, "--version"):
+            return subprocess.CompletedProcess(args, 0, "libprotoc 29.5\n", "")
+        if args[0] == protoc:
+            out = Path(args[1].removeprefix("--python_out="))
+            for name in ("sound_light_pb2.py", "sound_light_pb2.pyi"):
+                (out / name).write_bytes((sl / name).read_bytes())
+        else:
+            assert "packages/aionanit/scripts/generate_proto.py" in args
+            (Path(args[-1]) / "nanit_pb2.py").write_bytes(camera_module)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(verify, "run", fake_run)
+    monkeypatch.setattr(
+        verify.shutil, "which", lambda name: name if "/" in name else f"/usr/bin/{name}"
+    )
+
+
+def test_protobuf_check_compares_the_camera_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_protoc(monkeypatch, b"stale\n")
+    check = verify.protobuf_check(True)
+    assert check.status == "fail"
+    assert check.detail == "nanit_pb2.py doesn't match the .proto"
+
+
+def test_protobuf_check_passes_when_both_modules_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    camera = ROOT / "packages" / "aionanit" / "aionanit" / "proto" / "nanit_pb2.py"
+    _fake_protoc(monkeypatch, camera.read_bytes())
+    assert verify.protobuf_check(True).status == "pass"
+
+
+def test_protobuf_check_uses_protoc_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    camera = ROOT / "packages" / "aionanit" / "aionanit" / "proto" / "nanit_pb2.py"
+    _fake_protoc(monkeypatch, camera.read_bytes(), env_protoc="/opt/protoc-29.5/bin/protoc")
+    assert verify.protobuf_check(True).status == "pass"
 
 
 # ─── PR description ───────────────────────────────────────────────────

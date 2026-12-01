@@ -1050,6 +1050,85 @@ async def test_camera_reset_stream_keeps_a_viewer_that_arrives_during_the_stop(
     assert entity._stream_source_started_at == 200.0
 
 
+def _resettable_entity(hass: HomeAssistant) -> tuple[NanitCameraEntity, MagicMock]:
+    entity = NanitCameraEntity(_push_coordinator(_camera_state()), MagicMock(uid="cam_1"))
+    entity.hass = hass
+    stream = MagicMock()
+    stream.stop = AsyncMock()
+    entity.stream = stream
+    return entity, stream
+
+
+async def test_reset_stream_skip_if_recent_skips_a_second_reset_within_a_minute(
+    hass: HomeAssistant,
+) -> None:
+    """Several open cards must not restart the shared stream together."""
+    entity, _stream = _resettable_entity(hass)
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1000.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is None
+
+    second = MagicMock()
+    second.stop = AsyncMock()
+    entity.stream = second
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1059.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is second
+    second.stop.assert_not_awaited()
+
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1061.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is None
+    second.stop.assert_awaited_once_with()
+
+
+async def test_reset_stream_skip_if_recent_spares_a_stream_warming_up(
+    hass: HomeAssistant,
+) -> None:
+    """A new cloud source or a local publish starts the minute too."""
+    entity, stream = _resettable_entity(hass)
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=500.0):
+        entity._cache_cloud_source("rtmps://fresh-url")
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=530.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is stream
+    assert entity._cached_stream_source == "rtmps://fresh-url"
+    entity._cancel_stream_timers()
+
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=900.0):
+        entity._handle_local_publish()
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=950.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is stream
+    stream.stop.assert_not_awaited()
+
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=961.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is None
+
+
+async def test_reset_stream_without_skip_if_recent_always_resets(hass: HomeAssistant) -> None:
+    """A manual call or an automation is never skipped, and starts the minute."""
+    entity, _stream = _resettable_entity(hass)
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1000.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+
+    second = MagicMock()
+    second.stop = AsyncMock()
+    entity.stream = second
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1001.0):
+        await entity.async_reset_stream()
+    assert entity.stream is None
+    second.stop.assert_awaited_once_with()
+
+    third = MagicMock()
+    third.stop = AsyncMock()
+    entity.stream = third
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1050.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is third
+
+
 async def test_camera_reset_stream_times_out_hung_worker_and_releases_cache(
     hass: HomeAssistant,
 ) -> None:

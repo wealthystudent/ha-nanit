@@ -257,6 +257,8 @@ A companion Lovelace card is **bundled with the integration** — no HACS fronte
 
 **To add it:** Open any dashboard → **Add Card** → search for **Nanit** → select your camera.
 
+The card finds the camera's other entities through its device, so it keeps working after you rename their entity IDs.
+
 The card provides:
 - Live camera stream with loading indicator
 - Temperature & humidity overlays, with optional semantic entity overrides for the displayed sensors
@@ -289,7 +291,7 @@ humidity_entity_id: sensor.nursery_humidity
 
 The integration provides one action:
 
-**`nanit.reset_stream`** targets a Nanit camera entity and discards Home Assistant's cached camera stream, so the next viewer gets a freshly negotiated stream from the Nanit cloud. The bundled dashboard card calls it automatically when it detects a stalled stream, and it is useful in automations or scripts when a stream shows a stale or frozen picture. It has no parameters beyond the target.
+**`nanit.reset_stream`** targets a Nanit camera entity and discards Home Assistant's cached camera stream, so the next viewer gets a freshly negotiated stream from the Nanit cloud. The bundled dashboard card calls it automatically when its stream stays stalled after it reloads its player, but not while the page is hidden or the card is scrolled out of view. Its resets back off from 45 seconds apart to 15 minutes apart until the stream plays again. It is also useful in automations or scripts when a stream shows a stale or frozen picture. Its one optional field, `skip_if_recent`, skips the reset when the stream started or was reset less than a minute ago. The card sets it, so several open cards can't restart the stream together, while a manual call or an automation without it always resets.
 
 ```yaml
 action: nanit.reset_stream
@@ -348,7 +350,7 @@ Good to know:
 | Local streaming not used | Check **Settings → System → Repairs** for a Nanit repair, which names the address the camera was told to use. Allow TCP 1935 to Home Assistant in the host firewall or your router. In a container or with a second network, you may also need the advertised address. See [Local streaming](#local-streaming). |
 | Local streaming keeps getting declined with nothing else streaming | The camera can get stuck refusing new streams even when nothing else is watching. To confirm, turn on **Enable debug logging** from the integration's menu. A stuck camera answers `403 Forbidden: Number of Mobile App connections above limit` with no other Nanit app or device in use. Unplug it for about 30 seconds and plug it back in. |
 | FFmpeg error at startup (Home Assistant Core) | Nanit depends on Home Assistant's FFmpeg integration (for stills from the live stream), which logs an error at startup when no ffmpeg binary is installed, whether or not that option is on. Install FFmpeg and restart Home Assistant. Home Assistant OS and Container include it. |
-| Stream frozen or stale | Run the `nanit.reset_stream` action on the camera entity (the dashboard card does this automatically when it detects a stall). |
+| Stream frozen or stale | Run the `nanit.reset_stream` action on the camera entity (the dashboard card does this automatically when its stream stays stalled after it reloads its player, but not while the page is hidden or the card is scrolled out of view). |
 | Sensors unavailable | WebSocket reconnects automatically. Try reloading the integration if it persists. |
 | A camera command (power, night light, sound machine) fails with "The camera isn't connected right now" or "The command couldn't be sent to the camera" | Home Assistant couldn't reach the camera, or got no answer in time, and the control went back to its old state. Try again once the camera is back online. When it only timed out, the camera may still have applied the change, and the control updates when the camera reports it. |
 | Temperature or humidity shows unknown (`--` on the card) | The camera isn't reporting a reading. The Nanit app shows dashes for it too. |

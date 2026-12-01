@@ -20,6 +20,7 @@ from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.entity_platform import AddEntitiesCallback, async_get_current_platform
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
@@ -50,11 +51,21 @@ from .local_stream import (
 from .log_redaction import async_attach_to_camera_stream
 
 if TYPE_CHECKING:
+    import probatio as vol
     from homeassistant.components.stream import Stream
+else:
+    # Home Assistant aliases voluptuous to probatio, see config_flow.py.
+    import voluptuous as vol
 
 PARALLEL_UPDATES = 0
 
 _LOGGER = logging.getLogger(__name__)
+
+# A reset_stream call with skip_if_recent (the dashboard card's) is skipped
+# this soon after the last reset or the stream's start. The stream is shared
+# by every viewer, and a cold start can take this long, so several open cards
+# can't restart it together or kill each other's warmup.
+_RESET_STREAM_MIN_INTERVAL = 60.0
 
 _STREAM_START_ATTEMPTS = 3
 _STREAM_RETRY_DELAY = 2.0
@@ -153,7 +164,7 @@ async def async_setup_entry(
     if platform is not None:
         platform.async_register_entity_service(
             "reset_stream",
-            {},
+            {vol.Optional("skip_if_recent", default=False): cv.boolean},
             "async_reset_stream",
         )
     read_only = is_read_only(entry)
@@ -229,6 +240,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._cached_snapshot_at: float = 0.0
         self._cached_stream_source: str | None = None
         self._stream_source_started_at: float = 0.0
+        # When the current stream started (a new cloud source, a local
+        # publish) or was last reset, for skip_if_recent.
+        self._stream_started_at = float("-inf")
         self._cancel_stream_expiry_timer: CALLBACK_TYPE | None = None
         self._cancel_stream_keepalive_timer: CALLBACK_TYPE | None = None
         self._stream_refresh_task: asyncio.Task[None] | None = None
@@ -593,8 +607,18 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._cancel_stream_timers()
         self._close_local_subscribers()
 
-    async def async_reset_stream(self) -> None:
+    async def async_reset_stream(self, skip_if_recent: bool = False) -> None:
         """Reset HA's cached Nanit stream so the next viewer gets a fresh RTMPS URL."""
+        now = time.monotonic()
+        age = now - self._stream_started_at
+        if skip_if_recent and age < _RESET_STREAM_MIN_INTERVAL:
+            _LOGGER.debug(
+                "Skipping stream reset for camera %s: the stream started or was reset %.0fs ago",
+                self._camera.uid,
+                age,
+            )
+            return
+        self._stream_started_at = now
         await self._async_invalidate_stream("frontend recovery request")
 
     async def _async_invalidate_stream(self, reason: str) -> None:
@@ -789,6 +813,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Keep ``source`` as the cloud URL, with its renewal and keepalive timers."""
         self._cached_stream_source = source
         self._stream_source_started_at = time.monotonic()
+        self._stream_started_at = self._stream_source_started_at
         self._schedule_stream_expiry_timer()
         self._schedule_stream_keepalive_timer()
 
@@ -1753,6 +1778,7 @@ class NanitCameraEntity(NanitEntity, Camera):
     @callback
     def _handle_local_publish(self) -> None:
         """Any accepted push proves the path works, asked for or not."""
+        self._stream_started_at = time.monotonic()
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         if self._local is not None and not self._local.channel.consumer_count:
             # A push nobody asked for, such as one that outlived an HA restart.

@@ -412,7 +412,9 @@ def test_card_falls_back_to_the_power_sensor() -> None:
 
     # the condition itself, so swapping it for `false` fails here
     assert (
-        '} else if (deviceClass === "power" || suffix.endsWith("_camera_power")) {\n'
+        '        deviceClass === "power"\n'
+        '        || hasNanitKey(hass, eid, "camera_power", suffix.endsWith("_camera_power"))\n'
+        "      ) {\n"
         "        result.power_state = eid;"
     ) in utils
     assert "entities.power ?? entities.power_state" in card

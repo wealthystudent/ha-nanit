@@ -22,6 +22,7 @@ export interface HassEntityRegistryEntry {
   disabled_by?: string | null;
   entity_category?: string | null;
   platform: string;
+  translation_key?: string | null;
 }
 
 export interface NanitCardConfig {

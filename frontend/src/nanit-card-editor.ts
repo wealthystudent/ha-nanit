@@ -1,8 +1,7 @@
 import { LitElement, html, css, nothing } from "lit";
-import { customElement, property, state } from "lit/decorators.js";
+import { property, state } from "lit/decorators.js";
 import type { HomeAssistant, NanitCardConfig } from "./types";
 
-@customElement("nanit-card-editor")
 export class NanitCardEditor extends LitElement {
   @property({ attribute: false }) hass!: HomeAssistant;
   @state() private _config!: NanitCardConfig;
@@ -137,6 +136,10 @@ export class NanitCardEditor extends LitElement {
       padding-top: 16px;
     }
   `;
+}
+
+if (!customElements.get("nanit-card-editor")) {
+  customElements.define("nanit-card-editor", NanitCardEditor);
 }
 
 declare global {

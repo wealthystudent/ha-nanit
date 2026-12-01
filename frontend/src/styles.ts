@@ -536,7 +536,6 @@ export const cardStyles = css`
     width: 100%;
     height: 14px;
     border-radius: 7px;
-    outline: none;
     cursor: pointer;
     margin: 0;
     background: linear-gradient(
@@ -692,6 +691,45 @@ export const cardStyles = css`
     border-color: var(--nanit-teal);
     color: var(--nanit-teal);
     box-shadow: 0 0 6px var(--nanit-teal-glow);
+  }
+
+  /* -- Keyboard focus -- */
+
+  .wifi-btn:focus-visible,
+  .power-btn:focus-visible,
+  .icon-btn:focus-visible,
+  .pill:focus-visible,
+  .nanit-slider input[type="range"]:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+  }
+
+  /* The source list scrolls, so an outer ring would be cut off. */
+  .source-icon:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: -2px;
+  }
+
+  .nanit-slider input[type="range"]:focus:not(:focus-visible),
+  .network-popup:focus {
+    outline: none;
+  }
+
+  /* Drawn over the loader and the pills, which cover the stream. */
+  .stream-click:focus-visible,
+  .stream-placeholder:focus-visible {
+    outline: none;
+  }
+
+  .stream-click:focus-visible::after,
+  .stream-placeholder:focus-visible::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    border: 2px solid var(--primary-color);
+    border-radius: var(--nanit-radius);
+    pointer-events: none;
   }
 
   /* -- Collapse transition -- */

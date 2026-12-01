@@ -220,7 +220,8 @@ def test_card_source_recovers_stream_on_page_resume() -> None:
 
     assert "visibilitychange" in card
     assert "pageshow" in card
-    assert "focus" not in card
+    # Resume listens for page visibility, not window focus.
+    assert 'addEventListener("focus"' not in card
     assert "_recoverStreamOnResume" in card
     assert "STREAM_VISUAL_READY_SELECTORS" in card
     assert "_hasVisualStreamElement" in card
@@ -281,3 +282,113 @@ def test_bundled_card_contains_stream_liveness_watchdog() -> None:
 
     assert "data-stream-epoch" in bundle
     assert "ha-hls-player, ha-web-rtc-player" in bundle
+
+
+def test_card_controls_have_accessible_names() -> None:
+    """Icon-only buttons and sliders need a name, and toggles their state."""
+    card = _read(SRC_DIR / "nanit-card.ts")
+
+    for name in (
+        "Network",
+        "Camera power",
+        "Night light",
+        "Night light brightness",
+        "Sound machine",
+        "Sound machine volume",
+    ):
+        assert f'aria-label="{name}"' in card
+    assert 'aria-pressed=${cameraOn ? "true" : "false"}' in card
+    assert 'aria-pressed=${isOn ? "true" : "false"}' in card
+    assert 'aria-pressed=${isPlaying ? "true" : "false"}' in card
+    assert 'aria-pressed=${source === currentSource ? "true" : "false"}' in card
+    assert 'aria-expanded=${this._showNetwork ? "true" : "false"}' in card
+    assert 'aria-valuetext="${brightnessPercent}%"' in card
+    assert 'aria-valuetext="${volumePercent}%"' in card
+    assert 'input.setAttribute("aria-valuetext", `${input.value}%`);' in card
+    # No reading is named "unknown", not read out as dashes.
+    assert '`Temperature ${isNaN(val) ? "unknown" : `${display}${unit}`}`' in card
+    assert '`Humidity ${isNaN(val) ? "unknown" : `${display}${unit}`}`' in card
+
+
+def test_card_clickable_divs_are_keyboard_buttons() -> None:
+    """The stream and the pills open more-info with Enter or Space, as a button does."""
+    card = _read(SRC_DIR / "nanit-card.ts")
+    key = _method(card, "private _onButtonKey(ev: KeyboardEvent, action: () => void): void {")
+    pill = _method(card, "private _renderPill(")
+
+    assert 'if (ev.key !== "Enter" && ev.key !== " ") return;' in key
+    assert "if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;" in key
+    assert "ev.preventDefault();" in key
+    assert "if (ev.repeat) return;" in key
+    # Enter acts on keydown, Space on the keyup after its keydown.
+    assert 'if (ev.type === "keydown") action();' in key
+    assert "} else if (this._spaceDownOn === ev.currentTarget) {" in key
+    assert card.count('role="button"') == 3
+    assert card.count('tabindex="0"') == 3
+    assert card.count("@keydown=${(ev: KeyboardEvent) => this._onButtonKey(ev, ") == 3
+    assert card.count("@keyup=${(ev: KeyboardEvent) => this._onButtonKey(ev, ") == 3
+    assert "aria-label=${label}" in pill
+    assert "@click=${open}" in pill
+
+
+def test_card_network_popup_is_a_dialog_closed_by_escape() -> None:
+    """The popup takes focus, and Escape closes it and returns focus to its button."""
+    card = _read(SRC_DIR / "nanit-card.ts")
+    escape = card.split("private _onCardKeyDown = ", 1)[1].split("\n  };", 1)[0]
+    updated = _method(card, "protected updated(changedProps: Map<string, unknown>): void {")
+
+    assert 'role="dialog"' in card
+    assert 'tabindex="-1"' in card
+    assert "<ha-card @keydown=${this._onCardKeyDown}>" in card
+    assert 'if (ev.key !== "Escape" || !this._showNetwork) return;' in escape
+    # A modal <dialog> around the card closes on an Escape not default-prevented.
+    assert "ev.preventDefault();" in escape
+    assert "ev.stopPropagation();" in escape
+    assert 'querySelector<HTMLElement>(".wifi-btn")?.focus();' in escape
+    assert (
+        'querySelector<HTMLElement>(".network-popup")?.focus({ preventScroll: true });' in updated
+    )
+    assert "@focusout=${this._onNetworkFocusOut}" in card
+
+
+def test_card_styles_show_keyboard_focus() -> None:
+    """Keyboard focus must be visible, including on the sliders."""
+    styles = _read(SRC_DIR / "styles.ts")
+    slider = styles.split('.nanit-slider input[type="range"] {', 1)[1].split("}", 1)[0]
+
+    assert "outline" not in slider
+    for selector in (
+        ".wifi-btn:focus-visible",
+        ".power-btn:focus-visible",
+        ".icon-btn:focus-visible",
+        ".source-icon:focus-visible",
+        ".pill:focus-visible",
+        '.nanit-slider input[type="range"]:focus-visible',
+        ".stream-click:focus-visible::after",
+    ):
+        assert selector in styles
+
+
+def test_editor_switches_are_named_after_their_row() -> None:
+    """Each ha-switch gets the row text as its name, on every ha-switch HA has shipped."""
+    editor = _read(SRC_DIR / "nanit-card-editor.ts")
+    sr_only = editor.split(".sr-only {", 1)[1].split("}", 1)[0]
+
+    assert "accessible-label=${label}" in editor
+    assert "aria-label=${label}" in editor
+    assert '><span class="sr-only">${label}</span></ha-switch>' in editor
+    assert '<span aria-hidden="true">${label}</span>' in editor
+    for rule in ("position: absolute;", "width: 1px;", "height: 1px;", "overflow: hidden;"):
+        assert rule in sr_only
+    assert editor.count("${this._renderToggle(") == 5
+
+
+def test_bundled_card_contains_accessibility_attributes() -> None:
+    """The shipped bundle should include the names and keyboard handling."""
+    bundle = _read(BUNDLE)
+
+    assert 'aria-label="Camera power"' in bundle
+    assert 'role="dialog"' in bundle
+    assert "accessible-label=" in bundle
+    assert 'class="sr-only"' in bundle
+    assert "aria-valuetext" in bundle

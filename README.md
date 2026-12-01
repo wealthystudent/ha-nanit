@@ -290,6 +290,7 @@ The card provides:
 - Night light slider (drag to adjust brightness, 0% = off; can be hidden in card settings)
 - Camera sound machine controls: play/stop, icon-based track selection and a volume slider (the camera's built-in sound, not a Sound & Light Machine; can be hidden in card settings)
 - Network info popup (WiFi name, frequency, signal strength)
+- Keyboard and screen reader support: named controls, Enter or Space on the stream and the sensor pills, Escape closes the network popup
 
 Optional sensor overrides can be set in the visual editor or YAML when you want the overlay to display another Home Assistant sensor instead of the Nanit-discovered sensor:
 

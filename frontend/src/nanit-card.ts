@@ -81,6 +81,8 @@ export class NanitCard extends LitElement {
   private _inView = true;
   private _viewObserver?: IntersectionObserver;
   private _viewTarget?: Element;
+  // The button-role element Space went down on, clicked on its keyup.
+  private _spaceDownOn?: EventTarget | null;
 
   static styles = cardStyles;
 
@@ -140,6 +142,39 @@ export class NanitCard extends LitElement {
     this.hass.callService(domain, service, { entity_id: entityId });
   }
 
+  // A div with the button role acts as a native button: Enter clicks on
+  // keydown, Space on keyup after a keydown on the same element.
+  private _onButtonKey(ev: KeyboardEvent, action: () => void): void {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    ev.preventDefault();
+    if (ev.repeat) return;
+    if (ev.key === "Enter") {
+      if (ev.type === "keydown") action();
+    } else if (ev.type === "keydown") {
+      this._spaceDownOn = ev.currentTarget;
+    } else if (this._spaceDownOn === ev.currentTarget) {
+      this._spaceDownOn = undefined;
+      action();
+    }
+  }
+
+  private _onCardKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== "Escape" || !this._showNetwork) return;
+    // Inside a dialog (the card editor preview) Escape would close it too:
+    // a modal <dialog> closes on any Escape that isn't default-prevented.
+    ev.preventDefault();
+    ev.stopPropagation();
+    this._showNetwork = false;
+    this.renderRoot.querySelector<HTMLElement>(".wifi-btn")?.focus();
+  };
+
+  // Tabbing out of the network popup closes it, as a click outside does.
+  private _onNetworkFocusOut = (ev: FocusEvent): void => {
+    const next = ev.relatedTarget as Node | null;
+    if (next && !(ev.currentTarget as HTMLElement).contains(next)) this._showNetwork = false;
+  };
+
   connectedCallback(): void {
     super.connectedCallback();
     document.addEventListener("visibilitychange", this._recoverStreamOnResume);
@@ -176,6 +211,9 @@ export class NanitCard extends LitElement {
 
   protected updated(changedProps: Map<string, unknown>): void {
     super.updated(changedProps);
+    if (changedProps.has("_showNetwork") && this._showNetwork) {
+      this.renderRoot.querySelector<HTMLElement>(".network-popup")?.focus({ preventScroll: true });
+    }
     this._observeStreamView();
     const streamEl = this.renderRoot.querySelector("ha-camera-stream");
     if (streamEl) {
@@ -569,7 +607,7 @@ export class NanitCard extends LitElement {
       : "Nanit";
 
     return html`
-      <ha-card>
+      <ha-card @keydown=${this._onCardKeyDown}>
         ${this._renderHeader(deviceName, entities, cameraOn)}
         <div class="card-content ${cameraOn ? "" : "collapsed"}">
           ${cameraOn ? this._renderStream(entities) : nothing}
@@ -612,6 +650,9 @@ export class NanitCard extends LitElement {
             ? html`
                 <button
                   class="wifi-btn"
+                  aria-label="Network"
+                  aria-haspopup="dialog"
+                  aria-expanded=${this._showNetwork ? "true" : "false"}
                   @click=${() => { this._showNetwork = !this._showNetwork; }}
                 >
                   <ha-icon icon="mdi:wifi"></ha-icon>
@@ -622,6 +663,8 @@ export class NanitCard extends LitElement {
             ? html`
                 <button
                   class="power-btn ${cameraOn ? "" : "off"}"
+                  aria-label="Camera power"
+                  aria-pressed=${cameraOn ? "true" : "false"}
                   @click=${() => this._toggleService("switch", "toggle", entities.power!)}
                 >
                   <ha-icon icon="mdi:power"></ha-icon>
@@ -654,7 +697,13 @@ export class NanitCard extends LitElement {
 
     return html`
       <div class="network-backdrop" @click=${() => { this._showNetwork = false; }}></div>
-      <div class="network-popup">
+      <div
+        class="network-popup"
+        role="dialog"
+        aria-label="Network"
+        tabindex="-1"
+        @focusout=${this._onNetworkFocusOut}
+      >
         <div class="network-header">
           <ha-icon icon="mdi:wifi"></ha-icon>
           <span>Network</span>
@@ -700,6 +749,7 @@ export class NanitCard extends LitElement {
     const cameraState = entities.camera
       ? this.hass.states[entities.camera]
       : undefined;
+    const openCamera = () => entities.camera && this._fireMoreInfo(entities.camera);
 
     return html`
       <div class="stream-wrap">
@@ -707,7 +757,12 @@ export class NanitCard extends LitElement {
           ? html`
               <div
                 class="stream-click"
-                @click=${() => entities.camera && this._fireMoreInfo(entities.camera)}
+                role="button"
+                tabindex="0"
+                aria-label="Camera details"
+                @click=${openCamera}
+                @keydown=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
+                @keyup=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
               >
                 ${keyed(`${entities.camera}-${this._streamEpoch}`, html`
                   <ha-camera-stream
@@ -729,7 +784,12 @@ export class NanitCard extends LitElement {
           : html`
               <div
                 class="stream-placeholder"
-                @click=${() => entities.camera && this._fireMoreInfo(entities.camera)}
+                role="button"
+                tabindex="0"
+                aria-label="Camera details"
+                @click=${openCamera}
+                @keydown=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
+                @keyup=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
               >
                 <ha-icon icon="mdi:camera-off"></ha-icon>
               </div>
@@ -752,12 +812,13 @@ export class NanitCard extends LitElement {
       const unit = isNaN(val)
         ? ""
         : ((this.hass.states[temperatureEntity!].attributes.unit_of_measurement as string) ?? "");
-      pills.push(html`
-        <div class="pill pill-temp" @click=${() => this._fireMoreInfo(temperatureEntity!)}>
-          <ha-icon icon="mdi:thermometer"></ha-icon>
-          <span>${display}${unit}</span>
-        </div>
-      `);
+      pills.push(this._renderPill(
+        "pill-temp",
+        `Temperature ${isNaN(val) ? "unknown" : `${display}${unit}`}`,
+        temperatureEntity!,
+        "mdi:thermometer",
+        `${display}${unit}`,
+      ));
     }
 
     if (isEntityAvailable(this.hass, humidityEntity)) {
@@ -766,16 +827,42 @@ export class NanitCard extends LitElement {
       const unit = isNaN(val)
         ? ""
         : ((this.hass.states[humidityEntity!].attributes.unit_of_measurement as string) ?? "%");
-      pills.push(html`
-        <div class="pill pill-humid" @click=${() => this._fireMoreInfo(humidityEntity!)}>
-          <ha-icon icon="mdi:water-percent"></ha-icon>
-          <span>${display}${unit}</span>
-        </div>
-      `);
+      pills.push(this._renderPill(
+        "pill-humid",
+        `Humidity ${isNaN(val) ? "unknown" : `${display}${unit}`}`,
+        humidityEntity!,
+        "mdi:water-percent",
+        `${display}${unit}`,
+      ));
     }
 
     if (pills.length === 0) return html``;
     return html`<div class="overlay-top">${pills}</div>`;
+  }
+
+  // A pill opens its entity's more-info dialog, by mouse or keyboard.
+  private _renderPill(
+    classes: string,
+    label: string,
+    entityId: string,
+    icon: string,
+    text: string,
+  ): TemplateResult {
+    const open = () => this._fireMoreInfo(entityId);
+    return html`
+      <div
+        class="pill ${classes}"
+        role="button"
+        tabindex="0"
+        aria-label=${label}
+        @click=${open}
+        @keydown=${(ev: KeyboardEvent) => this._onButtonKey(ev, open)}
+        @keyup=${(ev: KeyboardEvent) => this._onButtonKey(ev, open)}
+      >
+        <ha-icon icon=${icon}></ha-icon>
+        <span>${text}</span>
+      </div>
+    `;
   }
 
   private _renderDetectionOverlays(entities: NanitEntities): TemplateResult {
@@ -789,26 +876,22 @@ export class NanitCard extends LitElement {
     return html`
       <div class="overlay-bottom">
         ${hasMotion
-          ? html`
-              <div
-                class="pill ${motionOn ? "active motion-active" : ""}"
-                @click=${() => this._fireMoreInfo(entities.motion!)}
-              >
-                <ha-icon icon="mdi:motion-sensor"></ha-icon>
-                <span>${motionOn ? "Motion" : "Clear"}</span>
-              </div>
-            `
+          ? this._renderPill(
+              motionOn ? "active motion-active" : "",
+              motionOn ? "Motion detected" : "Motion clear",
+              entities.motion!,
+              "mdi:motion-sensor",
+              motionOn ? "Motion" : "Clear",
+            )
           : html`<div></div>`}
         ${hasSound
-          ? html`
-              <div
-                class="pill ${soundOn ? "active sound-active" : ""}"
-                @click=${() => this._fireMoreInfo(entities.sound!)}
-              >
-                <ha-icon icon="mdi:ear-hearing"></ha-icon>
-                <span>${soundOn ? "Sound" : "Quiet"}</span>
-              </div>
-            `
+          ? this._renderPill(
+              soundOn ? "active sound-active" : "",
+              soundOn ? "Sound detected" : "Sound quiet",
+              entities.sound!,
+              "mdi:ear-hearing",
+              soundOn ? "Sound" : "Quiet",
+            )
           : nothing}
       </div>
     `;
@@ -829,6 +912,14 @@ export class NanitCard extends LitElement {
     `;
   }
 
+  // Dragging moves the fill and the value read out with the thumb.
+  private _onSliderInput = (ev: Event): void => {
+    const input = ev.target as HTMLInputElement;
+    const slider = input.closest(".nanit-slider") as HTMLElement | null;
+    if (slider) slider.style.setProperty("--slider-pct", `${input.value}%`);
+    input.setAttribute("aria-valuetext", `${input.value}%`);
+  };
+
   private _renderNightLight(entityId: string): TemplateResult {
     const state = this.hass.states[entityId];
     const isOn = state?.state === "on";
@@ -841,6 +932,8 @@ export class NanitCard extends LitElement {
         <div class="control-row">
           <button
             class="icon-btn ${isOn ? "active" : ""}"
+            aria-label="Night light"
+            aria-pressed=${isOn ? "true" : "false"}
             @click=${() => this._toggleService("light", "toggle", entityId)}
           >
             <ha-icon icon="mdi:lightbulb${isOn ? "" : "-outline"}"></ha-icon>
@@ -851,11 +944,10 @@ export class NanitCard extends LitElement {
                 type="range"
                 min="0"
                 max="100"
+                aria-label="Night light brightness"
+                aria-valuetext="${brightnessPercent}%"
                 .value=${String(brightnessPercent)}
-                @input=${(ev: Event) => {
-                  const slider = (ev.target as HTMLInputElement).closest(".nanit-slider") as HTMLElement;
-                  if (slider) slider.style.setProperty("--slider-pct", `${(ev.target as HTMLInputElement).value}%`);
-                }}
+                @input=${this._onSliderInput}
                 @change=${(ev: Event) => {
                   const val = Number((ev.target as HTMLInputElement).value);
                   if (val === 0) {
@@ -897,6 +989,7 @@ export class NanitCard extends LitElement {
                       <button
                         class="source-icon ${source === currentSource ? "active" : ""}"
                         title=${this._formatSourceName(source)}
+                        aria-pressed=${source === currentSource ? "true" : "false"}
                         @click=${() =>
                           this.hass.callService("media_player", "select_source", {
                             entity_id: entityId,
@@ -914,6 +1007,8 @@ export class NanitCard extends LitElement {
         <div class="control-row">
           <button
             class="icon-btn ${isPlaying ? "active" : ""}"
+            aria-label="Sound machine"
+            aria-pressed=${isPlaying ? "true" : "false"}
             @click=${() =>
               this._toggleService(
                 "media_player",
@@ -932,11 +1027,10 @@ export class NanitCard extends LitElement {
                 type="range"
                 min="0"
                 max="100"
+                aria-label="Sound machine volume"
+                aria-valuetext="${volumePercent}%"
                 .value=${String(volumePercent)}
-                @input=${(ev: Event) => {
-                  const slider = (ev.target as HTMLInputElement).closest(".nanit-slider") as HTMLElement;
-                  if (slider) slider.style.setProperty("--slider-pct", `${(ev.target as HTMLInputElement).value}%`);
-                }}
+                @input=${this._onSliderInput}
                 @change=${(ev: Event) => {
                   const val = Number((ev.target as HTMLInputElement).value);
                   this.hass.callService("media_player", "volume_set", {

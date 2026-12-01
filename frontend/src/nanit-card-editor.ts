@@ -2,6 +2,13 @@ import { LitElement, html, css, nothing } from "lit";
 import { property, state } from "lit/decorators.js";
 import type { HomeAssistant, NanitCardConfig } from "./types";
 
+type ToggleKey =
+  | "hide_baby_name"
+  | "hide_connectivity_status"
+  | "hide_power_button"
+  | "hide_night_light"
+  | "hide_sound_machine";
+
 export class NanitCardEditor extends LitElement {
   @property({ attribute: false }) hass!: HomeAssistant;
   @state() private _config!: NanitCardConfig;
@@ -20,15 +27,7 @@ export class NanitCardEditor extends LitElement {
     this._updateConfig({ [key]: value });
   }
 
-  private _toggleChanged(
-    key:
-      | "hide_baby_name"
-      | "hide_connectivity_status"
-      | "hide_power_button"
-      | "hide_night_light"
-      | "hide_sound_machine",
-    ev: Event,
-  ): void {
+  private _toggleChanged(key: ToggleKey, ev: Event): void {
     const checked = (ev.target as HTMLInputElement).checked;
     this._updateConfig({ [key]: checked });
   }
@@ -49,6 +48,24 @@ export class NanitCardEditor extends LitElement {
     );
   }
 
+  // The visible span alone doesn't name ha-switch. Its name comes from
+  // aria-label on the mwc switch (HA 2025.12 to 2026.4), from its slotted
+  // text on the first webawesome one (2026.5 to 2026.10) and from
+  // accessible-label after that.
+  private _renderToggle(key: ToggleKey, label: string) {
+    return html`
+      <label class="toggle-row">
+        <span aria-hidden="true">${label}</span>
+        <ha-switch
+          accessible-label=${label}
+          aria-label=${label}
+          .checked=${this._config[key] === true}
+          @change=${(ev: Event) => this._toggleChanged(key, ev)}
+        ><span class="sr-only">${label}</span></ha-switch>
+      </label>
+    `;
+  }
+
   protected render() {
     if (!this.hass || !this._config) return nothing;
 
@@ -62,46 +79,11 @@ export class NanitCardEditor extends LitElement {
           allow-custom-entity
           @value-changed=${(ev: CustomEvent) => this._entityChanged("camera_entity_id", ev)}
         ></ha-entity-picker>
-        <label class="toggle-row">
-          <span>Hide baby name</span>
-          <ha-switch
-            .checked=${this._config.hide_baby_name === true}
-            @change=${(ev: Event) =>
-              this._toggleChanged("hide_baby_name", ev)}
-          ></ha-switch>
-        </label>
-        <label class="toggle-row">
-          <span>Hide connectivity status</span>
-          <ha-switch
-            .checked=${this._config.hide_connectivity_status === true}
-            @change=${(ev: Event) =>
-              this._toggleChanged("hide_connectivity_status", ev)}
-          ></ha-switch>
-        </label>
-        <label class="toggle-row">
-          <span>Hide power button</span>
-          <ha-switch
-            .checked=${this._config.hide_power_button === true}
-            @change=${(ev: Event) =>
-              this._toggleChanged("hide_power_button", ev)}
-          ></ha-switch>
-        </label>
-        <label class="toggle-row">
-          <span>Hide night light controls</span>
-          <ha-switch
-            .checked=${this._config.hide_night_light === true}
-            @change=${(ev: Event) =>
-              this._toggleChanged("hide_night_light", ev)}
-          ></ha-switch>
-        </label>
-        <label class="toggle-row">
-          <span>Hide sound machine controls</span>
-          <ha-switch
-            .checked=${this._config.hide_sound_machine === true}
-            @change=${(ev: Event) =>
-              this._toggleChanged("hide_sound_machine", ev)}
-          ></ha-switch>
-        </label>
+        ${this._renderToggle("hide_baby_name", "Hide baby name")}
+        ${this._renderToggle("hide_connectivity_status", "Hide connectivity status")}
+        ${this._renderToggle("hide_power_button", "Hide power button")}
+        ${this._renderToggle("hide_night_light", "Hide night light controls")}
+        ${this._renderToggle("hide_sound_machine", "Hide sound machine controls")}
         <ha-entity-picker
           .hass=${this.hass}
           .value=${this._config.temperature_entity_id || ""}
@@ -134,6 +116,14 @@ export class NanitCardEditor extends LitElement {
       display: flex;
       justify-content: space-between;
       padding-top: 16px;
+    }
+    .sr-only {
+      clip: rect(0 0 0 0);
+      height: 1px;
+      overflow: hidden;
+      position: absolute;
+      white-space: nowrap;
+      width: 1px;
     }
   `;
 }

@@ -112,6 +112,10 @@ jobs:
       - name: Run integration tests with coverage
         run: uv run --locked pytest tests/unit/ --tb=short --cov=custom_components/nanit --cov-fail-under=80
 
+      - name: Run end-to-end tests against a simulated Nanit
+        if: ${{ !cancelled() }}
+        run: uv run --locked pytest tests/e2e/ --tb=short
+
   test-integration-min:
     # The oldest Home Assistant that hacs.json and the README promise. Home
     # Assistant's own pytest-homeassistant starts at 2026.11, so this leg runs

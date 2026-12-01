@@ -424,6 +424,37 @@ def test_dirty_tree_list_is_capped() -> None:
     assert detail.endswith("and 5 more")
 
 
+# ─── Code checks ──────────────────────────────────────────────────────
+
+
+def _code_checks(monkeypatch: pytest.MonkeyPatch, e2e_code: int, e2e_out: str) -> dict:
+    def fake_run(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        if "tests/e2e/" in args:
+            return subprocess.CompletedProcess(args, e2e_code, e2e_out, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(verify, "run", fake_run)
+    return {check.name: check for check in verify.code_checks([], clean=True)}
+
+
+def test_e2e_line_counts_the_passed_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    check = _code_checks(monkeypatch, 0, "........\n8 passed, 12 warnings in 1.1s\n")["e2e"]
+    assert (check.status, check.detail) == ("pass", "simulated Nanit 8 passed")
+
+
+def test_e2e_line_without_a_count_still_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    check = _code_checks(monkeypatch, 0, "")["e2e"]
+    assert (check.status, check.detail) == ("pass", "simulated Nanit ? passed")
+
+
+def test_e2e_failure_shows_the_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    out = "FAILED tests/e2e/test_simulated_nanit.py::test_x\n1 failed, 7 passed in 1.2s\n"
+    check = _code_checks(monkeypatch, 1, out)["e2e"]
+    assert check.status == "fail"
+    assert "1 failed, 7 passed" in check.detail
+    assert check.fix == "Fix the failing end-to-end tests."
+
+
 # ─── CI (PR Metadata) ─────────────────────────────────────────────────
 
 

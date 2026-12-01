@@ -597,6 +597,15 @@ def code_checks(areas: list[Area], *, clean: bool) -> list[Check]:
         else Check("fail", "library", _tail(out), "Fix the failing aionanit tests.")
     )
 
+    e2e = run("uv", "run", "pytest", "tests/e2e/", "-q", "-p", "no:cacheprovider")
+    out = e2e.stdout + e2e.stderr
+    passed = re.findall(r"(\d+) passed", out)
+    checks.append(
+        Check("pass", "e2e", f"simulated Nanit {passed[-1] if passed else '?'} passed")
+        if e2e.returncode == 0
+        else Check("fail", "e2e", _tail(out), "Fix the failing end-to-end tests.")
+    )
+
     checks.append(card_check("card" in touched, clean=clean))
     checks.append(protobuf_check("protobuf" in touched or "sound-light" in touched))
     checks.append(Check("ci", "ci-only", "hassfest and workflow lint run in CI only"))

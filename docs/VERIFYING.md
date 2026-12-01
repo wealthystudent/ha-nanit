@@ -32,6 +32,7 @@ just verify areas    # what a change to each part of the repo must show
 | `types` | mypy, strict | fix the types, never `# type: ignore` |
 | `tests` | integration tests, 80% coverage floor | |
 | `library` | aionanit tests | |
+| `e2e` | Home Assistant against a simulated Nanit (`tests/e2e/`) | |
 | `card` | the committed card bundle matches `frontend/src` (when the card changed) | `just card` |
 | `protobuf` | generated code matches the `.proto` (when it changed, with protoc 29.5); the hand maintained `nanit_pb2.pyi` isn't compared | regenerate: `packages/aionanit/scripts/generate_proto.py` for the camera |
 | `tree` | nothing uncommitted, so the receipt describes what you push | commit what belongs to the change, delete or ignore the rest; never commit local data with tokens |
@@ -103,7 +104,7 @@ them.
 
 | Check | What | Required |
 |-------|------|----------|
-| `CI OK` | lint, types, both test suites, the integration tests on Home Assistant 2025.12 as well, card and protobuf drift, workflow lint, hassfest | yes |
+| `CI OK` | lint, types, the test suites, the integration tests on Home Assistant 2025.12 as well, card and protobuf drift, workflow lint, hassfest | yes |
 | `Integration Tests (HA beta)` | the integration tests on the newest Home Assistant beta, a warning of what the next release breaks | no |
 | `PR Metadata` | conventional title, `## Changelog`, `## How I tested this` with a filled-in live test and a receipt that passed, `## AI use`, every commit verified by GitHub, no AI co-author trailers | yes |
 

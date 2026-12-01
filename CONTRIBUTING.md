@@ -41,8 +41,9 @@ system Python never leaks in. If `uv sync` fails to replace `.venv` with
 ```bash
 just test          # Integration tests with coverage
 just test lib      # aionanit library tests
-just test all      # Both
-just check         # Lint, format, types and both test suites
+just test e2e      # Home Assistant against a simulated Nanit
+just test all      # All three
+just check         # Lint, format, types and every test suite
 just verify        # Before a PR: all of CI, your commits and PR, and the receipt
 just fix           # Auto-fix lint and formatting
 just card          # Rebuild the Lovelace card after editing frontend/src (commit the bundle)

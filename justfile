@@ -26,6 +26,7 @@ check:
     uv run mypy
     uv run pytest tests/unit/ --cov=custom_components/nanit --cov-fail-under=80
     uv run pytest packages/aionanit/tests/
+    uv run pytest tests/e2e/
 
 # Auto-fix lint issues and reformat
 fix:
@@ -39,15 +40,16 @@ upgrade:
 
 # ─── Testing ──────────────────────────────────────────────────────────
 
-# Run tests: just test [lib|all] [pytest args] (default: integration with coverage)
+# Run tests: just test [lib|e2e|all] [pytest args] (default: integration with coverage)
 test target="integration" *args="":
     #!/usr/bin/env bash
     set -euo pipefail
     case "{{ target }}" in
         integration) uv run pytest tests/unit/ --cov=custom_components/nanit --cov-report=term-missing {{ args }} ;;
         lib)         uv run pytest packages/aionanit/tests/ {{ args }} ;;
-        all)         uv run pytest tests/unit/ {{ args }} && uv run pytest packages/aionanit/tests/ {{ args }} ;;
-        *)           echo "Unknown target '{{ target }}'. Use: integration, lib, all"; exit 1 ;;
+        e2e)         uv run pytest tests/e2e/ {{ args }} ;;
+        all)         uv run pytest tests/unit/ {{ args }} && uv run pytest packages/aionanit/tests/ {{ args }} && uv run pytest tests/e2e/ {{ args }} ;;
+        *)           echo "Unknown target '{{ target }}'. Use: integration, lib, e2e, all"; exit 1 ;;
     esac
 
 # ─── Frontend ─────────────────────────────────────────────────────────

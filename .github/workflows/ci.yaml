@@ -211,8 +211,12 @@ jobs:
       - name: Run integration tests
         env:
           PYTHONPATH: packages/aionanit
+        # Home Assistant 2026.12 aliases httpx to httpx2 on import and refuses
+        # once httpx is loaded, which respx's pytest plugin does first on Linux.
         run: |
-          "$RUNNER_TEMP/ha-beta/bin/python" -m pytest tests/unit/ --tb=short
+          "$RUNNER_TEMP/ha-beta/bin/python" -c \
+            "import sys, homeassistant, pytest; sys.exit(pytest.main(sys.argv[1:]))" \
+            tests/unit/ --tb=short
 
   test-aionanit:
     name: aionanit Library Tests

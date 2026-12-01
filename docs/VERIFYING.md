@@ -119,7 +119,8 @@ moment they apply:
 
 - **pre-commit**: ruff fixes and formats the staged Python files.
 - **commit-msg**: a conventional subject, and no AI co-author trailer.
-- **pre-push**: every commit you push is signed.
+- **pre-push**: every commit you push is signed, and nothing goes to `main`
+  on wealthystudent/ha-nanit (a fork's own `main` is fine).
 
 Never skip them with `--no-verify`. A hook that fails tells you how to fix
 the problem. With a global `core.hooksPath`, git uses no repo hooks, so setup

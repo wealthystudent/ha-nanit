@@ -7,7 +7,8 @@ Usage:
   verify.py branch              only the branch and PR checks (seconds, no tests)
   verify.py areas [--markdown]  what a change in each part of the repo must show
   verify.py commit-msg <file>   git commit-msg hook: conventional subject, no AI co-author
-  verify.py pre-push <remote>   git pre-push hook: every commit to push is signed
+  verify.py pre-push <remote> <url>
+                                git pre-push hook: no push to main, every commit signed
   verify.py install-hooks       install that hook (`just setup` does)
   verify.py pr                  CI (PR Metadata): title, changelog, testing section and
                                 commit signatures (reads PR_* and GH_TOKEN from env)
@@ -41,7 +42,7 @@ import release_notes
 ROOT = Path(__file__).resolve().parents[1]
 AREAS_FILE = ROOT / "tools" / "verify-areas.toml"
 BUNDLE = Path("custom_components/nanit/frontend/nanit-card.js")
-UPSTREAM_RE = re.compile(r"[:/]wealthystudent/ha-nanit(\.git)?/?$")
+UPSTREAM_RE = re.compile(r"[:/]wealthystudent/ha-nanit(\.git)?/?$", re.I)
 BRANCH_RE = re.compile(r"^(feat|fix|perf|refactor|docs|test|chore|ci|build|revert)/\S")
 EXEMPT_SUBJECT_PREFIXES = ("fixup! ", "squash! ", "amend! ", "Merge ", 'Revert "')
 # AI tools by the full identity they sign co-author trailers with, so a
@@ -270,7 +271,8 @@ def live_text(testing: str) -> str:
     outside = split_fences(testing)[0]
     if heading := LIVE_HEADING_RE.search(outside):
         rest = outside[heading.end() :]
-        return re.split(r"^#", rest, maxsplit=1, flags=re.M)[0].strip()
+        # Only a real heading up to ### ends it: "#212 ..." or a "#### Setup" is part of it.
+        return re.split(r"^#{1,3}(?:[ \t]|$)", rest, maxsplit=1, flags=re.M)[0].strip()
     match = LIVE_RE.search(outside)
     return match.group(1).strip() if match else ""
 
@@ -321,7 +323,7 @@ def pr_body_problems(
 
     if not live_text(testing):
         errors.append(
-            "'Live test:' under '## How I tested this' is empty. Say what you ran against a "
+            "'### Live test' under '## How I tested this' is empty. Say what you ran against a "
             "real Home Assistant and what you saw, or write 'not tested live' and why. "
             "`just verify` lists what this change needs."
         )
@@ -764,7 +766,8 @@ def cmd_commit_msg(path: str) -> int:
 
 
 PRE_PUSH_HOOK = """#!/bin/sh
-# Installed by `just setup`: every commit you push is signed (tools/verify.py).
+# Installed by `just setup`: every commit you push is signed, and nothing goes to
+# main on wealthystudent/ha-nanit (tools/verify.py).
 # Your own pre-push hook can live next to this one as pre-push.local; it runs
 # after, with the same input.
 input=$(mktemp) || exit 1
@@ -811,12 +814,23 @@ def cmd_install_hooks() -> int:
     return 0
 
 
-def cmd_pre_push(remote: str, updates: Iterable[str]) -> int:
-    """Git pre-push hook: every commit in every pushed ref is signed, no AI credit.
+def cmd_pre_push(remote: str, updates: Iterable[str], url: str = "") -> int:
+    """Git pre-push hook: no push to main here, every pushed commit signed, no AI credit.
 
     updates are git's stdin lines: <local ref> <local sha> <remote ref> <remote sha>.
+    url is where the push goes; main is only off limits on wealthystudent/ha-nanit,
+    so syncing a fork's own main still works.
     """
-    pushed = [p for p in (line.split() for line in updates) if len(p) == 4 and set(p[1]) != {"0"}]
+    refs = [p for p in (line.split() for line in updates) if len(p) == 4]
+    # Without a url (an older hook of your own), a remote that is itself a url still counts.
+    to_upstream = UPSTREAM_RE.search(url or remote) or (not url and remote == upstream_remote())
+    if to_upstream and any(p[2] == "refs/heads/main" for p in refs):
+        print(
+            f"pre-push: never push to main on {remote}; push a branch and open a PR.",
+            file=sys.stderr,
+        )
+        return 1
+    pushed = [p for p in refs if set(p[1]) != {"0"}]
     if not pushed:  # only deletions, or nothing to send
         return 0
     upstream = upstream_remote()
@@ -975,8 +989,8 @@ def main(argv: list[str]) -> int:
             return 0
         case ["commit-msg", path]:
             return cmd_commit_msg(path)
-        case ["pre-push", remote, *_]:
-            return cmd_pre_push(remote, sys.stdin)
+        case ["pre-push", remote, *rest]:
+            return cmd_pre_push(remote, sys.stdin, rest[0] if rest else "")
         case ["install-hooks"]:
             return cmd_install_hooks()
         case ["pr"]:

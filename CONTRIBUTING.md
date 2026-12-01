@@ -214,8 +214,10 @@ Setup for agents:
   repo. It turns off Claude's own commit and PR credit, allows `just verify`,
   and denies the usual forms of releases, tag creation, workflow dispatch,
   `--admin` merges and `--no-verify`. A hook blocks a bare `--force` push,
-  pushes to `main` and changes to signing, while allowing the
-  `--force-with-lease` that re-signing your own branch needs. These match
+  skipped hooks and changes to signing, while allowing the
+  `--force-with-lease` that re-signing your own branch needs. Pushes to
+  `main` are stopped by the pre-push hook `just setup` installs, for every
+  tool, so the hook holds a push until that hook is there. These match
   command text, so they are accident guards, not a security boundary.
   Another hook formats edited Python with the locked ruff. The `review-prs`
   skill reviews open PRs. Personal settings go in

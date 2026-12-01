@@ -30,7 +30,8 @@
     "aionanit"
   ],
   "requirements": [
-    "aionanit==0.0.0"
+    "aionanit==0.0.0",
+    "websockets>=15.0.1"
   ],
   "version": "0.0.0"
 }

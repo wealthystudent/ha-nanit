@@ -184,6 +184,32 @@ async def test_resolver_substitutes_ip_into_local_url(monkeypatch):
     assert captured["url"] == "wss://10.0.0.5:442"
 
 
+async def test_local_socket_never_uses_a_proxy(monkeypatch):
+    """The device token goes straight to the LAN address, never through a proxy."""
+    api = make_transport()
+    api.register_device(UID, device_ip="10.0.0.5")
+    api._schedule_reconnect = lambda *_a, **_k: None  # drive attempts explicitly
+    api._device_tokens[UID] = ("dev-tok", None)
+
+    async def token():
+        return "access-tok"
+
+    api._access_token_provider = token
+    captured: dict[str, dict] = {}
+
+    async def fake_connect(url, **kw):
+        captured["remote" if "nanit.com" in url else "local"] = kw
+        raise RuntimeError("stop after capture")  # short-circuit before handler
+
+    monkeypatch.setattr(transport_mod.websockets, "connect", fake_connect)
+    await api._connect_transport(api._device_list[0], "local")
+    await api._connect_transport(api._device_list[0], "remote")
+
+    assert captured["local"]["proxy"] is None
+    # The relay is on the internet: a proxy the host needs still applies.
+    assert captured["remote"]["proxy"] is True  # websockets' default: the host's proxy
+
+
 async def test_manual_device_ip_overrides_resolver(monkeypatch):
     """A configured speaker IP wins over mDNS: connect straight to it."""
     api = make_transport()

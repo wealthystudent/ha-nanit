@@ -670,6 +670,10 @@ class SoundLightTransport:
                     ping_interval=WS_PING_INTERVAL,
                     ping_timeout=WS_PING_TIMEOUT,
                     close_timeout=WS_CLOSE_TIMEOUT,
+                    # websockets uses the system or env proxy by default. The
+                    # local socket goes straight to a LAN address and carries
+                    # the device token, so it never goes through one.
+                    proxy=None if transport == TRANSPORT_LOCAL else True,
                 )
 
                 if self._closing:

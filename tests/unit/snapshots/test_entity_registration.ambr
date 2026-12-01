@@ -249,6 +249,31 @@
   list([
   ])
 # ---
+# name: TestEntityRegistration.test_event[baseline]
+  list([
+  ])
+# ---
+# name: TestEntityRegistration.test_event[full]
+  list([
+    dict({
+      'class': 'NanitNotificationEvent',
+      'device_class': None,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': None,
+      'translation_key': 'notification',
+      'unique_id': 'cam_1_cloud_notification',
+    }),
+  ])
+# ---
+# name: TestEntityRegistration.test_event[speaker_only]
+  list([
+  ])
+# ---
 # name: TestEntityRegistration.test_light[baseline]
   list([
     dict({

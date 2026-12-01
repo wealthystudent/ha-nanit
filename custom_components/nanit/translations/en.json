@@ -506,6 +506,25 @@
         "name": "Camera Power"
       }
     },
+    "event": {
+      "notification": {
+        "name": "Notification",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "motion": "Motion",
+              "sound": "Sound",
+              "temperature": "Temperature alert",
+              "humidity": "Humidity alert",
+              "other": "Other"
+            }
+          },
+          "nanit_type": {
+            "name": "Nanit type"
+          }
+        }
+      }
+    },
     "button": {
       "restart": {
         "name": "Restart camera"

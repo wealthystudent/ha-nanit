@@ -191,11 +191,17 @@ class BabiesFetch:
 
 @dataclass(frozen=True)
 class CloudEvent:
-    """Event from the Nanit cloud API (motion/sound notifications)."""
+    """Event from the Nanit cloud API (motion/sound notifications).
+
+    ``message_id`` is the message's id in Nanit's list, None when the row
+    has no whole number there. Nanit gives newer messages higher ids
+    (eyalmichon/nanit-bridge relies on the same).
+    """
 
     event_type: str  # "MOTION", "SOUND", etc.
     timestamp: float  # Unix timestamp
     baby_uid: str
+    message_id: int | None = None
 
 
 @dataclass(frozen=True)

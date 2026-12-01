@@ -276,6 +276,7 @@ def test_read_only_platforms_cannot_control_a_device() -> None:
     assert set(READ_ONLY_PLATFORMS) == {
         Platform.SENSOR,
         Platform.BINARY_SENSOR,
+        Platform.EVENT,
         Platform.CAMERA,
         Platform.CALENDAR,
     }

@@ -735,6 +735,51 @@ class TestGetEvents:
 
         assert events == []
 
+    async def test_get_events_keeps_the_message_id(self, client: NanitRestClient) -> None:
+        """A message row as Nanit sends it, newest first."""
+        row = {
+            "id": 812345679,
+            "baby_uid": "baby123",
+            "user_id": 4242,
+            "type": "TEMPERATURE",
+            "time": 1700000300,
+            "read_at": None,
+            "seen_at": None,
+            "dismissed_at": None,
+            "updated_at": "2023-11-14T22:18:21.000Z",
+            "created_at": "2023-11-14T22:18:21.000Z",
+            "data": {"event": {"uid": "ev-1"}},
+        }
+        older = {**row, "id": 812345678, "type": "MOTION", "time": 1700000240}
+        with mock_api() as m:
+            m.get(EVENTS_URL, payload={"messages": [row, older]})
+            events = await client.async_get_events("token123", "baby123")
+
+        assert events == [
+            CloudEvent(
+                event_type="TEMPERATURE",
+                timestamp=1700000300,
+                baby_uid="baby123",
+                message_id=812345679,
+            ),
+            CloudEvent(
+                event_type="MOTION", timestamp=1700000240, baby_uid="baby123", message_id=812345678
+            ),
+        ]
+
+    @pytest.mark.parametrize("raw_id", [None, "812345679", 8.5, True])
+    async def test_get_events_message_id_not_a_whole_number(
+        self, client: NanitRestClient, raw_id: Any
+    ) -> None:
+        with mock_api() as m:
+            m.get(
+                EVENTS_URL,
+                payload={"messages": [{"id": raw_id, "type": "SOUND", "time": 1700000000}]},
+            )
+            events = await client.async_get_events("token123", "baby123")
+
+        assert events[0].message_id is None
+
     async def test_get_events_unauthorized(self, client: NanitRestClient) -> None:
         with mock_api() as m:
             m.get(EVENTS_URL, status=401)

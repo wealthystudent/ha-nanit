@@ -8,8 +8,8 @@ NanitPushCoordinator: Push-based coordinator that wraps NanitCamera.subscribe().
     Entity availability uses a grace period so that brief reconnections (e.g.,
     pre-emptive token refresh) do not surface as "Unavailable" in HA.
 
-NanitCloudCoordinator: Polls the Nanit cloud API for motion/sound events every
-    CLOUD_POLL_INTERVAL seconds.
+NanitCloudCoordinator: Polls the Nanit cloud API for a baby's notifications
+    (motion, sound and other alerts) every CLOUD_POLL_INTERVAL seconds.
 
 NanitCareLogCoordinator: Polls a baby's Care Logs (diaper changes, feedings,
     pumping) every CARE_LOG_POLL_INTERVAL seconds.
@@ -250,10 +250,11 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
 
 
 class NanitCloudCoordinator(DataUpdateCoordinator[list[CloudEvent]]):
-    """Polling coordinator for Nanit cloud motion/sound events.
+    """Polling coordinator for Nanit cloud notifications (motion, sound and others).
 
     Polls GET /babies/{uid}/messages every CLOUD_POLL_INTERVAL seconds.
-    Entities check event timestamps against a window to determine on/off state.
+    The binary sensors check event timestamps against a window to determine
+    on/off state; the notification event fires once for each new message.
     """
 
     config_entry: NanitConfigEntry

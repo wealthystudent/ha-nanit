@@ -242,6 +242,11 @@ def _finite_number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _message_id(value: Any) -> int | None:
+    """Return a message id when it is a whole number (not a bool), else None."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 # Ceilings no real entry reaches: 100 litres, and a week. A value above one
 # is unusable like a negative one, so that adding up an entry's measurements
 # (two sides, a day of feeds) can never overflow.
@@ -772,6 +777,7 @@ class NanitRestClient:
                 event_type=msg["type"],
                 timestamp=msg["time"],
                 baby_uid=baby_uid,
+                message_id=_message_id(msg.get("id")),
             )
             for msg in body.get("messages", [])
         ]

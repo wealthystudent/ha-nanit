@@ -56,7 +56,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 **Per camera:**
 - 📷 Live camera stream (RTMPS)
 - 🌡️ Temperature & humidity sensors
-- 👁️ Motion & sound detection
+- 👁️ Motion & sound detection, and a notification event for each new alert from Nanit (see [Notifications](#notifications))
 - 💡 Night light switch
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
@@ -75,6 +75,47 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 Some entities are disabled by default. Enable them in **Settings → Devices & Services → Nanit → Entities**.
 
 > Coming from [nanit-sound-light](https://github.com/com6056/nanit-sound-light)? That integration has merged into this one. Its [migration guide](https://github.com/com6056/nanit-sound-light/blob/main/MIGRATION.md) maps every entity id.
+
+## Notifications
+
+The Motion and Sound sensors and the Notification event come from the alerts Nanit sends the app for each baby, which the integration reads from the Nanit cloud every 30 seconds.
+
+- **Motion** and **Sound** turn on when Nanit sent a motion or sound alert in the last 5 minutes.
+- **Notification** (such as `event.nursery_notification`) fires once for each new alert. Its event type is `motion`, `sound`, `temperature` or `humidity`, or `other` for any other kind, with Nanit's own name for it in the `nanit_type` attribute (such as `BABY_STANDING`). It carries nothing else: no baby, camera or account details.
+
+Nanit only creates an alert of a kind that is switched on in the Nanit app's notification settings for that baby. With motion or sound alerts switched off there, the sensors stay off and the event doesn't fire for them.
+
+A few limits to know about:
+
+- Alerts arrive up to about 30 seconds late.
+- Alerts Nanit sent while Home Assistant was off, or before the first poll after a restart or reload, don't fire. So an alert never fires twice after a restart.
+- Several alerts of the same kind in one poll fire one event.
+- An alert that is more than 5 minutes old by Home Assistant's clock when it is first seen doesn't fire. The Motion and Sound sensors compare the same clocks, so a Home Assistant clock that is ahead by minutes hides both, and one that is behind keeps the sensors on longer.
+- Each poll reads Nanit's 20 newest alerts, so more than 20 within 30 seconds would drop some.
+- Only motion and sound alerts are confirmed with this integration so far. `temperature` and `humidity` are the names other Nanit projects use for those alerts. Others (standing, left the bed, alert zone, breathing, camera offline) are reported by other projects but not confirmed, so they fire as `other`. If one shows up for you, please open an issue with its `nanit_type`.
+
+To act on an alert, trigger on the event entity changing, but not on it going to or coming back from unavailable, and check the event type:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.nursery_notification
+    not_from: unavailable
+    not_to: unavailable
+conditions:
+  - condition: state
+    entity_id: event.nursery_notification
+    attribute: event_type
+    state: sound
+actions:
+  - action: light.turn_on
+    target:
+      entity_id: light.hallway
+```
+
+For a kind that fires as `other`, check `nanit_type` instead, with `attribute: nanit_type` and `state: BABY_STANDING`.
+
+On Home Assistant 2026.4 and later, the automation editor's **Event received** trigger does the same in one step: pick the Notification entity and the event types to act on.
 
 ## Care Logs
 
@@ -183,7 +224,7 @@ Each camera has a **Restart camera** button in its device's Configuration sectio
 
 Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
 
-- You get the camera stream, temperature and humidity, motion and sound detection, breathing monitoring, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
+- You get the camera stream, temperature and humidity, motion and sound detection, breathing monitoring, the notification event, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
 - There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
@@ -261,7 +302,7 @@ target:
 How each piece of data reaches Home Assistant:
 
 - **Camera sensors** (temperature, humidity, night light, connectivity) arrive as push updates over the camera's WebSocket, so they update in real time.
-- **Motion and sound events** come from the Nanit cloud API, polled every 30 seconds.
+- **Motion and sound sensors and the notification event** come from the Nanit cloud API, polled every 30 seconds.
 - **Breathing** (with Breathing Wear) arrives as push updates over the camera's WebSocket, every 4 to 5 seconds while a session runs.
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
 - **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours. A poll looks back 7 days again after more than 24 hours without a successful one. The care log calendar fetches the range it is asked for, in pieces of up to 90 days, and keeps the answer for up to 5 minutes.
@@ -319,7 +360,7 @@ Good to know:
 ## Known limitations
 
 - Authentication, motion/sound events and camera control always require the Nanit cloud, so there is no fully offline mode. Video stays on your network with [local streaming](#local-streaming).
-- Motion and sound detection is polled every 30 seconds (up to ~30s delay).
+- Motion and sound detection and the notification event are polled every 30 seconds (up to ~30s delay).
 - Without local streaming, live video requires your HA instance to reach `rtmps://media-secured.nanit.com`.
 
 ## Removing the integration

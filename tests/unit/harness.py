@@ -15,6 +15,7 @@ if find_spec("pytest_homeassistant") is not None:
         MockConfigEntry,
         MockEntityPlatform,
         async_fire_time_changed,
+        mock_restore_cache_with_extra_data,
     )
     from pytest_homeassistant.components.recorder.common import async_wait_recording_done
     from pytest_homeassistant.syrupy import HomeAssistantSnapshotExtension
@@ -23,6 +24,7 @@ else:
         MockConfigEntry,
         MockEntityPlatform,
         async_fire_time_changed,
+        mock_restore_cache_with_extra_data,
     )
     from pytest_homeassistant_custom_component.components.recorder.common import (
         async_wait_recording_done,
@@ -36,6 +38,7 @@ __all__ = [
     "async_fire_time_changed",
     "async_wait_recording_done",
     "device_info_dict",
+    "mock_restore_cache_with_extra_data",
 ]
 
 

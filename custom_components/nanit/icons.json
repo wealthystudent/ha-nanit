@@ -92,6 +92,22 @@
         }
       }
     },
+    "event": {
+      "notification": {
+        "default": "mdi:bell-ring-outline",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "motion": "mdi:motion-sensor",
+              "sound": "mdi:ear-hearing",
+              "temperature": "mdi:thermometer-alert",
+              "humidity": "mdi:water-alert",
+              "other": "mdi:bell-outline"
+            }
+          }
+        }
+      }
+    },
     "switch": {
       "camera_power": {
         "default": "mdi:power",

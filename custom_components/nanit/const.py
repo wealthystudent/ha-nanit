@@ -17,6 +17,7 @@ LOGGER = logging.getLogger(__package__)
 PLATFORMS = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
+    Platform.EVENT,
     Platform.BUTTON,
     Platform.SWITCH,
     Platform.NUMBER,
@@ -34,6 +35,7 @@ PLATFORMS = [
 READ_ONLY_PLATFORMS = [
     Platform.SENSOR,
     Platform.BINARY_SENSOR,
+    Platform.EVENT,
     Platform.CAMERA,
     Platform.CALENDAR,
 ]

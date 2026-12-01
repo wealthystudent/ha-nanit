@@ -42,7 +42,7 @@ If this is your first time, you'll go through the HA onboarding wizard (create u
 
 **Verify:**
 - [ ] Go to **Settings → Devices & Services → Nanit** — you see one device
-- [ ] Click the device — you see entities: temperature, humidity, light, night light, camera power, volume, camera, connectivity, motion, sound
+- [ ] Click the device — you see entities: temperature, humidity, light, night light, camera power, volume, camera, connectivity, motion, sound, notification
 
 ---
 

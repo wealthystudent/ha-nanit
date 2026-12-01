@@ -644,12 +644,30 @@ def card_check(touched: bool, *, clean: bool) -> Check:
                 "nanit-card.js doesn't match frontend/src",
                 "Run `just card` and commit.",
             )
+        tests = subprocess.run(
+            ("node", "--test", "--test-timeout=60000", "--test-reporter=spec", "test/*.test.mjs"),
+            cwd=frontend,
+            env={**os.environ, "NANIT_CARD_BUNDLE": str(built)},
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        if tests.returncode != 0:
+            return Check(
+                "fail", "card", _tail(tests.stdout + tests.stderr), "Fix the failing card tests."
+            )
     finally:
         built.unlink(missing_ok=True)
     wanted = (frontend / ".nvmrc").read_text().strip().lstrip("v").split(".")[0]
     have = run("node", "--version").stdout.strip().lstrip("v").split(".")[0]
     note = "" if wanted == have else f" (built with Node {have}, CI uses {wanted})"
-    return Check("pass", "card", "bundle matches frontend/src" + note)
+    passed = re.findall(r"^\u2139 pass (\d+)", tests.stdout, re.M)
+    return Check(
+        "pass",
+        "card",
+        f"bundle matches frontend/src, {passed[-1] if passed else '?'} card tests passed" + note,
+    )
 
 
 def protobuf_check(touched: bool) -> Check:

@@ -48,6 +48,7 @@ just verify        # Before a PR: all of CI, your commits and PR, and the receip
 just fix           # Auto-fix lint and formatting
 just card          # Rebuild the Lovelace card after editing frontend/src (commit the bundle)
 just card watch    # Rebuild on every change
+just card test     # Rebuild, then run the card tests in happy-dom
 
 just dev           # Dev Home Assistant → http://localhost:8123
 just dev fix/foo   # Serve the checkout on this branch, or a .claude/worktrees/<name> folder

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -394,33 +393,6 @@ async def test_power_sensor_prefers_live_data_over_the_restored_state() -> None:
     ):
         await sensor.async_added_to_hass()
     assert sensor.is_on is True
-
-
-# ---------------------------------------------------------------------------
-# Dashboard card: "Camera Off" from the power sensor
-# ---------------------------------------------------------------------------
-
-_ROOT = Path(__file__).resolve().parents[2]
-
-
-def test_card_falls_back_to_the_power_sensor() -> None:
-    utils = (_ROOT / "frontend" / "src" / "utils.ts").read_text(encoding="utf-8")
-    card = (_ROOT / "frontend" / "src" / "nanit-card.ts").read_text(encoding="utf-8")
-    bundle = (_ROOT / "custom_components" / "nanit" / "frontend" / "nanit-card.js").read_text(
-        encoding="utf-8"
-    )
-
-    # the condition itself, so swapping it for `false` fails here
-    assert (
-        '        deviceClass === "power"\n'
-        '        || hasNanitKey(hass, eid, "camera_power", suffix.endsWith("_camera_power"))\n'
-        "      ) {\n"
-        "        result.power_state = eid;"
-    ) in utils
-    assert "entities.power ?? entities.power_state" in card
-    # the power button still needs the switch: read-only mode shows no button
-    assert "const showPowerButton = entities.power &&" in card
-    assert "power_state" in bundle
 
 
 # ---------------------------------------------------------------------------

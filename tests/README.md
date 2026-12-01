@@ -11,6 +11,7 @@ covers the test suites and the dev instance.
 | `tests/unit/` | Integration tests (config flow, setup/migration, hub, entities, card registration, S&L, network recovery), plus `tools/release_notes.py`. Snapshots in `snapshots/`. 80% coverage gate. |
 | `packages/aionanit/tests/` | aionanit library tests (auth, REST, protocol, transport, camera). Run without Home Assistant installed in CI. |
 | `tests/e2e/` | Home Assistant end to end against a simulated Nanit account with cameras and a Sound & Light Machine (see below). Runs in a few seconds. |
+| `frontend/test/` | Lovelace card tests. They load the built `nanit-card.js` in happy-dom with a fake clock, fake Home Assistant elements and a fake player, and check what the card shows and which services it calls. Run with `node:test`. |
 
 ## Running tests (no hardware needed)
 
@@ -20,6 +21,7 @@ just test lib      # aionanit library tests
 just test e2e      # Home Assistant against a simulated Nanit
 just test all      # All three
 just test lib -k transport   # Extra args go to pytest
+just card test     # Rebuild the card, then run its tests
 ```
 
 ## End-to-end tests against a simulated Nanit

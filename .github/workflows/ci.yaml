@@ -303,7 +303,7 @@ jobs:
           echo "nanit_pb2.py is up to date"
 
   frontend-drift:
-    name: Card Bundle Drift Check
+    name: Card Tests & Bundle Drift Check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -318,11 +318,12 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Build card
+      # npm test builds the bundle, then runs the card in happy-dom.
+      - name: Build and test card
         working-directory: frontend
         run: |
           npm ci --ignore-scripts
-          npm run build
+          npm test
 
       - name: Check committed bundle matches source
         run: |

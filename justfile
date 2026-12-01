@@ -54,7 +54,7 @@ test target="integration" *args="":
 
 # ─── Frontend ─────────────────────────────────────────────────────────
 
-# Build the Lovelace card bundle (commit the result): just card [watch]
+# Build the Lovelace card bundle (commit the result): just card [watch|test]
 card action="build":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -65,7 +65,8 @@ card action="build":
     case "{{ action }}" in
         build) npm run build ;;
         watch) npm run watch ;;
-        *)     echo "Unknown action '{{ action }}'. Use: build, watch"; exit 1 ;;
+        test)  npm test ;;
+        *)     echo "Unknown action '{{ action }}'. Use: build, watch, test"; exit 1 ;;
     esac
 
 # ─── Dev HA Instance ──────────────────────────────────────────────────

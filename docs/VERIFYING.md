@@ -33,7 +33,7 @@ just verify areas    # what a change to each part of the repo must show
 | `tests` | integration tests, 80% coverage floor | |
 | `library` | aionanit tests | |
 | `e2e` | Home Assistant against a simulated Nanit (`tests/e2e/`) | |
-| `card` | the committed card bundle matches `frontend/src` (when the card changed) | `just card` |
+| `card` | the committed card bundle matches `frontend/src`, and the card tests pass on it (when the card changed) | `just card`, `just card test` |
 | `protobuf` | generated code matches the `.proto` (when it changed, with protoc 29.5); the hand maintained `nanit_pb2.pyi` isn't compared | regenerate: `packages/aionanit/scripts/generate_proto.py` for the camera |
 | `tree` | nothing uncommitted, so the receipt describes what you push | commit what belongs to the change, delete or ignore the rest; never commit local data with tokens |
 | `signed` | every commit on the branch is signed | [Signed commits](../CONTRIBUTING.md#signed-commits) |

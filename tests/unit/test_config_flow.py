@@ -20,6 +20,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 
 from aionanit.models import Baby
+from aionanit.rest import NanitRestClient
 from custom_components.nanit import config_flow as nanit_config_flow
 from custom_components.nanit.const import (
     CONF_CAMERA_IPS,
@@ -522,6 +523,160 @@ async def test_reauth_mfa_success_updates_entry(
     assert entry.data[CONF_EMAIL] == MOCK_EMAIL
     assert CONF_PASSWORD not in entry.data
     assert CONF_STORE_CREDENTIALS not in entry.data
+
+
+class _OpaqueTokenCloud:
+    """A Nanit cloud that hands out opaque (non-JWT) tokens.
+
+    Each refresh rotates the pair and retires the old refresh token, as
+    Nanit does, so an entry stored with a retired pair cannot set up.
+    """
+
+    def __init__(self) -> None:
+        self.issued = 0
+        self.refreshes = 0
+        self.reject_next_babies_call = False
+        self.access_token, self.refresh_token = self._issue()
+
+    def _issue(self) -> tuple[str, str]:
+        self.issued += 1
+        return f"opaque-access-{self.issued}", f"opaque-refresh-{self.issued}"
+
+    def _pair(self) -> dict[str, str]:
+        return {"access_token": self.access_token, "refresh_token": self.refresh_token}
+
+    async def login(self, email: str, password: str) -> dict[str, str]:
+        self.access_token, self.refresh_token = self._issue()
+        return self._pair()
+
+    async def login_mfa(
+        self, email: str, password: str, mfa_token: str, mfa_code: str
+    ) -> dict[str, str]:
+        return await self.login(email, password)
+
+    async def refresh(self, access_token: str, refresh_token: str) -> dict[str, str]:
+        if refresh_token != self.refresh_token:
+            raise nanit_config_flow.NanitAuthError("Refresh token expired")
+        self.refreshes += 1
+        self.access_token, self.refresh_token = self._issue()
+        return self._pair()
+
+    async def babies(self, access_token: str) -> list[Baby]:
+        if self.reject_next_babies_call:
+            self.reject_next_babies_call = False
+            raise nanit_config_flow.NanitAuthError("401")
+        if access_token != self.access_token:
+            raise nanit_config_flow.NanitAuthError("401")
+        return [MOCK_BABY_1]
+
+
+@pytest.fixture
+def opaque_cloud() -> Iterator[_OpaqueTokenCloud]:
+    """Run the config flow's real NanitClient against an opaque-token cloud."""
+    cloud = _OpaqueTokenCloud()
+    with (
+        patch.object(NanitRestClient, "async_login", AsyncMock(side_effect=cloud.login)),
+        patch.object(NanitRestClient, "async_login_mfa", AsyncMock(side_effect=cloud.login_mfa)),
+        patch.object(NanitRestClient, "async_refresh_token", AsyncMock(side_effect=cloud.refresh)),
+        patch.object(NanitRestClient, "async_get_babies", AsyncMock(side_effect=cloud.babies)),
+        patch("custom_components.nanit.async_setup_entry", return_value=True),
+        patch("custom_components.nanit.async_unload_entry", return_value=True),
+    ):
+        yield cloud
+
+
+async def test_opaque_tokens_entry_stores_the_live_pair(
+    hass: HomeAssistant, opaque_cloud: _OpaqueTokenCloud
+) -> None:
+    hass = await _resolve_hass(hass)
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD}
+    )
+
+    result_data = _as_dict(result)
+    assert result_data.get("type") is FlowResultType.CREATE_ENTRY
+    assert result_data["title"] == "Nursery"
+    # The title lookup must not spend the login's refresh token.
+    assert opaque_cloud.refreshes == 0
+    assert result_data["data"][CONF_ACCESS_TOKEN] == opaque_cloud.access_token
+    assert result_data["data"][CONF_REFRESH_TOKEN] == opaque_cloud.refresh_token
+
+
+async def test_opaque_tokens_mfa_entry_stores_the_live_pair(
+    hass: HomeAssistant, opaque_cloud: _OpaqueTokenCloud
+) -> None:
+    hass = await _resolve_hass(hass)
+    with patch.object(
+        NanitRestClient,
+        "async_login",
+        AsyncMock(side_effect=nanit_config_flow.NanitMfaRequiredError(mfa_token=MOCK_MFA_TOKEN)),
+    ):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD}
+        )
+    assert result.get("step_id") == "mfa"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_MFA_CODE: "123456"}
+    )
+
+    result_data = _as_dict(result)
+    assert result_data.get("type") is FlowResultType.CREATE_ENTRY
+    assert result_data["title"] == "Nursery"  # the MFA step's client did the lookup
+    assert opaque_cloud.refreshes == 0
+    assert result_data["data"][CONF_ACCESS_TOKEN] == opaque_cloud.access_token
+    assert result_data["data"][CONF_REFRESH_TOKEN] == opaque_cloud.refresh_token
+
+
+async def test_title_lookup_refresh_stores_the_rotated_pair(
+    hass: HomeAssistant, opaque_cloud: _OpaqueTokenCloud
+) -> None:
+    hass = await _resolve_hass(hass)
+    opaque_cloud.reject_next_babies_call = True
+
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD}
+    )
+
+    result_data = _as_dict(result)
+    assert result_data.get("type") is FlowResultType.CREATE_ENTRY
+    assert result_data["title"] == "Nursery"
+    # The 401 retry rotated the pair: the entry keeps the new one.
+    assert opaque_cloud.refreshes == 1
+    assert result_data["data"][CONF_ACCESS_TOKEN] == opaque_cloud.access_token
+    assert result_data["data"][CONF_REFRESH_TOKEN] == opaque_cloud.refresh_token
+
+
+async def test_opaque_tokens_reauth_stores_the_live_pair(
+    hass: HomeAssistant, opaque_cloud: _OpaqueTokenCloud
+) -> None:
+    hass = await _resolve_hass(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_ACCESS_TOKEN: "old_access",
+            CONF_REFRESH_TOKEN: "old_refresh",
+            CONF_EMAIL: MOCK_EMAIL,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": entry.entry_id},
+        data=entry.data,
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD}
+    )
+
+    assert result.get("reason") == "reauth_successful"
+    assert opaque_cloud.refreshes == 0
+    assert entry.data[CONF_ACCESS_TOKEN] == opaque_cloud.access_token
+    assert entry.data[CONF_REFRESH_TOKEN] == opaque_cloud.refresh_token
 
 
 async def test_reauth_invalid_auth_shows_error(

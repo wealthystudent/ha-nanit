@@ -91,6 +91,8 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
         self._access_token: str = ""
         self._refresh_token: str = ""
         self._read_only: bool = False
+        # The client that logged in, reused for the entry title lookup.
+        self._client: NanitClient | None = None
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the initial user step — enter credentials."""
@@ -194,6 +196,7 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
             LOGGER.exception(unknown_error_log)
             errors["base"] = "unknown"
         else:
+            self._client = client
             success_result: ConfigFlowResult = await on_success(
                 result["access_token"], result["refresh_token"]
             )
@@ -237,6 +240,7 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
                 LOGGER.exception(unknown_error_log)
                 errors["base"] = "unknown"
             else:
+                self._client = client
                 mfa_success: ConfigFlowResult = await on_success(
                     result["access_token"], result["refresh_token"]
                 )
@@ -275,19 +279,24 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._existing_entry_for_email(self._email):
             return self.async_abort(reason="already_configured")
 
-        # Determine a friendly title (try to fetch baby names)
+        # Title from the baby names, through the client that logged in: restored
+        # opaque tokens start expired and would refresh. Store the pair it ends
+        # with, since a 401 retry rotates it.
         title = "Nanit"
-        try:
-            session = async_get_clientsession(self.hass)
-            client = NanitClient(session)
-            client.restore_tokens(self._access_token, self._refresh_token)
-            babies = await client.async_get_babies()
-            if len(babies) == 1:
-                title = display_name(babies[0].name, babies[0].uid)
-            elif len(babies) > 1:
-                title = f"Nanit ({len(babies)} cameras)"
-        except Exception:
-            LOGGER.debug("Failed to fetch babies for entry title", exc_info=True)
+        client = self._client
+        if client is not None:
+            try:
+                babies = await client.async_get_babies()
+                if len(babies) == 1:
+                    title = display_name(babies[0].name, babies[0].uid)
+                elif len(babies) > 1:
+                    title = f"Nanit ({len(babies)} cameras)"
+            except Exception:
+                LOGGER.debug("Failed to fetch babies for entry title", exc_info=True)
+            token_manager = client.token_manager
+            if token_manager is not None:
+                self._access_token = token_manager.access_token
+                self._refresh_token = token_manager.refresh_token
 
         data: dict[str, Any] = {
             CONF_ACCESS_TOKEN: self._access_token,

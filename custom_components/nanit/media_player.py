@@ -17,10 +17,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from aionanit import NanitCamera
+from aionanit.exceptions import NanitError
 
 from . import NanitConfigEntry
 from .coordinator import NanitPushCoordinator
-from .entity import NanitEntity
+from .entity import NanitEntity, camera_command_error
 
 PARALLEL_UPDATES = 0
 
@@ -122,7 +123,10 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
 
     async def async_set_volume_level(self, volume: float) -> None:
         """Set the camera speaker volume (0.0-1.0 mapped to 0-100)."""
-        await self._camera.async_set_settings(volume=int(volume * 100))
+        try:
+            await self._camera.async_set_settings(volume=int(volume * 100))
+        except NanitError as err:
+            raise camera_command_error(err) from err
         self.async_write_ha_state()
 
     async def async_media_play(self) -> None:
@@ -132,9 +136,11 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         self.async_write_ha_state()
         try:
             await self._camera.async_start_playback()
-        except Exception:
+        except Exception as err:
             self._command_playing = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     async def async_media_stop(self) -> None:
@@ -144,9 +150,11 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         self.async_write_ha_state()
         try:
             await self._camera.async_stop_playback()
-        except Exception:
+        except Exception as err:
             self._command_playing = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     async def async_select_source(self, source: str) -> None:
@@ -157,10 +165,12 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         self.async_write_ha_state()
         try:
             await self._camera.async_start_playback(track=source)
-        except Exception:
+        except Exception as err:
             self._command_playing = None
             self._command_track = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     def _handle_coordinator_update(self) -> None:

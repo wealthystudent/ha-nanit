@@ -150,6 +150,12 @@
     "restart_failed": {
       "message": "Could not send the restart to the camera."
     },
+    "camera_unavailable": {
+      "message": "The camera isn't connected right now, so the command couldn't be sent."
+    },
+    "camera_command_failed": {
+      "message": "The command couldn't be sent to the camera, or the camera didn't answer."
+    },
     "auth_failed": {
       "message": "Authentication failed: {error}"
     },

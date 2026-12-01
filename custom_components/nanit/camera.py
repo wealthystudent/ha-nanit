@@ -27,13 +27,18 @@ from homeassistant.util.system_info import is_official_image
 
 from aionanit import NanitCamera
 from aionanit.camera import STREAM_LIMIT_STATUS
-from aionanit.exceptions import NanitCameraUnavailable, NanitRequestTimeout, NanitTransportError
+from aionanit.exceptions import (
+    NanitCameraUnavailable,
+    NanitError,
+    NanitRequestTimeout,
+    NanitTransportError,
+)
 from aionanit.models import ConnectionState
 
 from . import NanitConfigEntry
 from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_read_only, is_stream_stills
 from .coordinator import NanitPushCoordinator
-from .entity import NanitEntity
+from .entity import NanitEntity, camera_command_error
 from .hub import StreamStillInfo
 from .local_stream import (
     ACK_TIMEOUT,
@@ -2198,7 +2203,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._raise_if_read_only()
         self._cancel_stream_still()
         self._invalidate_stream()
-        await self._camera.async_set_settings(sleep_mode=False)
+        try:
+            await self._camera.async_set_settings(sleep_mode=False)
+        except NanitError as err:
+            raise camera_command_error(err) from err
 
     async def async_turn_off(self) -> None:
         """Turn the camera off (enable sleep/standby mode)."""
@@ -2211,7 +2219,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             await self._camera.async_stop_streaming()
         except Exception:
             _LOGGER.debug("Failed to stop streaming before sleep", exc_info=True)
-        await self._camera.async_set_settings(sleep_mode=True)
+        try:
+            await self._camera.async_set_settings(sleep_mode=True)
+        except NanitError as err:
+            raise camera_command_error(err) from err
 
 
 async def _async_check_ffmpeg(hass: HomeAssistant) -> bool:

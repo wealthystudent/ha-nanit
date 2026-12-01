@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from aionanit.exceptions import NanitCameraUnavailable, NanitError
 from aionanit.models import CameraState
 
 from .const import DOMAIN
@@ -30,6 +32,14 @@ def camera_power_on(state: CameraState) -> bool | None:
     """
     sleep_mode = state.settings.sleep_mode
     return None if sleep_mode is None else not sleep_mode
+
+
+def camera_command_error(err: NanitError) -> HomeAssistantError:
+    """Return the error to raise when a command to the camera failed."""
+    key = (
+        "camera_unavailable" if isinstance(err, NanitCameraUnavailable) else "camera_command_failed"
+    )
+    return HomeAssistantError(translation_domain=DOMAIN, translation_key=key)
 
 
 class NanitEntity(CoordinatorEntity[NanitPushCoordinator]):

@@ -23,13 +23,14 @@ from homeassistant.util.color import (
 )
 
 from aionanit import NanitCamera
+from aionanit.exceptions import NanitError
 from aionanit.models import CameraState, NightLightState
 
 from . import NanitConfigEntry
 from .aionanit_sl.exceptions import NanitTransportError
 from .const import DOMAIN
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
-from .entity import NanitEntity, NanitSoundLightEntity
+from .entity import NanitEntity, NanitSoundLightEntity, camera_command_error
 
 PARALLEL_UPDATES = 0
 
@@ -189,13 +190,14 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
                 device_val = _device_brightness(kwargs[ATTR_BRIGHTNESS])
                 await self._camera.async_set_settings(night_light_brightness=device_val)
             await self._camera.async_set_control(night_light=NightLightState.ON)
-        except Exception:
-            _LOGGER.warning("Failed to turn on night light, reverting state")
+        except Exception as err:
             self._attr_is_on = previous_on
             self._attr_brightness = previous_brightness
             self._command_is_on = None
             self._command_brightness = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -208,11 +210,12 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
 
         try:
             await self._camera.async_set_control(night_light=NightLightState.OFF)
-        except Exception:
-            _LOGGER.warning("Failed to turn off night light, reverting state")
+        except Exception as err:
             self._attr_is_on = previous_on
             self._command_is_on = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
 

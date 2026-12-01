@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sys
 import time
 
 # pyright: basic, reportUnusedFunction=false
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.components.media_player import MediaPlayerState
 from homeassistant.core import HomeAssistant, is_callback
+from homeassistant.helpers.entity import Entity, EntityDescription
 
 from .harness import MockConfigEntry
 
@@ -1513,3 +1516,59 @@ async def test_camera_start_streaming_safe_does_not_restart_shared_camera() -> N
     assert camera.async_start_streaming.await_count == 3
     camera.async_stop.assert_not_awaited()
     camera.async_start.assert_not_awaited()
+
+
+_PLATFORMS = (
+    "binary_sensor",
+    "button",
+    "calendar",
+    "camera",
+    "light",
+    "media_player",
+    "number",
+    "select",
+    "sensor",
+    "switch",
+)
+
+
+def test_no_entity_sets_its_icon_in_python() -> None:
+    """Icons come from icons.json by translation key, not from _attr_icon or a description."""
+    found = []
+    for platform in _PLATFORMS:
+        module = importlib.import_module(f"custom_components.nanit.{platform}")
+        for name, value in vars(module).items():
+            if isinstance(value, type) and issubclass(value, Entity):
+                if value.__module__ == module.__name__ and "_attr_icon" in vars(value):
+                    found.append(f"{platform}.{name}")
+            elif isinstance(value, tuple):
+                found.extend(
+                    f"{platform}.{name}[{item.key}]"
+                    for item in value
+                    if isinstance(item, EntityDescription) and item.icon is not None
+                )
+    assert found == []
+
+
+def test_icons_json_names_real_translation_keys_and_the_action() -> None:
+    """Every icon belongs to an entity in strings.json, and reset_stream has one."""
+    base = Path(importlib.import_module("custom_components.nanit").__file__).parent
+    icons = json.loads((base / "icons.json").read_text(encoding="utf-8"))
+    entities = json.loads((base / "strings.json").read_text(encoding="utf-8"))["entity"]
+    unknown = [
+        f"{platform}.{key}"
+        for platform, keys in icons["entity"].items()
+        for key in keys
+        if key not in entities.get(platform, {})
+    ]
+    assert unknown == []
+    assert icons["entity"]["number"]["sound_machine_volume"]["default"] == "mdi:volume-high"
+    assert icons["entity"]["select"]["sound_machine_sound"]["default"] == "mdi:playlist-music"
+    assert icons["entity"]["switch"]["sound_machine_switch"]["default"] == "mdi:power"
+    assert icons["entity"]["switch"]["sl_sound_switch"]["default"] == "mdi:music-note"
+    assert icons["services"]["reset_stream"]["service"] == "mdi:refresh"
+    # The camera power switch follows its state now that Python sets no icon.
+    assert icons["entity"]["switch"]["camera_power"]["state"] == {
+        "on": "mdi:power-plug",
+        "off": "mdi:power-plug-off",
+    }

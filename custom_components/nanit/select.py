@@ -36,7 +36,6 @@ class NanitSoundSelect(NanitSoundLightEntity, SelectEntity):
     """Select entity to choose which sound the Sound & Light Machine plays."""
 
     _attr_translation_key = "sound_machine_sound"
-    _attr_icon = "mdi:playlist-music"
 
     def __init__(
         self,

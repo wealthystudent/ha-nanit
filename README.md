@@ -22,13 +22,25 @@
 
 - Home Assistant **2025.12** or newer
 - A Nanit account with email/password
-- [HACS](https://hacs.xyz/) (recommended)
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
-### HACS (recommended)
+Nanit isn't in the Marketplace catalog yet, so you add it as a custom repository. The button below does that for you: it opens Nanit in the Marketplace on Home Assistant 2026.11 and later, and in HACS before that. Or follow the steps for your version.
 
-1. Open **HACS → Integrations → ⋮ → Custom repositories**.
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=wealthystudent&repository=ha-nanit&category=integration)
+
+### Marketplace (Home Assistant 2026.11 and later)
+
+1. Go to **Settings → Marketplace** and select **Add from link** in the upper right corner.
+2. Enter `wealthystudent/ha-nanit` and select **Add**. The Marketplace asks you to connect GitHub first if you haven't yet.
+3. Open **Nanit** and select **Install**. The setup page opens when it's done, or a repair asks you to restart Home Assistant first.
+
+If you installed Nanit with HACS, the Marketplace takes it over when you update to 2026.11, so there's nothing to do.
+
+### HACS (Home Assistant 2026.10 and earlier)
+
+1. Open **HACS → ⋮ → Custom repositories**.
 2. Add `https://github.com/wealthystudent/ha-nanit` as **Integration**.
 3. Install **Nanit**, then restart Home Assistant.
 
@@ -39,6 +51,8 @@
 3. Restart Home Assistant.
 
 Use the release zip, not a copy of the repository: the source on `main` carries a placeholder version that release builds replace.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Setup
 
@@ -275,7 +289,7 @@ Optional sensor overrides can be set in the visual editor or YAML when you want 
 
 ```yaml
 type: custom:nanit-card
-camera_entity_id: camera.nursery
+camera_entity_id: camera.nursery_camera
 temperature_entity_id: sensor.nursery_temperature
 humidity_entity_id: sensor.nursery_humidity
 ```
@@ -297,8 +311,88 @@ The integration provides one action:
 ```yaml
 action: nanit.reset_stream
 target:
-  entity_id: camera.nursery
+  entity_id: camera.nursery_camera
 ```
+
+## Use cases
+
+- See the nursery's temperature and humidity next to the rest of your home, and get told when it's too warm or too cold.
+- Turn on the night light or start the sound machine as part of a bedtime routine, together with your other lights and blinds.
+- React to sound or motion in the nursery, such as dimming the hallway lights when the baby stirs.
+- Keep an eye on care logs, such as the time since the last feeding, on a dashboard or in a notification.
+
+## Automation examples
+
+The entity IDs below are for a baby named Nursery in the Nanit app. Replace `nursery` with your baby's name, or pick the entities in the automation editor. The examples that control a device don't work in [read-only mode](#read-only-mode-optional).
+
+### Night light on when the baby makes noise at night
+
+Sound is polled from Nanit's cloud, so it can take up to 30 seconds to turn on.
+
+```yaml
+automation:
+  - alias: "Nursery night light on sound at night"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.nursery_sound
+        to: "on"
+    conditions:
+      - condition: time
+        after: "19:00:00"
+        before: "07:00:00"
+    actions:
+      - action: light.turn_on
+        target:
+          entity_id: light.nursery_night_light
+        data:
+          brightness_pct: 20
+```
+
+### Tell me when the nursery is too warm
+
+Set `above` in the unit your Home Assistant shows temperatures in.
+
+```yaml
+automation:
+  - alias: "Nursery too warm"
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.nursery_temperature
+        above: 24
+        for: "00:10:00"
+    actions:
+      - action: notify.mobile_app_your_phone  # your phone's notify action
+        data:
+          message: >-
+            The nursery is at {{ trigger.to_state.state }}
+            {{ trigger.to_state.attributes.unit_of_measurement }}.
+```
+
+### Bedtime: sound machine on, night light dimmed
+
+```yaml
+automation:
+  - alias: "Nursery bedtime"
+    triggers:
+      - trigger: time
+        at: "19:00:00"
+    actions:
+      - action: media_player.volume_set
+        target:
+          entity_id: media_player.nursery_sound_machine
+        data:
+          volume_level: 0.3
+      - action: media_player.media_play
+        target:
+          entity_id: media_player.nursery_sound_machine
+      - action: light.turn_on
+        target:
+          entity_id: light.nursery_night_light
+        data:
+          brightness_pct: 10
+```
+
+For a Sound & Light Machine, use its entities instead, such as `switch.nursery_sound_light_sound`, `number.nursery_sound_light_volume` and `light.nursery_sound_light_light`.
 
 ## Data updates
 
@@ -370,7 +464,7 @@ Good to know:
 ## Removing the integration
 
 1. Go to **Settings → Devices & Services → Nanit**, open the three dot menu on the entry, and choose **Delete**. This removes all Nanit devices and entities and deletes the stored account tokens.
-2. If you installed through HACS, also remove the repository there: **HACS → Nanit → three dot menu → Remove**, then restart Home Assistant.
+2. If you installed it from the Marketplace, open **Settings → Marketplace → Nanit** and select **Uninstall** in the three dot menu. Restart Home Assistant if a repair asks you to. With HACS (Home Assistant 2026.10 and earlier), use **HACS → Nanit → three dot menu → Remove**, then restart Home Assistant.
 
 The integration keeps no other state on disk. If you use the bundled dashboard card in YAML mode, remove its resource entry as well. Care log statistics, if the import was on, stay in the recorder until you delete them: restart Home Assistant after removing the integration, then delete them in **Developer tools → Statistics** (see [Care log statistics](#care-log-statistics)).
 

@@ -10,6 +10,8 @@
           "read_only": "Read-only mode"
         },
         "data_description": {
+          "email": "The email address you sign in to the Nanit app with.",
+          "password": "Your Nanit password. Home Assistant uses it only to sign in and doesn't store it.",
           "read_only": "Only sensors, motion and sound, the camera picture and the care log calendar. Home Assistant gets no control over device settings: no camera power or sleep, night light, volume or Sound & Light controls. You can change this later in the integration's options."
         }
       },
@@ -18,6 +20,9 @@
         "description": "Enter the verification code sent to your device.",
         "data": {
           "mfa_code": "Verification Code"
+        },
+        "data_description": {
+          "mfa_code": "The code Nanit just sent you. Codes expire quickly, so use the latest one."
         }
       },
       "reauth_confirm": {
@@ -26,6 +31,10 @@
         "data": {
           "email": "Email",
           "password": "Password"
+        },
+        "data_description": {
+          "email": "The email address of the Nanit account this entry was set up with. Another account is refused here.",
+          "password": "Your Nanit password. Home Assistant uses it only to sign in and doesn't store it."
         }
       },
       "reauth_mfa": {
@@ -33,6 +42,9 @@
         "description": "Enter the verification code sent to your device.",
         "data": {
           "mfa_code": "Verification Code"
+        },
+        "data_description": {
+          "mfa_code": "The code Nanit just sent you. Codes expire quickly, so use the latest one."
         }
       }
     },
@@ -68,6 +80,9 @@
         "description": "Select whose Sound & Light Machine to configure.",
         "data": {
           "device": "Baby"
+        },
+        "data_description": {
+          "device": "The baby whose Sound & Light Machine you want to set up."
         }
       },
       "camera_ip": {
@@ -75,6 +90,9 @@
         "description": "Enter the local IP address of **{camera_name_markdown}**'s Sound & Light Machine to use it over your network. Leave blank to find it automatically.",
         "data": {
           "speaker_ip": "Sound & Light Machine IP Address"
+        },
+        "data_description": {
+          "speaker_ip": "For example 192.168.1.50. A saved address takes precedence over finding the machine on your network. Leave blank to clear it."
         }
       },
       "read_only": {
@@ -82,6 +100,9 @@
         "description": "Read-only mode applies to every device on this account. Home Assistant keeps the camera stream, sensors, motion and sound detection and the care log calendar, but gets no control over device settings: camera power or sleep, night light, volume and Sound & Light controls are removed, and automations that use them stop working. Turning it off brings them back with the same names and entity IDs.",
         "data": {
           "read_only": "Read-only mode"
+        },
+        "data_description": {
+          "read_only": "Turn on so Home Assistant only watches. Turn off to get the controls back. Changing it reloads the integration."
         }
       },
       "local_stream": {
@@ -93,6 +114,7 @@
           "local_stream_host": "Advertised address"
         },
         "data_description": {
+          "local_stream": "Turn off to always stream through the Nanit cloud. Changing it reloads the integration.",
           "local_stream_port": "TCP port Home Assistant listens on for the camera. If it is taken, the next few ports are tried, unless an advertised address is set.",
           "local_stream_host": "Leave blank to detect it. Set it when Home Assistant runs in a container with bridge networking (use the host's LAN address and publish the port), or when Home Assistant has more than one network connection and the camera is on one that isn't the default (use Home Assistant's address on the camera's network)."
         }
@@ -102,6 +124,9 @@
         "description": "Fills the camera's picture (HomeKit tiles, picture cards) from the live stream when Nanit's cloud has no still, as it currently has none. When a picture is asked for and the last one is more than about 10 minutes old, Home Assistant starts the camera's stream briefly and keeps one frame. The camera then keeps streaming for about 20 minutes and holds one of its stream slots (it allows about two), so an always-visible tile keeps it streaming and leaves one fewer phone able to watch live. Nothing is taken while the camera is asleep. Needs FFmpeg, which Home Assistant OS and Container include. Applies to every camera on this account, and changing it reloads the integration.",
         "data": {
           "stream_stills": "Stills from the live stream"
+        },
+        "data_description": {
+          "stream_stills": "Turn on to fill the camera picture from the live stream. Changing it reloads the integration."
         }
       },
       "manual_speaker": {
@@ -111,6 +136,11 @@
           "speaker_uid": "Machine ID",
           "manual_speaker_name": "Name",
           "speaker_ip": "IP address (optional)"
+        },
+        "data_description": {
+          "speaker_uid": "The part after Nanit- in the machine's network name, as your router's client list shows it.",
+          "manual_speaker_name": "The device name in Home Assistant. Leave blank to keep the name it has, or to name a new machine after its ID.",
+          "speaker_ip": "Only needed when the machine isn't found on your network. Leave blank to keep the saved address."
         }
       },
       "care_logs": {

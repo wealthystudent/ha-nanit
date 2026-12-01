@@ -118,6 +118,12 @@
       },
       "sl_clock_display": {
         "default": "mdi:clock-outline"
+      },
+      "sound_machine_switch": {
+        "default": "mdi:power"
+      },
+      "sl_sound_switch": {
+        "default": "mdi:music-note"
       }
     },
     "light": {
@@ -132,6 +138,14 @@
     "number": {
       "sl_clock_brightness": {
         "default": "mdi:brightness-6"
+      },
+      "sound_machine_volume": {
+        "default": "mdi:volume-high"
+      }
+    },
+    "select": {
+      "sound_machine_sound": {
+        "default": "mdi:playlist-music"
       }
     },
     "camera": {
@@ -146,6 +160,11 @@
       "care_log_baby": {
         "default": "mdi:calendar-heart"
       }
+    }
+  },
+  "services": {
+    "reset_stream": {
+      "service": "mdi:refresh"
     }
   }
 }

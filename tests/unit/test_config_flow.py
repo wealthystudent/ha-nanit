@@ -1593,6 +1593,20 @@ def test_translations_match_strings_byte_for_byte() -> None:
     assert (base / "translations" / "en.json").read_bytes() == (base / "strings.json").read_bytes()
 
 
+def test_every_flow_field_has_a_data_description() -> None:
+    """Each field of every config and options flow step is explained under its label."""
+    base = Path(nanit_config_flow.__file__).parent
+    strings = json.loads((base / "strings.json").read_text(encoding="utf-8"))
+    missing = [
+        f"{flow}.{step_id}.{field}"
+        for flow in ("config", "options")
+        for step_id, step in strings[flow]["step"].items()
+        for field in step.get("data", {})
+        if field not in step.get("data_description", {})
+    ]
+    assert missing == []
+
+
 def _texts_in(value: Any) -> Iterator[str]:
     """Every string in a block of a translation file."""
     if isinstance(value, str):

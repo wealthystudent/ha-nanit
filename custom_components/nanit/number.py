@@ -39,7 +39,6 @@ class NanitSoundMachineVolume(NanitSoundLightEntity, NumberEntity):
     """Volume number entity for the Nanit Sound & Light Machine."""
 
     _attr_translation_key = "sound_machine_volume"
-    _attr_icon = "mdi:volume-high"
     _attr_native_min_value = 0
     _attr_native_max_value = 100
     _attr_native_step = 1

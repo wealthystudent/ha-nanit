@@ -48,7 +48,6 @@ SWITCHES: tuple[NanitSwitchEntityDescription, ...] = (
     NanitSwitchEntityDescription(
         key="camera_power",
         translation_key="camera_power",
-        icon="mdi:power",
         entity_registry_enabled_default=True,
         device_class=SwitchDeviceClass.SWITCH,
         value_fn=camera_power_on,
@@ -204,7 +203,6 @@ class NanitSLPowerSwitch(NanitSoundLightEntity, SwitchEntity):
     """Power switch for the Nanit Sound & Light Machine."""
 
     _attr_translation_key = "sound_machine_switch"
-    _attr_icon = "mdi:power"
     _attr_device_class = SwitchDeviceClass.SWITCH
 
     def __init__(
@@ -250,7 +248,6 @@ class NanitSLSoundSwitch(NanitSoundLightEntity, SwitchEntity):
     """Sound on/off switch for the Nanit Sound & Light Machine."""
 
     _attr_translation_key = "sl_sound_switch"
-    _attr_icon = "mdi:music-note"
     _attr_device_class = SwitchDeviceClass.SWITCH
 
     def __init__(

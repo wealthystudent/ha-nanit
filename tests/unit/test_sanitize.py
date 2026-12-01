@@ -13,10 +13,6 @@ from custom_components.nanit.sanitize import (
     sanitize_name,
 )
 
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
-
 
 def test_plain_name_unchanged() -> None:
     assert sanitize_name("Nursery") == "Nursery"

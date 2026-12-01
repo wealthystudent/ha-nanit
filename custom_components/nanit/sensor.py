@@ -42,16 +42,38 @@ from .coordinator import (
     NanitPushCoordinator,
     NanitSoundLightCoordinator,
 )
-from .entity import NanitCareLogEntity, NanitEntity, NanitNetworkEntity, NanitSoundLightEntity
+from .entity import (
+    NanitBreathingEntity,
+    NanitCareLogEntity,
+    NanitEntity,
+    NanitNetworkEntity,
+    NanitSoundLightEntity,
+)
 
 PARALLEL_UPDATES = 0
+
+UNIT_BREATHS_PER_MINUTE = "breaths/min"
+
+# The camera's breathing readings (StingStatus.Breathing in nanit.proto).
+BREATHING_STATES = (
+    "lack_texture",
+    "normal",
+    "wiggling",
+    "no_pattern",
+    "no_breathing",
+    "low_bpm",
+    "high_bpm",
+    "init",
+    "pattern_found",
+    "baby_not_in_bed",
+)
 
 
 @dataclass(frozen=True, kw_only=True)
 class NanitSensorEntityDescription(SensorEntityDescription):
     """Description for Nanit sensor."""
 
-    value_fn: Callable[[CameraState], float | int | None]
+    value_fn: Callable[[CameraState], str | float | int | None]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -86,6 +108,28 @@ SENSORS: tuple[NanitSensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_registry_enabled_default=False,
         value_fn=lambda state: state.sensors.light,
+    ),
+)
+
+# Read-only breathing monitoring with Nanit Breathing Wear. Off by default:
+# without the wear they never become available.
+BREATHING_SENSORS: tuple[NanitSensorEntityDescription, ...] = (
+    NanitSensorEntityDescription(
+        key="breathing_rate",
+        translation_key="breathing_rate",
+        native_unit_of_measurement=UNIT_BREATHS_PER_MINUTE,
+        # No state class: a baby's breathing rate is not kept as long-term
+        # statistics, only in the recorder's normal history.
+        entity_registry_enabled_default=False,
+        value_fn=lambda state: state.breathing.breaths_per_minute,
+    ),
+    NanitSensorEntityDescription(
+        key="breathing",
+        translation_key="breathing",
+        device_class=SensorDeviceClass.ENUM,
+        options=list(BREATHING_STATES),
+        entity_registry_enabled_default=False,
+        value_fn=lambda state: state.breathing.breathing,
     ),
 )
 
@@ -329,6 +373,8 @@ async def async_setup_entry(
     for cam_data in entry.runtime_data.cameras.values():
         for description in SENSORS:
             entities.append(NanitSensor(cam_data.push_coordinator, description))
+        for description in BREATHING_SENSORS:
+            entities.append(NanitBreathingSensor(cam_data.push_coordinator, description))
 
         # Network diagnostic sensors (optional)
         net_coordinator = cam_data.network_coordinator
@@ -378,11 +424,15 @@ class NanitSensor(NanitEntity, SensorEntity):
         self._attr_unique_id = f"{coordinator.camera.uid}_{description.key}"
 
     @property
-    def native_value(self) -> float | int | None:
+    def native_value(self) -> str | float | int | None:
         """Return the state of the sensor."""
         if self.coordinator.data is None:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
+
+
+class NanitBreathingSensor(NanitBreathingEntity, NanitSensor):
+    """Breathing rate or reading from Nanit Breathing Wear, while a session runs."""
 
 
 class NanitSLSensor(NanitSoundLightEntity, SensorEntity):

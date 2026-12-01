@@ -44,6 +44,12 @@ CLOUD_EVENT_WINDOW = 300
 # Cloud event poll interval (seconds)
 CLOUD_POLL_INTERVAL = 30
 
+# Seconds without a breathing status before the breathing entities go
+# unavailable. The camera sends one every 4-5 s during a session, so this
+# rides out about three lost or late ones and still shows a session that
+# stopped, or a link that went quiet, within 20 s.
+BREATHING_STALE_SECONDS = 20
+
 # Network info poll interval (seconds)
 NETWORK_POLL_INTERVAL = 300
 

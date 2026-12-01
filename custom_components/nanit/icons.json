@@ -10,6 +10,12 @@
       "light": {
         "default": "mdi:brightness-6"
       },
+      "breathing_rate": {
+        "default": "mdi:lungs"
+      },
+      "breathing": {
+        "default": "mdi:lungs"
+      },
       "sl_firmware": {
         "default": "mdi:chip"
       },
@@ -68,6 +74,12 @@
       },
       "sound": {
         "default": "mdi:ear-hearing"
+      },
+      "breathing_alert": {
+        "default": "mdi:lungs",
+        "state": {
+          "on": "mdi:alert"
+        }
       },
       "connectivity": {
         "default": "mdi:wifi"

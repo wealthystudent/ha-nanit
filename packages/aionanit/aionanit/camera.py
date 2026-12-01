@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import aiohttp
+from google.protobuf import unknown_fields
 
 from .auth import TokenManager
 from .exceptions import (
@@ -24,6 +25,7 @@ from .exceptions import (
     NanitWebRtcRefused,
 )
 from .models import (
+    BreathingState,
     CameraEvent,
     CameraEventKind,
     CameraState,
@@ -50,6 +52,7 @@ from .parsers import (
     _parse_soundtracks,
     _parse_status,
     _parse_status_from_proto,
+    _parse_sting_status,
 )
 from .proto import (
     ControlNightLight,
@@ -91,6 +94,14 @@ def _looks_like_image(data: bytes) -> bool:
     if data.startswith(_IMAGE_MAGIC_PREFIXES):
         return True
     return data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _unknown_request_type(request: Any) -> int | None:
+    """Return the raw type number of a request whose type nanit.proto lacks."""
+    for unknown in unknown_fields.UnknownFieldSet(request):
+        if unknown.field_number == 2 and isinstance(unknown.data, int):
+            return unknown.data
+    return None
 
 
 Control = proto.Control
@@ -197,6 +208,7 @@ class NanitCamera:
         self._sensor_poll_task: asyncio.Task[None] | None = None
         self._playback_poll_task: asyncio.Task[None] | None = None
         self._track_lookup_task: asyncio.Task[None] | None = None
+        self._sting_status_task: asyncio.Task[None] | None = None
         self._token_refresh_task: asyncio.Task[None] | None = None
         self._reconnected_task: asyncio.Task[None] | None = None
         self._inline_reconnect_task: asyncio.Task[None] | None = None
@@ -306,6 +318,7 @@ class NanitCamera:
         self._cancel_sensor_poll()
         self._cancel_playback_poll()
         self._cancel_track_lookup()
+        self._cancel_sting_status_request()
         self._cancel_reconnected_task()
         self._cancel_inline_reconnect()
         self._pending.cancel_all(NanitCameraUnavailable(f"Camera {self._uid} is stopped"))
@@ -404,6 +417,27 @@ class NanitCamera:
             updated = dataclasses.replace(current, available_tracks=tracks)
             self._update_state(playback=updated, kind=CameraEventKind.PLAYBACK_UPDATE)
         return tracks
+
+    async def async_get_sting_status(self, *, reconnect_on_failure: bool = True) -> BreathingState:
+        """GET_STING_STATUS request — the Breathing Wear session, read only.
+
+        An answer without a status leaves the known state as it was.
+        """
+        resp = await self._send_request(
+            RequestType.GET_STING_STATUS,
+            reconnect_on_failure=reconnect_on_failure,
+        )
+        if resp.HasField("sting_status"):
+            self._set_breathing(_parse_sting_status(resp.sting_status, datetime.now(UTC)))
+        return self._state.breathing
+
+    def _set_breathing(self, breathing: BreathingState) -> None:
+        """Store a breathing status, logging session state changes (never the reading)."""
+        if breathing.session_state != self._state.breathing.session_state:
+            _LOGGER.debug(
+                "Breathing session state for camera %s: %s", self._uid, breathing.session_state
+            )
+        self._update_state(breathing=breathing, kind=CameraEventKind.BREATHING_UPDATE)
 
     # ------------------------------------------------------------------
     # Commands — SET
@@ -1143,8 +1177,22 @@ class NanitCamera:
             if proto_request.HasField("webrtc"):
                 self._handle_webrtc(proto_request.webrtc)
 
+        elif req_type == RequestType.PUT_STING_STATUS:
+            if proto_request.HasField("sting_status"):
+                self._set_breathing(
+                    _parse_sting_status(proto_request.sting_status, datetime.now(UTC))
+                )
+
+        elif proto_request.HasField("type"):
+            _LOGGER.debug("Unhandled push request type: %s", RequestType.Name(req_type))
+
         else:
-            _LOGGER.debug("Unhandled push request type: %s", req_type)
+            # A type missing from nanit.proto reads as unset, and as the
+            # default (PUT_STREAMING) if logged as is.
+            _LOGGER.debug(
+                "Unhandled push request of a type not in nanit.proto: %s",
+                _unknown_request_type(proto_request),
+            )
 
     # ------------------------------------------------------------------
     # Internal — connection change
@@ -1248,6 +1296,7 @@ class NanitCamera:
         control: ControlState | None = None,
         status: StatusState | None = None,
         playback: PlaybackState | None = None,
+        breathing: BreathingState | None = None,
         kind: CameraEventKind,
     ) -> None:
         """Apply a partial state update and notify subscribers."""
@@ -1262,6 +1311,8 @@ class NanitCamera:
             replacements["status"] = status
         if playback is not None:
             replacements["playback"] = playback
+        if breathing is not None:
+            replacements["breathing"] = breathing
 
         if replacements:
             self._state = dataclasses.replace(self._state, **replacements)
@@ -1311,6 +1362,9 @@ class NanitCamera:
             # Pre-send gate: if the connection has been idle longer than
             # the threshold, the server-side session is likely dead.
             # Reconnect proactively so the send goes over a fresh session.
+            # This and the not-connected reconnect below ignore
+            # reconnect_on_failure: a caller that must never reconnect
+            # checks both conditions itself, with no await before the call.
             if (
                 attempt == 0
                 and self._transport.connected
@@ -1409,6 +1463,8 @@ class NanitCamera:
             await self.async_get_soundtracks()
         except (NanitRequestTimeout, NanitTransportError) as err:
             _LOGGER.warning("Initial GET_SOUNDTRACKS failed: %s", err)
+
+        self._start_sting_status_request()
 
     async def _async_enable_sensor_push(self) -> None:
         """Send PUT_CONTROL to enable sensor data push from camera."""
@@ -1820,6 +1876,44 @@ class NanitCamera:
                     _LOGGER.debug("Playback poll error", exc_info=True)
         except asyncio.CancelledError:
             return
+
+    def _start_sting_status_request(self) -> None:
+        """Ask for the breathing status in the background, without blocking setup."""
+        self._cancel_sting_status_request()
+        self._sting_status_task = asyncio.get_running_loop().create_task(
+            self._request_sting_status()
+        )
+
+    def _cancel_sting_status_request(self) -> None:
+        """Cancel the breathing status request if running."""
+        if self._sting_status_task is not None and not self._sting_status_task.done():
+            self._sting_status_task.cancel()
+        self._sting_status_task = None
+
+    async def _request_sting_status(self) -> None:
+        """Get a breathing session that was already running when we connected.
+
+        Pushes alone would show it within seconds anyway, so a camera that
+        doesn't answer (no Breathing Wear, older firmware) is only logged:
+        no retry, and never a reconnect, which would interrupt the stream.
+        """
+        try:
+            # reconnect_on_failure=False doesn't cover _send_request's
+            # not-connected and idle reconnects. These checks do, as long as
+            # no await comes between them and the send.
+            if (
+                self._stopped
+                or not self._transport.connected
+                or self._transport.idle_seconds > _STALE_CONNECTION_THRESHOLD
+            ):
+                return
+            await self.async_get_sting_status(reconnect_on_failure=False)
+        except asyncio.CancelledError:
+            return
+        except (NanitRequestTimeout, NanitTransportError, NanitCameraUnavailable) as err:
+            _LOGGER.debug("GET_STING_STATUS failed: %s", err)
+        except Exception:
+            _LOGGER.debug("GET_STING_STATUS error", exc_info=True)
 
     def _start_track_lookup(self) -> None:
         """Start the track lookup task."""

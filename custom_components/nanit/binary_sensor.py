@@ -21,7 +21,13 @@ from aionanit.models import CameraState, CloudEvent, ConnectionState
 from . import NanitConfigEntry
 from .const import CLOUD_EVENT_WINDOW, is_read_only
 from .coordinator import NanitCloudCoordinator, NanitPushCoordinator, NanitSoundLightCoordinator
-from .entity import NanitCloudEntity, NanitEntity, NanitSoundLightEntity, camera_power_on
+from .entity import (
+    NanitBreathingEntity,
+    NanitCloudEntity,
+    NanitEntity,
+    NanitSoundLightEntity,
+    camera_power_on,
+)
 
 PARALLEL_UPDATES = 0
 
@@ -87,6 +93,7 @@ async def async_setup_entry(
     for cam_data in entry.runtime_data.cameras.values():
         for push_desc in BINARY_SENSORS:
             entities.append(NanitBinarySensor(cam_data.push_coordinator, push_desc))
+        entities.append(NanitBreathingAlertSensor(cam_data.push_coordinator))
 
         # Read-only mode has no power switch; this sensor shows its state instead.
         if read_only:
@@ -145,6 +152,32 @@ class NanitBinarySensor(NanitEntity, BinarySensorEntity):
         if self.entity_description.key == "connectivity":
             return bool(self.coordinator.connected)
         return self.entity_description.value_fn(self.coordinator.data)
+
+
+class NanitBreathingAlertSensor(NanitBreathingEntity, BinarySensorEntity):
+    """Breathing alert from Nanit Breathing Wear: on when the camera reports RED.
+
+    Read only and not a medical device: it mirrors what the camera sends and
+    doesn't replace the Nanit app's alerts. Off by default, since it never
+    becomes available without the wear.
+    """
+
+    _attr_translation_key = "breathing_alert"
+    # No safety device class: it would show "Safe" when off, yellow included.
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(self, coordinator: NanitPushCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.camera.uid}_breathing_alert"
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return True while the camera's alert level is red."""
+        if self.coordinator.data is None:
+            return None
+        level = self.coordinator.data.breathing.alert_level
+        return None if level is None else level == "red"
 
 
 class NanitCameraPowerSensor(NanitEntity, RestoreEntity, BinarySensorEntity):

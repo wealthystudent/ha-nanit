@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 from .models import (
+    BreathingState,
     ControlState,
     NightLightState,
     PlaybackState,
@@ -15,6 +18,9 @@ from .proto import (
     SensorData,
     SettingsWifiBand,
     StatusConnectionToServer,
+    StingStatusBreathing,
+    StingStatusMode,
+    StingStatusState,
 )
 
 _WIFI_BAND_MAP: dict[int, str] = {
@@ -29,6 +35,8 @@ _WIFI_BAND_MAP: dict[int, str] = {
 # than a value. -40..85 C is a common sensor rating, not this camera's spec.
 _TEMPERATURE_RANGE = (-40.0, 85.0)
 _HUMIDITY_RANGE = (0.0, 100.0)
+# Well above any baby's breathing rate: a value past it is a bad frame, not a reading.
+_BREATHS_PER_MINUTE_MAX = 150
 
 
 def _sensor_reading(sd: SensorData) -> float | None:
@@ -55,6 +63,40 @@ _MOUNTING_MODE_MAP: dict[int, str] = {
 }
 
 
+_STING_STATE_MAP: dict[int, str] = {
+    StingStatusState.OFF: "off",
+    StingStatusState.INITING: "initing",
+    StingStatusState.RUNNING: "running",
+    StingStatusState.PAUSED: "paused",
+    StingStatusState.RESUMING: "resuming",
+    StingStatusState.INIT_FAILED: "init_failed",
+    StingStatusState.COMPLETED: "completed",
+    StingStatusState.ABORTED: "aborted",
+    StingStatusState.STALE: "stale",
+    StingStatusState.COMPLETED_AFTER_INIT_FAILED: "completed_after_init_failed",
+    StingStatusState.COMPLETED_AFTER_BABY_NOT_IN_BED: "completed_after_baby_not_in_bed",
+}
+
+_STING_BREATHING_MAP: dict[int, str] = {
+    StingStatusBreathing.LACK_TEXTURE: "lack_texture",
+    StingStatusBreathing.NORMAL: "normal",
+    StingStatusBreathing.WIGGLING: "wiggling",
+    StingStatusBreathing.NO_PATTERN: "no_pattern",
+    StingStatusBreathing.NO_BREATHING: "no_breathing",
+    StingStatusBreathing.LOW_BPM: "low_bpm",
+    StingStatusBreathing.HIGH_BPM: "high_bpm",
+    StingStatusBreathing.INIT: "init",
+    StingStatusBreathing.PATTERN_FOUND: "pattern_found",
+    StingStatusBreathing.BABY_NOT_IN_BED: "baby_not_in_bed",
+}
+
+_STING_MODE_MAP: dict[int, str] = {
+    StingStatusMode.GREEN: "green",
+    StingStatusMode.YELLOW: "yellow",
+    StingStatusMode.RED: "red",
+}
+
+
 def _parse_sensor_data(
     sensor_data_list: list[SensorData],
     current: SensorState,
@@ -69,6 +111,10 @@ def _parse_sensor_data(
     night = current.night
 
     for sd in sensor_data_list:
+        # A type this library doesn't know reads as unset, and the default
+        # (SOUND) would take its value.
+        if not sd.HasField("sensor_type"):
+            continue
         if sd.sensor_type == ProtoSensorType.TEMPERATURE:
             reading = _sensor_reading(sd)
             if reading is not None:
@@ -215,3 +261,27 @@ def _parse_soundtracks(resp: Response) -> tuple[str, ...]:
         if st.filename:
             tracks.append(st.filename)
     return tuple(tracks)
+
+
+def _parse_sting_status(sting: object, received_at: datetime) -> BreathingState:
+    """Parse a StingStatus (push or GET_STING_STATUS answer) into BreathingState.
+
+    A breaths per minute of 0 or less, or above _BREATHS_PER_MINUTE_MAX, is
+    None: the camera has no usable reading.
+    """
+    from .proto import StingStatus as ProtoStingStatus
+
+    if not isinstance(sting, ProtoStingStatus):
+        return BreathingState()
+
+    bpm = sting.breaths_per_minute if sting.HasField("breaths_per_minute") else 0
+
+    return BreathingState(
+        session_state=_STING_STATE_MAP.get(sting.state) if sting.HasField("state") else None,
+        breathing=_STING_BREATHING_MAP.get(sting.breathing)
+        if sting.HasField("breathing")
+        else None,
+        breaths_per_minute=bpm if 0 < bpm <= _BREATHS_PER_MINUTE_MAX else None,
+        alert_level=_STING_MODE_MAP.get(sting.mode) if sting.HasField("mode") else None,
+        received_at=received_at,
+    )

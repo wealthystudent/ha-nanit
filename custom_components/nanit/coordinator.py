@@ -43,12 +43,21 @@ from aionanit.exceptions import (
     NanitRequestRefused,
     NanitResponseTooLarge,
 )
-from aionanit.models import Baby, CameraEvent, CameraState, CareLog, CloudEvent, NetworkInfo
+from aionanit.models import (
+    Baby,
+    CameraEvent,
+    CameraEventKind,
+    CameraState,
+    CareLog,
+    CloudEvent,
+    NetworkInfo,
+)
 
 from .aionanit_sl.models import SoundLightEvent, SoundLightEventKind, SoundLightFullState
 from .aionanit_sl.sound_light import NanitSoundLight
 from .baby_code import baby_code
 from .const import (
+    BREATHING_STALE_SECONDS,
     CARE_LOG_POLL_INTERVAL,
     CARE_LOG_SEED_DAYS,
     CLOUD_POLL_INTERVAL,
@@ -129,8 +138,13 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
         self.camera = camera
         self.baby = baby
         self.connected: bool = False
+        # True while breathing statuses keep coming. A flag cleared by a
+        # timer, not a wall clock age, so a clock step can't keep an old
+        # reading showing.
+        self.breathing_current: bool = False
         self._unsubscribe: Callable[[], None] | None = None
         self._availability_timer: CALLBACK_TYPE | None = None
+        self._breathing_timer: CALLBACK_TYPE | None = None
 
     async def async_setup(self) -> None:
         """Start the camera and subscribe to push events.
@@ -171,7 +185,31 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
         # If already disconnected (self.connected is False) and transport is
         # still disconnected, do nothing — timer is already running or fired.
 
+        if event.kind == CameraEventKind.BREATHING_UPDATE:
+            self.breathing_current = True
+            self._start_breathing_timer()
+
         self.async_set_updated_data(event.state)
+
+    @callback
+    def _on_breathing_stale(self, _now: object) -> None:
+        """No breathing status for a while: let the breathing entities go unavailable."""
+        self._breathing_timer = None
+        self.breathing_current = False
+        self.async_update_listeners()
+
+    def _start_breathing_timer(self) -> None:
+        """Start (or restart) the wait for the next breathing status."""
+        self._cancel_breathing_timer()
+        self._breathing_timer = async_call_later(
+            self.hass, BREATHING_STALE_SECONDS, self._on_breathing_stale
+        )
+
+    def _cancel_breathing_timer(self) -> None:
+        """Cancel the breathing status wait if running."""
+        if self._breathing_timer is not None:
+            self._breathing_timer()
+            self._breathing_timer = None
 
     @callback
     def _on_availability_timeout(self, _now: object) -> None:
@@ -202,6 +240,8 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
     async def async_shutdown(self) -> None:
         """Stop the camera and unsubscribe."""
         self._cancel_availability_timer()
+        self._cancel_breathing_timer()
+        self.breathing_current = False
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None

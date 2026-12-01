@@ -268,6 +268,24 @@
       "light": {
         "name": "Light Level"
       },
+      "breathing_rate": {
+        "name": "Breathing rate"
+      },
+      "breathing": {
+        "name": "Breathing",
+        "state": {
+          "lack_texture": "Lack of texture",
+          "normal": "Normal",
+          "wiggling": "Wiggling",
+          "no_pattern": "No pattern",
+          "no_breathing": "No breathing motion",
+          "low_bpm": "Low breathing rate",
+          "high_bpm": "High breathing rate",
+          "init": "Starting",
+          "pattern_found": "Pattern found",
+          "baby_not_in_bed": "Baby not in bed"
+        }
+      },
       "sl_temperature": {
         "name": "Temperature"
       },
@@ -470,6 +488,13 @@
       },
       "sound": {
         "name": "Sound"
+      },
+      "breathing_alert": {
+        "name": "Breathing alert",
+        "state": {
+          "off": "No red alert",
+          "on": "Red alert"
+        }
       },
       "connectivity": {
         "name": "Connectivity"

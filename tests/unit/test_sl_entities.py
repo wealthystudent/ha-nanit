@@ -1071,8 +1071,9 @@ async def test_sensor_async_setup_entry_creates_sl_sensors() -> None:
     await sensor_platform.async_setup_entry(MagicMock(), entry, async_add_entities)
 
     entities = async_add_entities.call_args.args[0]
-    # 3 camera + 4 S&L (temp, humidity, battery, firmware) + connection mode + wifi = 9
-    assert len(entities) == 9
+    # 3 camera + 2 breathing + 4 S&L (temp, humidity, battery, firmware)
+    # + connection mode + wifi = 11
+    assert len(entities) == 11
 
 
 async def test_number_async_setup_entry_creates_sl_volume() -> None:
@@ -1108,8 +1109,8 @@ async def test_binary_sensor_async_setup_entry_creates_sl_connectivity() -> None
     await binary_sensor_platform.async_setup_entry(MagicMock(), entry, async_add_entities)
 
     entities = async_add_entities.call_args.args[0]
-    # 1 push + 2 cloud + S&L connectivity + S&L charging = 5
-    assert len(entities) == 5
+    # 1 push + breathing alert + 2 cloud + S&L connectivity + S&L charging = 6
+    assert len(entities) == 6
 
 
 # ---------------------------------------------------------------------------

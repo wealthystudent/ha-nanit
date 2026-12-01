@@ -358,6 +358,19 @@ class TestParseSensorData:
         data = [SensorData(sensor_type=ProtoSensorType.HUMIDITY, value_milli=45500)]
         assert _parse_sensor_data(data, unknown).humidity == 45.5
 
+    @pytest.mark.parametrize("raw_type", [ProtoSensorType.CRY, 9], ids=["cry", "unknown"])
+    def test_an_entry_of_another_type_is_not_a_sound_alert(self, raw_type: int) -> None:
+        """A CRY (or unknown) entry must not set sound_alert or hide the frame's readings."""
+        alert = SensorData(sensor_type=ProtoSensorType.SOUND, is_alert=True).SerializeToString()
+        entry = SensorData.FromString(alert.replace(b"\x08\x00", bytes([0x08, raw_type]), 1))
+        temperature = SensorData(sensor_type=ProtoSensorType.TEMPERATURE, value_milli=21500)
+        sound = SensorData(sensor_type=ProtoSensorType.SOUND, is_alert=False)
+
+        result = _parse_sensor_data([sound, entry, temperature], SensorState())
+
+        assert result.sound_alert is False
+        assert result.temperature == 21.5
+
 
 class TestParseStatus:
     def test_empty_response(self) -> None:
@@ -630,6 +643,32 @@ class TestHandlePushEvent:
         request = Request(type=RequestType.GET_STATUS)
         cam._handle_push_event(request)
         assert len(events) == 0  # GET types are not push events
+
+    def test_unhandled_type_is_logged_by_name(self, caplog: pytest.LogCaptureFixture) -> None:
+        cam, *_ = _make_camera()
+        raw = Request(id=1, type=RequestType.PUT_CSR).SerializeToString()
+
+        with caplog.at_level("DEBUG", logger="aionanit.camera"):
+            cam._handle_push_event(Request.FromString(raw))
+
+        assert "Unhandled push request type: PUT_CSR" in caplog.text
+
+    def test_type_missing_from_proto_is_logged_as_unknown(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A type nanit.proto lacks reads as PUT_STREAMING; the log names its number."""
+        cam, *_ = _make_camera()
+        events: list[object] = []
+        cam.subscribe(lambda e: events.append(e))
+        raw = Request(id=1, type=RequestType.PUT_CSR).SerializeToString()
+        request = Request.FromString(raw.replace(b"\x10\x39", b"\x10\x63"))  # type 99
+
+        with caplog.at_level("DEBUG", logger="aionanit.camera"):
+            cam._handle_push_event(request)
+
+        assert "of a type not in nanit.proto: 99" in caplog.text
+        assert "PUT_STREAMING" not in caplog.text
+        assert events == []
 
     def test_put_settings_with_brightness(self) -> None:
         cam, *_ = _make_camera()

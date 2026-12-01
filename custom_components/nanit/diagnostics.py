@@ -44,6 +44,8 @@ TO_REDACT = {
     "bssid",
     "timezone_rule",
     "name",
+    # The baby's breathing reading (Breathing Wear): health data.
+    "breathing",
 }
 
 # Error text can quote a request URL, and with it a device uid, which

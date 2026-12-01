@@ -60,6 +60,25 @@ class NanitEntity(CoordinatorEntity[NanitPushCoordinator]):
         )
 
 
+class NanitBreathingEntity(NanitEntity):
+    """Base for the breathing entities (Nanit Breathing Wear), read only.
+
+    Available only while a session runs and its status is current, so a
+    value is never left showing after the session or the link stops. The
+    coordinator clears ``breathing_current`` once no status came for a while.
+    """
+
+    @property
+    def available(self) -> bool:
+        """Return True when connected, a session runs, and its status is current."""
+        if not super().available or self.coordinator.data is None:
+            return False
+        return (
+            self.coordinator.breathing_current
+            and self.coordinator.data.breathing.session_state == "running"
+        )
+
+
 class NanitCloudEntity(CoordinatorEntity[NanitCloudCoordinator]):
     """Base entity for Nanit cloud-polled data."""
 

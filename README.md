@@ -60,6 +60,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 💡 Night light switch
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
+- 🫁 Breathing rate, breathing and breathing alert with Nanit Breathing Wear, read only and disabled by default (see [Breathing monitoring](#breathing-monitoring))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
 
 **Sound & Light Machine** (works standalone or paired with a camera):
@@ -150,6 +151,24 @@ Privacy and control:
 - To delete them for good, in this order: turn the import off on every Nanit sign-in that sees the baby, restart Home Assistant, then in **Developer tools → Statistics** search for the baby's name, select the statistics and choose **Delete selected statistics**. The restart makes sure no write of the import is still on its way to the recorder.
 - With debug logging turned on for Home Assistant's recorder, the log shows each write in full: the statistic names with the baby's name, the ids, and every hour's numbers (never notes or caregiver names). Check such a log before you share it.
 
+## Breathing monitoring
+
+> **Not a medical device.** These entities copy what the camera reports during a Breathing Wear session. They are not a safety alarm and don't replace the Nanit app's alerts. Keep the Nanit app's breathing alerts on and rely on them. Home Assistant, your network or Nanit's cloud can fail or lag without warning, and the integration doesn't check that its readings match the app.
+
+With Nanit Breathing Wear on the baby and breathing monitoring started in the Nanit app, the camera reports a status every 4 to 5 seconds. Each camera gets three entities from it, disabled by default since they stay unavailable without the wear. Enable them in **Settings → Devices & Services → Nanit → Entities**.
+
+- **Breathing rate**: breaths per minute, as the app shows it. Unknown while the camera has no reading yet.
+- **Breathing**: what the camera sees, such as `normal`, `wiggling`, `no_breathing`, `low_bpm`, `high_bpm` or `baby_not_in_bed`.
+- **Breathing alert**: `Red alert` while the camera's alert level is red, the level the app treats as a breathing alert, and `No red alert` otherwise. Yellow counts as `No red alert`.
+
+Good to know:
+
+- They are only available while a session is running and its last status is under 20 seconds old. They go unavailable when the session ends or pauses, when the camera stops reporting, and when Home Assistant loses the camera. Unavailable means Home Assistant can't tell, not that all is well.
+- Home Assistant only reads. Start and stop sessions in the Nanit app. When Home Assistant connects or reconnects, it asks the camera once for a session that's already running.
+- The status format was decoded from the camera's messages by other projects ([AlexAbraham1/ha-nanit](https://github.com/AlexAbraham1/ha-nanit) and [eyalmichon/nanit-bridge](https://github.com/eyalmichon/nanit-bridge)). Only the breathing rate has been compared with the app, so the other values may not match what the app shows in every case.
+- Diagnostics leave the breathing reading out, and the breathing rate keeps no long-term statistics. Home Assistant's recorder still keeps its normal history (10 days by default); exclude the three entities in the recorder settings to keep none.
+- Not tested yet with a camera in this integration. Please open an issue if the values don't match the app. If the app ever shows yellow or red, note whether the three entities stayed available and, with **Enable debug logging** on from the integration's menu, the last `Breathing session state` line in the log: the entities only show values while the session state is `running`.
+
 ## Restarting the camera
 
 Each camera has a **Restart camera** button in its device's Configuration section. It sends the same restart as **Settings → camera → Advanced → Reboot camera** in the Nanit app. The camera goes offline while it restarts, and the app allows it about two minutes to come back.
@@ -164,7 +183,7 @@ Each camera has a **Restart camera** button in its device's Configuration sectio
 
 Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
 
-- You get the camera stream, temperature and humidity, motion and sound detection, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
+- You get the camera stream, temperature and humidity, motion and sound detection, breathing monitoring, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
 - There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
@@ -243,6 +262,7 @@ How each piece of data reaches Home Assistant:
 
 - **Camera sensors** (temperature, humidity, night light, connectivity) arrive as push updates over the camera's WebSocket, so they update in real time.
 - **Motion and sound events** come from the Nanit cloud API, polled every 30 seconds.
+- **Breathing** (with Breathing Wear) arrives as push updates over the camera's WebSocket, every 4 to 5 seconds while a session runs.
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
 - **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours. A poll looks back 7 days again after more than 24 hours without a successful one. The care log calendar fetches the range it is asked for, in pieces of up to 90 days, and keeps the answer for up to 5 minutes.
 - **Sound & Light state** (power, sound, light, volume) arrives as push updates over the speaker's WebSocket, local or relay. A light 30 second poll reconciles state and refreshes battery and WiFi diagnostics. The firmware version is requested with the poll until known, then left alone.

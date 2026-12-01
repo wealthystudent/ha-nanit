@@ -1154,6 +1154,7 @@ class TestAsyncStop:
 
         assert cam._stopped is True
         assert future.done()
+        assert isinstance(future.exception(), NanitCameraUnavailable)
         cam._transport.async_close.assert_awaited_once()
 
     async def test_send_request_fails_fast_after_stop(self) -> None:

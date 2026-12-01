@@ -4,7 +4,7 @@ Three mechanisms ensure entities never go unavailable and commands never fail du
 
 ## Pre-emptive token refresh (Fix A — `NanitCamera._token_refresh_loop`)
 
-Nanit access tokens expire after 3600s (1 hour). Instead of waiting for the server to close the WebSocket, a background task in `NanitCamera` calculates the time remaining until token expiry and forces a reconnect ~5 minutes before. The transport's reconnect loop fetches fresh headers (via `_get_headers` → `TokenManager.async_get_access_token`), so the new connection uses a valid token. This eliminates server-initiated disconnects entirely.
+Nanit access tokens expire after 3600s (1 hour). Instead of waiting for the server to close the WebSocket, a background task in `NanitCamera` calculates the time remaining until token expiry and forces a reconnect ~5 minutes before. The transport's reconnect loop fetches fresh headers (via `_get_headers` → `TokenManager.async_get_access_token`), so the new connection uses a valid token. This eliminates server-initiated disconnects entirely. The loop runs for as long as the camera is started: an inline reconnect stops it during the connect and starts it again whether the connect worked or not.
 
 ## Availability grace period (Fix B — `NanitPushCoordinator`)
 
@@ -14,7 +14,7 @@ The 2-4 second recovery holds for a socket that was up for at least 30 seconds, 
 
 ## Command wait-for-connection (Fix C — `NanitCamera._connected_event`)
 
-An `asyncio.Event` tracks the connection state. When a command (`_send_request`) is called while the transport is disconnected, it waits up to 15 seconds for the event to be set (indicating reconnection completed). If reconnection happens within the window, the command proceeds normally. If the timeout expires, it falls through to the existing inline reconnect + retry logic.
+An `asyncio.Event` tracks the connection state. When a command (`_send_request`) is called while the transport is disconnected, it waits up to 15 seconds for the event to be set (indicating reconnection completed). If reconnection happens within the window, the command proceeds normally. If the timeout expires, it falls through to the existing inline reconnect + retry logic. A request that fails because the socket dropped while the transport's own reconnect loop is running waits up to 15 seconds for that loop the same way instead of connecting inline, so the loop's backoff holds when a peer accepts each socket and drops it.
 
 ## Summary
 

@@ -555,10 +555,8 @@ class TestConnectionLoss:
 
 
 class TestForeignAck:
-    async def test_foreign_response_on_our_id_does_not_refuse(self) -> None:
-        """Another app's response sharing our request id must not read as a refusal."""
-        fake = FakeCamera()
-        fake.ack = None
+    @staticmethod
+    def _foreign_then_ack(fake: FakeCamera, ack: int, frames_after: list[bytes]) -> None:
         orig = fake._send
 
         async def send(data: bytes) -> None:
@@ -567,21 +565,39 @@ class TestForeignAck:
             if req.webrtc.WhichOneof("command") != "session_description":
                 return
             loop = asyncio.get_running_loop()
-            foreign = Message(
-                type=MessageType.RESPONSE,
-                response=Response(
-                    request_id=req.id,
-                    request_type=RequestType.GET_STATUS,
-                    status_code=501,
-                ),
-            ).SerializeToString()
-            loop.call_soon(fake.cam._on_ws_message, foreign)
-            loop.call_soon(fake.cam._on_ws_message, _answer())
+            for resp in (
+                Response(request_id=req.id, request_type=RequestType.GET_STATUS, status_code=501),
+                Response(request_id=req.id, request_type=req.type, status_code=ack),
+            ):
+                frame = Message(type=MessageType.RESPONSE, response=resp).SerializeToString()
+                loop.call_soon(fake.cam._on_ws_message, frame)
+            for frame in frames_after:
+                loop.call_soon(fake.cam._on_ws_message, frame)
+            # Ack what follows, such as the close after a refusal.
+            fake.ack = 200
 
         fake.cam._transport.async_send = AsyncMock(side_effect=send)
+
+    async def test_foreign_response_on_our_id_does_not_refuse(self) -> None:
+        """Another app's response sharing our request id must not read as a refusal."""
+        fake = FakeCamera()
+        fake.ack = None
+        self._foreign_then_ack(fake, 200, [_answer()])
         _, on_event = _collector()
 
         assert await fake.cam.async_webrtc_offer(SID, OFFER, on_event) == ANSWER
+
+    async def test_foreign_response_on_our_id_does_not_hide_our_refusal(self) -> None:
+        fake = FakeCamera()
+        fake.ack = None
+        self._foreign_then_ack(fake, 404, [])
+        _, on_event = _collector()
+
+        with pytest.raises(NanitWebRtcRefused) as err:
+            await fake.cam.async_webrtc_offer(SID, OFFER, on_event, timeout=0.2)
+        assert err.value.status_code == 404
+        await _settle()
+        assert fake.commands() == ["session_description", "close"]
 
 
 class TestAdversarial:
@@ -626,7 +642,27 @@ class TestAdversarial:
         with pytest.raises(NanitTransportError):
             await asyncio.wait_for(offer, 1)
 
-    async def test_any_non_200_ack_is_refused(self) -> None:
+    async def test_stop_fails_an_offer_waiting_on_a_reconnect(self) -> None:
+        fake = FakeCamera()
+        del fake.cam._async_reconnect  # the real shared inline reconnect
+        connecting = asyncio.Event()
+
+        async def _hang(*_args: object) -> None:
+            connecting.set()
+            await asyncio.Event().wait()
+
+        fake.cam._transport.connected = False
+        fake.cam._transport.async_connect_cloud = AsyncMock(side_effect=_hang)
+        fake.cam._transport.async_close = AsyncMock()
+        _, on_event = _collector()
+        offer = asyncio.create_task(fake.cam.async_webrtc_offer(SID, OFFER, on_event))
+        await connecting.wait()
+
+        await fake.cam.async_stop()
+
+        with pytest.raises(NanitCameraUnavailable):
+            await asyncio.wait_for(offer, 1)
+        assert fake.commands() == []
         fake = FakeCamera()
         fake.ack = 201
         _, on_event = _collector()

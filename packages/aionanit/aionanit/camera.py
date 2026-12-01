@@ -234,6 +234,11 @@ class NanitCamera:
         """True when the WebSocket transport is connected."""
         return self._transport.connected
 
+    @property
+    def stopped(self) -> bool:
+        """True once async_stop ran: requests then fail with NanitCameraUnavailable."""
+        return self._stopped
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -303,7 +308,9 @@ class NanitCamera:
         self._cancel_track_lookup()
         self._cancel_reconnected_task()
         self._cancel_inline_reconnect()
-        self._pending.cancel_all()
+        self._pending.cancel_all(NanitCameraUnavailable(f"Camera {self._uid} is stopped"))
+        # Wake requests waiting for the socket; they see the stop and fail.
+        self._connected_event.set()
         self._end_webrtc_sessions("Camera connection stopped")
         for task in self._webrtc_tasks:
             task.cancel()
@@ -605,11 +612,8 @@ class NanitCamera:
                 _DEFAULT_REQUEST_TIMEOUT,
             )
             return
-        except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                raise
-            # async_stop cancels pending requests, and the restart has gone out.
+        except NanitCameraUnavailable:
+            # async_stop fails pending requests, and the restart has gone out.
             _LOGGER.info("Camera %s stopped before it answered the restart", self._uid)
             return
         finally:
@@ -793,25 +797,18 @@ class NanitCamera:
         )
         close_sent = False
         try:
-            try:
-                response = await self._send_request(
-                    RequestType.PUT_WEBRTC_SERVICE_MESSAGE,
-                    timeout=timeout,
-                    reconnect_on_failure=False,
-                    webrtc=offer,
-                )
-            except asyncio.CancelledError:
-                # async_stop cancels pending acks; that is not this call
-                # being cancelled, so it must not surface as one.
-                task = asyncio.current_task()
-                if self._stopped and task is not None and not task.cancelling():
-                    raise NanitCameraUnavailable(f"Camera {self._uid} is stopped") from None
-                raise
+            response = await self._send_request(
+                RequestType.PUT_WEBRTC_SERVICE_MESSAGE,
+                timeout=timeout,
+                reconnect_on_failure=False,
+                webrtc=offer,
+            )
             status = getattr(response, "status_code", None)
             if getattr(response, "request_type", None) != RequestType.PUT_WEBRTC_SERVICE_MESSAGE:
-                # Another app's response that shares our request id (the relay
-                # copies them all here) resolved the wait, so our ack's status
-                # is unknown. The answer, or its absence, decides.
+                # An answer with no type (one of another type never resolves
+                # the wait) may be another app's that shares our request id,
+                # so our ack's status is unknown. The answer, or its absence, decides.
+                # A type our proto doesn't know also reads as no type.
                 _LOGGER.debug("WebRTC offer %s: ack status unknown", session_id)
                 status = 200
             if session.closed_early:
@@ -1088,8 +1085,9 @@ class NanitCamera:
             resolved = self._pending.resolve(response.request_id, response)
             if not resolved:
                 _LOGGER.debug(
-                    "Received response for unknown request %s",
+                    "Received response for unknown request %s (type %s)",
                     response.request_id,
+                    response.request_type if response.HasField("request_type") else None,
                 )
             return
 
@@ -1203,7 +1201,11 @@ class NanitCamera:
         self._notify_subscribers(CameraEventKind.CONNECTION_CHANGE)
 
         # After a successful reconnect, re-initialize the session.
-        if state == ConnectionState.CONNECTED and old_conn.reconnect_attempts > 0:
+        if (
+            state == ConnectionState.CONNECTED
+            and old_conn.reconnect_attempts > 0
+            and not self._stopped
+        ):
             self._cancel_reconnected_task()
             self._reconnected_task = asyncio.get_running_loop().create_task(
                 self._async_on_reconnected()
@@ -1302,6 +1304,8 @@ class NanitCamera:
                 await asyncio.wait_for(self._connected_event.wait(), timeout=15.0)
             except TimeoutError:
                 pass
+            if self._stopped:
+                raise NanitCameraUnavailable(f"Camera {self._uid} is stopped")
 
         for attempt in range(2):
             # Pre-send gate: if the connection has been idle longer than
@@ -1329,7 +1333,7 @@ class NanitCamera:
 
             request_id = self._pending.next_id()
             data = build_request(request_id, request_type, **kwargs)
-            future = self._pending.track(request_id)
+            future = self._pending.track(request_id, request_type)
 
             try:
                 await self._transport.async_send(data)
@@ -1453,19 +1457,44 @@ class NanitCamera:
             # task. It must not await itself; outside callers await its result.
             if active is current:
                 return
-            await asyncio.shield(active)
+            await self._await_inline_reconnect(active)
             return
 
         task = asyncio.create_task(
             self._perform_reconnect(force=force),
             name=f"nanit_inline_reconnect_{self._uid}",
         )
+        # The caller that started it can be cancelled (a re-init replaced by
+        # the next one) and leave nobody to read its result.
+        task.add_done_callback(self._retrieve_inline_reconnect_result)
         self._inline_reconnect_task = task
         try:
-            await asyncio.shield(task)
+            await self._await_inline_reconnect(task)
         finally:
             if self._inline_reconnect_task is task and task.done():
                 self._inline_reconnect_task = None
+
+    def _retrieve_inline_reconnect_result(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled():
+            return
+        err = task.exception()
+        if err is not None:
+            _LOGGER.debug("Inline reconnect of camera %s failed: %s", self._uid, err)
+
+    async def _await_inline_reconnect(self, task: asyncio.Task[None]) -> None:
+        """Await the shared reconnect; a stop that cancels it is not our cancellation."""
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if (
+                self._stopped
+                and task.cancelled()
+                and current is not None
+                and not current.cancelling()
+            ):
+                raise NanitCameraUnavailable(f"Camera {self._uid} is stopped") from None
+            raise
 
     async def _perform_reconnect(self, *, force: bool = False) -> None:
         """Close and re-establish the WebSocket connection inline.
@@ -1476,7 +1505,9 @@ class NanitCamera:
         A lock prevents concurrent reconnects, and a freshness guard skips
         opportunistic reconnects if another caller just completed one. Request
         failures pass ``force=True`` because a recent frame does not prove that
-        the timed-out request path is still usable.
+        the timed-out request path is still usable. A forced reconnect while
+        the transport's own loop is already reconnecting waits up to 15 s for
+        that loop instead, so it doesn't cut the loop's backoff short.
 
         The ``locked()`` pre-check prevents a deadlock that occurs when
         ``_async_enable_sensor_push`` (called at the end of this method)
@@ -1493,6 +1524,22 @@ class NanitCamera:
             # to ever tear them down (e.g. a leaked keepalive firing after a
             # config-entry reload).
             _LOGGER.debug("Camera %s is stopped — skipping inline reconnect", self._uid)
+            return
+
+        if (
+            force
+            and getattr(self._transport, "reconnecting", False) is True
+            and not self._connected_event.is_set()
+        ):
+            # The transport's loop is already reconnecting, maybe backing off
+            # from a peer that accepts each socket and drops it. Connecting
+            # inline would cancel that backoff, and the re-init after each
+            # connect would do it again, so wait for the loop instead.
+            _LOGGER.debug("Camera %s transport is reconnecting, waiting for it", self._uid)
+            try:
+                await asyncio.wait_for(self._connected_event.wait(), timeout=15.0)
+            except TimeoutError:
+                pass
             return
 
         if self._reconnect_lock.locked():
@@ -1519,45 +1566,49 @@ class NanitCamera:
             self._cancel_local_probe()
             self._cancel_token_refresh()
 
-            connected = False
             try:
-                if self._prefer_local and self._local_ip:
-                    try:
-                        token = await self._token_manager.async_get_access_token()
-                        await self._transport.async_connect_local(self._local_ip, token)
-                        connected = True
-                    except (NanitConnectionError, NanitTransportError) as err:
-                        _LOGGER.info(
-                            "Local reconnect to %s failed (%s), trying cloud",
-                            self._local_ip,
-                            err,
-                        )
+                await self._async_connect_inline()
+                await self._async_enable_sensor_push()
 
-                if not connected:
-                    try:
-                        token = await self._token_manager.async_get_access_token()
-                        await self._transport.async_connect_cloud(self._uid, token)
-                    except (NanitConnectionError, NanitTransportError) as err:
-                        raise NanitCameraUnavailable(
-                            f"Cannot reach camera {self._uid}: {err}"
-                        ) from err
-            except Exception:
-                # The inline connect attempt cancelled the transport's backoff
-                # reconnect loop; restore it so recovery continues in the
-                # background even though this caller fails.
-                self._transport.schedule_reconnect()
-                raise
+                # Restart sensor polling after reconnect.
+                self._start_sensor_poll()
+                self._start_playback_poll()
+            finally:
+                # Also after a failed attempt: the transport's own reconnect
+                # loop recovers the socket, and nothing else restarts these.
+                if not self._stopped:
+                    if self._transport.transport_kind == TransportKind.CLOUD and self._local_ip:
+                        self._start_local_probe()
+                    self._start_token_refresh()
 
-            await self._async_enable_sensor_push()
+    async def _async_connect_inline(self) -> None:
+        """Connect for ``_perform_reconnect``, local first when preferred."""
+        connected = False
+        try:
+            if self._prefer_local and self._local_ip:
+                try:
+                    token = await self._token_manager.async_get_access_token()
+                    await self._transport.async_connect_local(self._local_ip, token)
+                    connected = True
+                except (NanitConnectionError, NanitTransportError) as err:
+                    _LOGGER.info(
+                        "Local reconnect to %s failed (%s), trying cloud",
+                        self._local_ip,
+                        err,
+                    )
 
-            if self._transport.transport_kind == TransportKind.CLOUD and self._local_ip:
-                self._start_local_probe()
-
-            # Restart sensor polling after reconnect.
-            self._start_sensor_poll()
-            self._start_playback_poll()
-
-            self._start_token_refresh()
+            if not connected:
+                try:
+                    token = await self._token_manager.async_get_access_token()
+                    await self._transport.async_connect_cloud(self._uid, token)
+                except (NanitConnectionError, NanitTransportError) as err:
+                    raise NanitCameraUnavailable(f"Cannot reach camera {self._uid}: {err}") from err
+        except Exception:
+            # The inline connect attempt cancelled the transport's backoff
+            # reconnect loop; restore it so recovery continues in the
+            # background even though this caller fails.
+            self._transport.schedule_reconnect()
+            raise
 
     def _start_token_refresh(self) -> None:
         self._cancel_token_refresh()

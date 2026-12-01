@@ -885,6 +885,16 @@ class NanitHub:
                 # reload like a camera that failed at setup.
                 self._async_camera_failed(baby, err)
                 self._add_failed_camera_uids.add(camera_uid)
+            except NanitAuthError:
+                raise
+            except Exception as err:
+                if camera_uid not in self._add_retried_camera_uids:
+                    raise
+                # The retry took it out of the failed cameras: report it
+                # failed again, so it isn't left half set up.
+                _LOGGER.debug("Retry of camera %s failed", camera_uid, exc_info=True)
+                self._async_camera_failed(baby, err)
+                self._add_failed_camera_uids.add(camera_uid)
             else:
                 async_register_camera_device(self._hass, self._entry, self._camera_data[camera_uid])
                 added.cameras.append(self._camera_data[camera_uid])
@@ -1148,6 +1158,10 @@ class NanitHub:
             # Including auth errors: an optional lookup must never force a reauth.
             _LOGGER.debug("Account speakers lookup failed: %s", err)
             return None
+        except Exception:
+            # Nor end the device check that asks it with an unhandled error.
+            _LOGGER.debug("Account speakers lookup failed", exc_info=True)
+            return None
         found: dict[str, str] = {}
         for speaker in speakers:
             uid = _clean_uid(speaker.uid)
@@ -1178,6 +1192,18 @@ class NanitHub:
     async def _async_setup_camera_coordinators(self, camera: NanitCamera, baby: Baby) -> None:
         """Start the coordinators for a created camera and register its data."""
         push_coordinator = NanitPushCoordinator(self._hass, self._entry, camera, baby)
+        try:
+            await self._async_start_camera_coordinators(push_coordinator, camera, baby)
+        except BaseException:
+            # The client caches the camera by uid, so a later try gets this
+            # instance back: leave no subscription of this attempt on it.
+            push_coordinator.async_detach()
+            raise
+
+    async def _async_start_camera_coordinators(
+        self, push_coordinator: NanitPushCoordinator, camera: NanitCamera, baby: Baby
+    ) -> None:
+        """Start a camera's push, cloud and network coordinators and register its data."""
         await push_coordinator.async_setup()
 
         cloud_coordinator: NanitCloudCoordinator | None = None

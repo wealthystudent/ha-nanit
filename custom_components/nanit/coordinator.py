@@ -266,14 +266,19 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
 
     async def async_shutdown(self) -> None:
         """Stop the camera and unsubscribe."""
+        self.async_detach()
+        await self.camera.async_stop()
+        await super().async_shutdown()
+
+    @callback
+    def async_detach(self) -> None:
+        """Stop listening to the camera, which the client caches and may hand out again."""
         self._cancel_availability_timer()
         self._cancel_breathing_timer()
         self.breathing_current = False
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
-        await self.camera.async_stop()
-        await super().async_shutdown()
 
 
 class NanitCloudCoordinator(DataUpdateCoordinator[list[CloudEvent]]):

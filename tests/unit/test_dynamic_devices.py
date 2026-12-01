@@ -387,6 +387,67 @@ async def test_a_new_camera_is_retried_in_place_once(
     await hass.async_block_till_done()
 
 
+async def test_a_retry_that_fails_otherwise_still_counts_as_failed(
+    hass: HomeAssistant,
+    nanit_env,  # noqa: F811
+) -> None:
+    """An unexpected error on the in-place retry keeps the camera failed, with its issue."""
+    entry = _entry(hass)
+    hub = await _setup(hass, entry)
+    nanit_env.camera.side_effect = lambda **kw: _make_camera(kw["uid"], kw["baby_uid"], fail=True)
+    await _seen(hass, hub, [BABY, NEW_CAMERA_BABY])
+    broken = _make_camera("cam_6", "baby_6", fail=False)
+    broken.async_start = AsyncMock(side_effect=RuntimeError("bug"))
+    nanit_env.camera.side_effect = lambda **_kw: broken
+
+    with patch.object(hass.config_entries, "async_reload", AsyncMock()) as reload:
+        await _seen(hass, hub, [BABY, NEW_CAMERA_BABY_ONLINE])
+        calls = nanit_env.camera.call_count
+        await _seen(hass, hub, [BABY, NEW_CAMERA_BABY_ONLINE])
+    reload.assert_not_awaited()
+
+    assert nanit_env.camera.call_count == calls
+    assert "cam_6" not in hub.camera_data
+    assert "cam_6" in hub.failed_camera_uids
+    assert ir.async_get(hass).async_get_issue(DOMAIN, "camera_connection_failed_cam_6")
+    broken.async_stop.assert_awaited()
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_a_retried_camera_keeps_one_subscription(
+    hass: HomeAssistant,
+    nanit_env,  # noqa: F811
+) -> None:
+    """The client hands the retry the same camera; the failed attempt no longer listens."""
+    entry = _entry(hass)
+    hub = await _setup(hass, entry)
+    camera = _make_camera("cam_6", "baby_6", fail=True)
+    live: list[Any] = []
+
+    def _subscribe(callback: Any) -> Any:
+        live.append(callback)
+        return lambda: live.remove(callback)
+
+    camera.subscribe = MagicMock(side_effect=_subscribe)
+    nanit_env.camera.side_effect = lambda **_kw: camera
+    await _seen(hass, hub, [BABY, NEW_CAMERA_BABY])
+    assert "cam_6" not in hub.camera_data
+    assert live == []
+
+    camera.async_start = AsyncMock()
+    await _seen(hass, hub, [BABY, NEW_CAMERA_BABY_ONLINE])
+
+    assert "cam_6" in hub.camera_data
+    assert camera.subscribe.call_count == 2
+    assert len(live) == 1
+    assert live[0].__self__ is hub.camera_data["cam_6"].push_coordinator
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
 async def test_two_additions_in_separate_polls(
     hass: HomeAssistant,
     nanit_env,  # noqa: F811
@@ -431,8 +492,14 @@ async def test_an_add_that_ends_during_unload_leaves_no_entities(
     await asyncio.sleep(0)
 
     unload_platforms = hass.config_entries.async_unload_platforms
+    when_platforms_unload: dict[str, Any] = {}
 
     async def _unload_then_finish_the_add(*args: Any, **kwargs: Any) -> bool:
+        when_platforms_unload.update(
+            add_task=hub._add_task,
+            camera_stopped=slow.async_stop.await_count > 0,
+            device_check=hub._unsubscribe_device_check,
+        )
         ok = await unload_platforms(*args, **kwargs)
         gate.set()
         if (task := hub._add_task) is not None:
@@ -443,6 +510,12 @@ async def test_an_add_that_ends_during_unload_leaves_no_entities(
         assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done(wait_background_tasks=True)
 
+    # The add is stopped before the platforms go, not just ignored by them.
+    assert when_platforms_unload == {
+        "add_task": None,
+        "camera_stopped": True,
+        "device_check": None,
+    }
     assert _live_states(hass, entry) == []
     assert _entities_of(hass, entry, "cam_6") == []
     slow.async_stop.assert_awaited()
@@ -828,7 +901,38 @@ async def test_a_known_speaker_is_not_set_up_twice(
     await hass.async_block_till_done()
 
 
-@pytest.mark.parametrize("error", [NanitConnectionError("down"), NanitAuthError("expired")])
+async def test_the_hourly_lookup_adds_to_the_saved_machines(
+    hass: HomeAssistant,
+    nanit_env,  # noqa: F811
+) -> None:
+    """A saved machine GET /speakers misses for an hour stays saved."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={**mock_entry_data_v2(), CONF_UNPAIRED_SPEAKERS: {"spk_5": "Attic"}},
+        version=2,
+        minor_version=3,
+        unique_id=MOCK_EMAIL,
+    )
+    entry.add_to_hass(hass)
+    hub = await _setup(hass, entry)
+    assert entry.data[CONF_UNPAIRED_SPEAKERS] == {"spk_5": "Attic"}
+
+    nanit_env.async_get_account_speakers.return_value = [UNPAIRED]
+    await _DeviceChecks(hass).run(CHECKS_PER_HOUR)
+
+    assert entry.data[CONF_UNPAIRED_SPEAKERS] == {"spk_5": "Attic", "spk_9": "Bedroom"}
+    assert {"spk_5", "spk_9"} <= set(hub.speaker_data)
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize(
+    "error", [NanitConnectionError("down"), NanitAuthError("expired"), ValueError("odd")]
+)
 async def test_a_failed_speaker_lookup_is_harmless(
     hass: HomeAssistant,
     nanit_env,  # noqa: F811

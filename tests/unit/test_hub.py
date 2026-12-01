@@ -18,6 +18,7 @@ from homeassistant.util import dt as dt_util
 from aionanit.auth import TokenManager
 from aionanit.models import Baby, CareLogFetch, NetworkInfo
 from aionanit.rest import NanitRestClient
+from custom_components.nanit.aionanit_sl import transport as sl_transport
 from custom_components.nanit.const import CONF_CAMERA_IPS, CONF_REFRESH_TOKEN, DOMAIN
 from custom_components.nanit.coordinator import NanitCareLogCoordinator, NanitNetworkCoordinator
 from custom_components.nanit.hub import NanitHub
@@ -1545,6 +1546,108 @@ async def test_camera_stopped_when_setup_fails(hass: HomeAssistant, mock_nanit_c
     assert MOCK_BABY_1.camera_uid in hub.failed_camera_uids
     assert MOCK_BABY_2.camera_uid in hub.camera_data
     await hub.async_close()  # stops the failed camera check
+
+
+async def _setup_with_failing_speaker(hass, mock_nanit_client, speaker_setup):
+    """Set up MOCK_BABY_BOTH with a working camera and the given speaker setup."""
+    mock_nanit_client.async_get_babies.return_value = [MOCK_BABY_BOTH]
+    mock_nanit_client.camera.side_effect = lambda **kw: _make_mock_camera(kw["uid"], kw["baby_uid"])
+    entry = _make_entry(hass)
+    hub = NanitHub(hass, MagicMock(), entry)
+
+    sl_patch, coord_patch = _speaker_patches()
+    with (
+        patch("custom_components.nanit.hub.NanitPushCoordinator") as push_cls,
+        sl_patch as sl_cls,
+        coord_patch as sl_coord_cls,
+        patch("custom_components.nanit.hub._SPEAKER_SETUP_TIMEOUT", 0.01),
+    ):
+        sl_cls.side_effect = lambda **_kw: MagicMock(async_stop=AsyncMock())
+        push_cls.return_value = MagicMock(async_setup=AsyncMock())
+        sl_coord_cls.return_value = MagicMock(async_setup=speaker_setup)
+        await hub.async_setup()
+        stopped = sl_coord_cls.call_args.args[2]
+        # A later lookup builds a fresh instance instead of the stopped one.
+        fresh = hub.get_sound_light("spk_4")
+    return hub, stopped, fresh
+
+
+async def test_speaker_stopped_when_setup_times_out(
+    hass: HomeAssistant, mock_nanit_client, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A speaker whose setup times out is stopped and dropped, not left reconnecting."""
+
+    async def _hang_forever():
+        await asyncio.sleep(3600)
+
+    with caplog.at_level("WARNING", logger="custom_components.nanit.hub"):
+        hub, stopped, fresh = await _setup_with_failing_speaker(
+            hass, mock_nanit_client, _hang_forever
+        )
+
+    stopped.async_stop.assert_awaited_once()
+    assert fresh is not stopped
+    assert hub.speaker_data == {}
+    assert set(hub.camera_data) == {"cam_4"}
+    assert "disabled until the integration is reloaded: TimeoutError" in caplog.text
+    await hub.async_close()
+
+
+async def test_speaker_stopped_when_setup_fails(hass: HomeAssistant, mock_nanit_client) -> None:
+    """A speaker whose coordinator setup fails is stopped and dropped too."""
+    hub, stopped, fresh = await _setup_with_failing_speaker(
+        hass, mock_nanit_client, AsyncMock(side_effect=ValueError("boom"))
+    )
+
+    stopped.async_stop.assert_awaited_once()
+    assert fresh is not stopped
+    assert hub.speaker_data == {}
+    assert set(hub.camera_data) == {"cam_4"}
+    await hub.async_close()
+
+
+async def test_timed_out_speaker_leaves_no_reconnect_loop(
+    hass: HomeAssistant, mock_nanit_client
+) -> None:
+    """With the real S&L transport, nothing keeps connecting after a setup timeout.
+
+    The relay accepts the connection and stalls, so each connect fails late
+    and the start runs past the setup timeout.
+    """
+    mock_nanit_client.async_get_babies.return_value = [MOCK_BABY_BOTH]
+    mock_nanit_client.camera.side_effect = lambda **kw: _make_mock_camera(kw["uid"], kw["baby_uid"])
+    entry = _make_entry(hass)
+    hub = NanitHub(hass, MagicMock(), entry)
+    attempts = 0
+
+    async def _slow_fail(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        await asyncio.sleep(0.05)
+        raise TimeoutError("timed out during opening handshake")
+
+    async def _no_lan_host(_uid: str) -> None:
+        return None
+
+    with (
+        patch("custom_components.nanit.hub.NanitPushCoordinator") as push_cls,
+        patch("custom_components.nanit.hub._SPEAKER_SETUP_TIMEOUT", 0.1),
+        patch(
+            "custom_components.nanit.hub.make_local_host_resolver",
+            return_value=_no_lan_host,
+        ),
+        patch.object(sl_transport.websockets, "connect", _slow_fail),
+        patch.object(sl_transport, "_reconnect_backoff", lambda _r: 0.05),
+    ):
+        push_cls.return_value = MagicMock(async_setup=AsyncMock())
+        await hub.async_setup()
+        before = attempts
+        await asyncio.sleep(0.3)
+
+    assert before > 0
+    assert attempts == before
+    assert hub.speaker_data == {}
+    await hub.async_close()
 
 
 async def _setup_moved_speaker(hass, mock_nanit_client, stored_map):

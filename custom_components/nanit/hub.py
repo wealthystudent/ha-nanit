@@ -442,9 +442,10 @@ class NanitHub:
                 elif isinstance(result, BaseException):
                     raise result
             elif isinstance(result, Exception):
-                # Speaker failures are non-fatal on their own: the S&L
-                # transport keeps reconnecting in the background, and a
-                # camera on the same account should not be blocked by it.
+                # Speaker failures are non-fatal on their own: a camera on
+                # the same account should not be blocked by it.
+                # _setup_speaker already stopped the speaker, so a reload is
+                # what tries it again.
                 name = (
                     display_name(baby.name, baby.uid)
                     if baby.uid
@@ -452,9 +453,9 @@ class NanitHub:
                 )
                 _LOGGER.warning(
                     "Sound & Light Machine for %s failed to start; "
-                    "sound/light entities disabled: %s",
+                    "sound/light entities disabled until the integration is reloaded: %s",
                     name,
-                    result,
+                    type(result).__name__,
                 )
                 failed_speakers.append(name)
             elif isinstance(result, BaseException):
@@ -935,7 +936,18 @@ class NanitHub:
             baby,
             via_camera_uid=baby.camera_uid or None,
         )
-        await coordinator.async_setup()
+        try:
+            await coordinator.async_setup()
+        except BaseException:
+            # Same as _setup_camera: a start cut short by the wait_for timeout
+            # would otherwise keep reconnecting, and can hold the speaker's
+            # only local slot, with no entities attached. Dropped from the
+            # cache because a stopped transport can't be started again.
+            if self._sound_lights.get(speaker_uid) is sound_light:
+                del self._sound_lights[speaker_uid]
+            with contextlib.suppress(Exception):
+                await asyncio.shield(sound_light.async_stop())
+            raise
 
         self._speaker_data[speaker_uid] = SpeakerData(
             sound_light=sound_light,

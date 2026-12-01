@@ -1439,53 +1439,6 @@ async def test_camera_removal_cancels_stream_timers_and_tasks(
     stream.stop.assert_awaited_once_with()
 
 
-async def test_camera_start_streaming_safe_falls_back_for_legacy_client_signature() -> None:
-    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
-    camera = MagicMock(uid="cam_1")
-    calls: list[dict[str, Any]] = []
-
-    async def async_start_streaming(**kwargs: Any) -> None:
-        calls.append(kwargs)
-        if "rtmps_url" in kwargs:
-            raise TypeError(
-                "NanitCamera.async_start_streaming() got an unexpected keyword argument 'rtmps_url'"
-            )
-
-    camera.async_start_streaming = AsyncMock(side_effect=async_start_streaming)
-    entity = NanitCameraEntity(coordinator, camera)
-
-    assert await entity._async_start_streaming_safe("rtmps://stream-url") is True
-    assert calls == [{"rtmps_url": "rtmps://stream-url"}, {}]
-
-
-async def test_camera_start_streaming_safe_falls_back_when_wheel_lacks_best_effort() -> None:
-    """A wheel without reconnect_on_failure gets the default (destructive) send."""
-    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
-    camera = MagicMock(uid="cam_1")
-    calls: list[dict[str, Any]] = []
-
-    async def async_start_streaming(**kwargs: Any) -> None:
-        calls.append(kwargs)
-        if "reconnect_on_failure" in kwargs:
-            raise TypeError(
-                "NanitCamera.async_start_streaming() got an unexpected "
-                "keyword argument 'reconnect_on_failure'"
-            )
-
-    camera.async_start_streaming = AsyncMock(side_effect=async_start_streaming)
-    entity = NanitCameraEntity(coordinator, camera)
-
-    result = await entity._async_start_streaming_safe(
-        "rtmps://stream-url", reconnect_on_failure=False
-    )
-
-    assert result is True
-    assert calls == [
-        {"rtmps_url": "rtmps://stream-url", "reconnect_on_failure": False},
-        {"rtmps_url": "rtmps://stream-url"},
-    ]
-
-
 async def test_camera_start_streaming_safe_best_effort_passes_flag_through() -> None:
     coordinator = _push_coordinator(_camera_state(sleep_mode=False))
     camera = MagicMock(uid="cam_1")
@@ -1499,6 +1452,33 @@ async def test_camera_start_streaming_safe_best_effort_passes_flag_through() -> 
     camera.async_start_streaming.assert_awaited_once_with(
         rtmps_url="rtmps://stream-url", reconnect_on_failure=False
     )
+
+
+@pytest.mark.parametrize("reconnect_on_failure", [True, False])
+async def test_camera_start_streaming_safe_fails_on_type_error_without_legacy_start(
+    reconnect_on_failure: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A TypeError fails the start: no retry without the URL, no push recorded."""
+    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
+    camera = MagicMock(uid="cam_1")
+    camera.async_start_streaming = AsyncMock(
+        side_effect=TypeError(
+            "NanitCamera.async_start_streaming() got an unexpected keyword argument 'rtmps_url'"
+        )
+    )
+    entity = NanitCameraEntity(coordinator, camera)
+
+    with patch("custom_components.nanit.camera._STREAM_RETRY_DELAY", 0):
+        result = await entity._async_start_streaming_safe(
+            "rtmps://stream-url", reconnect_on_failure=reconnect_on_failure
+        )
+
+    assert result is False
+    assert camera.async_start_streaming.await_count == 3
+    for call in camera.async_start_streaming.await_args_list:
+        assert call.kwargs["rtmps_url"] == "rtmps://stream-url"
+    assert entity._cloud_push_url is None
+    assert "PUT_STREAMING failed after 3 attempts" in caplog.text
 
 
 async def test_camera_start_streaming_safe_does_not_restart_shared_camera() -> None:

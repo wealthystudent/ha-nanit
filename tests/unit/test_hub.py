@@ -4,8 +4,7 @@ import asyncio
 import importlib
 import sys
 from contextlib import suppress
-from datetime import UTC, date, datetime, timedelta
-from types import SimpleNamespace
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -763,16 +762,11 @@ async def test_failed_camera_uid_logs_cloud_status(
     assert "cloud reports connected=False" in caplog.text
 
 
-async def test_failed_camera_logs_unknown_cloud_status_on_legacy_baby(
+async def test_failed_camera_logs_unknown_cloud_status(
     hass: HomeAssistant, mock_nanit_client, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A Baby from an aionanit wheel without camera_connected must not crash setup."""
-    legacy_baby = SimpleNamespace(
-        uid=MOCK_BABY_1.uid,
-        name=MOCK_BABY_1.name,
-        camera_uid=MOCK_BABY_1.camera_uid,
-    )
-    mock_nanit_client.async_get_babies.return_value = [legacy_baby]
+    """A camera Nanit gives no connected status for logs it as unknown."""
+    mock_nanit_client.async_get_babies.return_value = [MOCK_BABY_1]
     mock_nanit_client.camera.side_effect = lambda **kw: _make_mock_camera(kw["uid"], kw["baby_uid"])
 
     entry = _make_entry(hass)
@@ -920,46 +914,6 @@ async def test_setup_camera_failure_keeps_speaker(hass: HomeAssistant, mock_nani
     await hub.async_close()  # stops the failed camera check
 
 
-async def test_get_babies_falls_back_to_raw_parse_on_keyerror(
-    hass: HomeAssistant, mock_nanit_client
-) -> None:
-    """A /babies row without camera_uid breaks aionanit's parser; the raw parse covers it."""
-    mock_nanit_client.async_get_babies.side_effect = KeyError("camera_uid")
-
-    resp = MagicMock()
-    resp.status = 200
-    resp.raise_for_status = MagicMock()
-    resp.json = AsyncMock(
-        return_value={
-            "babies": [
-                {
-                    "uid": "baby_5",
-                    "name": "Den",
-                    "speaker": {"speaker": {"uid": "spk_5"}},
-                }
-            ]
-        }
-    )
-    resp_cm = MagicMock()
-    resp_cm.__aenter__ = AsyncMock(return_value=resp)
-    resp_cm.__aexit__ = AsyncMock(return_value=False)
-    mock_nanit_client.rest_client.base_url = "https://api.example.invalid"
-    mock_nanit_client.rest_client.session.get = MagicMock(return_value=resp_cm)
-
-    entry = _make_entry(hass)
-    hub = NanitHub(hass, MagicMock(), entry)
-
-    sl_patch, coord_patch = _speaker_patches()
-    with sl_patch, coord_patch as coord_cls:
-        coord_cls.return_value = MagicMock(async_setup=AsyncMock())
-        await hub.async_setup()
-
-    assert hub.camera_data == {}
-    assert set(hub.speaker_data) == {"spk_5"}
-    assert hub.babies[0].camera_uid == ""
-    assert hub.babies[0].speaker_uid == "spk_5"
-
-
 async def test_legacy_camera_keyed_speaker_map_translates(
     hass: HomeAssistant, mock_nanit_client
 ) -> None:
@@ -1037,44 +991,6 @@ async def test_setup_babies_without_devices_raises(hass: HomeAssistant, mock_nan
         await hub.async_setup()
 
 
-async def test_raw_parse_skips_malformed_rows(hass: HomeAssistant, mock_nanit_client) -> None:
-    """Rows with bad shapes or hostile uid values are dropped, not fatal."""
-    mock_nanit_client.async_get_babies.side_effect = KeyError("camera_uid")
-
-    resp = MagicMock()
-    resp.status = 200
-    resp.raise_for_status = MagicMock()
-    resp.json = AsyncMock(
-        return_value={
-            "babies": [
-                "not-a-dict",
-                {"name": "no uid"},
-                {"uid": "../../evil", "speaker": {"speaker": {"uid": "spk_ok"}}},
-                {"uid": "baby_8", "name": 42, "speaker": "not-a-dict"},
-                {"uid": "baby_9", "name": "Den", "speaker": {"speaker": {"uid": "bad/uid"}}},
-                {"uid": "baby_10", "name": "Loft", "speaker": {"speaker": {"uid": "spk_10"}}},
-            ]
-        }
-    )
-    resp_cm = MagicMock()
-    resp_cm.__aenter__ = AsyncMock(return_value=resp)
-    resp_cm.__aexit__ = AsyncMock(return_value=False)
-    mock_nanit_client.rest_client.base_url = "https://api.example.invalid"
-    mock_nanit_client.rest_client.session.get = MagicMock(return_value=resp_cm)
-
-    entry = _make_entry(hass)
-    hub = NanitHub(hass, MagicMock(), entry)
-
-    sl_patch, coord_patch = _speaker_patches()
-    with sl_patch, coord_patch as coord_cls:
-        coord_cls.return_value = MagicMock(async_setup=AsyncMock())
-        await hub.async_setup()
-
-    assert {baby.uid for baby in hub.babies} == {"baby_8", "baby_9", "baby_10"}
-    # Only the row with a clean speaker uid produced a speaker
-    assert set(hub.speaker_data) == {"spk_10"}
-
-
 async def test_a_baby_row_without_a_string_uid_never_stops_its_siblings(
     hass: HomeAssistant, mock_nanit_client
 ) -> None:
@@ -1123,23 +1039,11 @@ _ROW_1 = {"uid": "baby_1", "name": "Nursery", "camera_uid": "cam_1"}
 _ROW_2 = {"uid": "baby_2", "name": "Bedroom", "camera_uid": "cam_2"}
 
 
-def _answer_babies(client: MagicMock, body: object, *, fallback: bool) -> None:
-    """Answer the hub's /babies fetch with this body, through the real parse.
-
-    ``fallback`` sends it down the hub's own raw parse instead of the library's.
-    """
+def _answer_babies(client: MagicMock, body: object) -> None:
+    """Answer the hub's /babies fetch with this body, through the real parse."""
     resp = MagicMock(status=200, ok=True)
     resp.raise_for_status = MagicMock()
     resp.json = AsyncMock(return_value=body)
-    if fallback:
-        client.async_get_babies.side_effect = KeyError("camera_uid")
-        client.async_get_babies_result.side_effect = KeyError("camera_uid")
-        resp_cm = MagicMock()
-        resp_cm.__aenter__ = AsyncMock(return_value=resp)
-        resp_cm.__aexit__ = AsyncMock(return_value=False)
-        client.rest_client.base_url = "https://api.example.invalid"
-        client.rest_client.session.get = MagicMock(return_value=resp_cm)
-        return
     session = MagicMock()
     session.get = AsyncMock(return_value=resp)
     rest = NanitRestClient(session)
@@ -1154,9 +1058,7 @@ def _answer_babies(client: MagicMock, body: object, *, fallback: bool) -> None:
     client.async_get_babies_result.side_effect = get_babies_result
 
 
-async def _set_up_twice(
-    hass: HomeAssistant, client: MagicMock, rows: list[object], *, fallback: bool
-) -> set[str]:
+async def _set_up_twice(hass: HomeAssistant, client: MagicMock, rows: list[object]) -> set[str]:
     """Set up with both cameras, then again with these /babies rows; return the cameras left."""
     from homeassistant.helpers import device_registry as dr
 
@@ -1178,7 +1080,7 @@ async def _set_up_twice(
     assert cameras() == {"cam_1", "cam_2"}
     assert await hass.config_entries.async_unload(entry.entry_id)
 
-    _answer_babies(client, {"babies": rows}, fallback=fallback)
+    _answer_babies(client, {"babies": rows})
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
@@ -1188,7 +1090,6 @@ async def _set_up_twice(
     return left
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["library", "fallback"])
 @pytest.mark.parametrize(
     "unreadable",
     [
@@ -1201,30 +1102,28 @@ async def _set_up_twice(
     ids=["null_row", "numeric_uid", "object_camera_uid", "bad_uid", "bad_camera_uid"],
 )
 async def test_an_unreadable_baby_row_keeps_its_registered_device(
-    hass: HomeAssistant, mock_nanit_client, unreadable: object, fallback: bool
+    hass: HomeAssistant, mock_nanit_client, unreadable: object
 ) -> None:
     """A /babies answer with a row it could not read is not the whole account.
 
     The readable baby sets up; the other one's camera stays registered.
     """
-    left = await _set_up_twice(hass, mock_nanit_client, [_ROW_1, unreadable], fallback=fallback)
+    left = await _set_up_twice(hass, mock_nanit_client, [_ROW_1, unreadable])
 
     assert left == {"cam_1", "cam_2"}
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["library", "fallback"])
 async def test_a_complete_babies_answer_without_a_camera_removes_it(
-    hass: HomeAssistant, mock_nanit_client, fallback: bool
+    hass: HomeAssistant, mock_nanit_client
 ) -> None:
     """When every row was read, a camera missing from them is removed as before."""
-    left = await _set_up_twice(hass, mock_nanit_client, [_ROW_1], fallback=fallback)
+    left = await _set_up_twice(hass, mock_nanit_client, [_ROW_1])
 
     assert left == {"cam_1"}
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["library", "fallback"])
 async def test_an_unreadable_baby_row_keeps_its_saved_speaker_pairing(
-    hass: HomeAssistant, mock_nanit_client, fallback: bool
+    hass: HomeAssistant, mock_nanit_client
 ) -> None:
     """A baby whose row could not be read keeps its saved Sound & Light pairing.
 
@@ -1235,7 +1134,7 @@ async def test_an_unreadable_baby_row_keeps_its_saved_speaker_pairing(
 
     stored = {"baby_1": "spk_1", "baby_2": "spk_2"}
     rows = [{**_ROW_1, "speaker": {"speaker": {"uid": "spk_1"}}}, {**_ROW_2, "uid": 12345}]
-    _answer_babies(mock_nanit_client, {"babies": rows}, fallback=fallback)
+    _answer_babies(mock_nanit_client, {"babies": rows})
     mock_nanit_client.camera.side_effect = lambda **kw: _make_mock_camera(kw["uid"], kw["baby_uid"])
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -1262,7 +1161,6 @@ _INCOMPLETE_WARNING = "Part of Nanit's list of babies could not be read"
 _UNREADABLE_ROWS = [_ROW_1, {**_ROW_2, "uid": 12345}]
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["library", "fallback"])
 @pytest.mark.parametrize(
     ("at_setup", "later", "warnings"),
     [
@@ -1279,21 +1177,20 @@ async def test_an_unreadable_baby_row_at_setup_is_warned_about_once(
     at_setup: list[object],
     later: list[object],
     warnings: int,
-    fallback: bool,
 ) -> None:
     """Only the setup read decides removal, so only it warns, and without the row.
 
     Later reads of /babies (the network and failed-camera checks) never warn.
     """
     mock_nanit_client.camera.side_effect = lambda **kw: _make_mock_camera(kw["uid"], kw["baby_uid"])
-    _answer_babies(mock_nanit_client, {"babies": at_setup}, fallback=fallback)
+    _answer_babies(mock_nanit_client, {"babies": at_setup})
     entry = _make_entry(hass)
 
     with caplog.at_level("WARNING", logger="custom_components.nanit.hub"):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         hub = entry.runtime_data.hub
-        _answer_babies(mock_nanit_client, {"babies": later}, fallback=fallback)
+        _answer_babies(mock_nanit_client, {"babies": later})
         for _ in range(3):
             babies = await hub.async_get_babies_tolerant()
             assert len(babies) == (1 if later is _UNREADABLE_ROWS else 2)
@@ -1310,60 +1207,16 @@ async def test_an_unreadable_baby_row_at_setup_is_warned_about_once(
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-@pytest.mark.parametrize("fallback", [False, True], ids=["library", "fallback"])
 @pytest.mark.parametrize("body", [{"babies": None}, {}, []], ids=["null_list", "no_list", "list"])
 async def test_a_babies_answer_of_the_wrong_shape_fails_setup(
-    hass: HomeAssistant, mock_nanit_client, body: object, fallback: bool
+    hass: HomeAssistant, mock_nanit_client, body: object
 ) -> None:
     """An answer without a list of babies is a failed request, not an empty account."""
-    _answer_babies(mock_nanit_client, body, fallback=fallback)
+    _answer_babies(mock_nanit_client, body)
     hub = NanitHub(hass, MagicMock(), _make_entry(hass))
 
     with pytest.raises(NanitConnectionError, match="no babies list"):
         await hub.async_setup()
-
-
-async def test_raw_parse_keeps_the_dates_of_a_valid_baby_beside_a_malformed_one(
-    hass: HomeAssistant, mock_nanit_client
-) -> None:
-    """One bad row sends /babies down the raw parse; the good rows keep every field."""
-    mock_nanit_client.async_get_babies.side_effect = KeyError("uid")
-
-    resp = MagicMock()
-    resp.status = 200
-    resp.raise_for_status = MagicMock()
-    resp.json = AsyncMock(
-        return_value={
-            "babies": [
-                {"name": "no uid", "birthdate": "2024-01-01"},
-                {
-                    "uid": "baby_11",
-                    "name": "Loft",
-                    "camera_uid": "cam_11",
-                    "birthdate": "2025-06-01",
-                    "created_at": "2025-06-02T08:00:00+00:00",
-                    "speaker": {"speaker": {"uid": "spk_11"}},
-                },
-            ]
-        }
-    )
-    resp_cm = MagicMock()
-    resp_cm.__aenter__ = AsyncMock(return_value=resp)
-    resp_cm.__aexit__ = AsyncMock(return_value=False)
-    mock_nanit_client.rest_client.base_url = "https://api.example.invalid"
-    mock_nanit_client.rest_client.session.get = MagicMock(return_value=resp_cm)
-    hub = NanitHub(hass, MagicMock(), _make_entry(hass))
-
-    (baby,) = await hub.async_get_babies_tolerant()
-
-    assert baby == Baby(
-        uid="baby_11",
-        name="Loft",
-        camera_uid="cam_11",
-        speaker_uid="spk_11",
-        birth_date=date(2025, 6, 1),
-        created_at=datetime(2025, 6, 2, 8, tzinfo=UTC).timestamp(),
-    )
 
 
 async def test_via_device_cleared_when_camera_fails(hass: HomeAssistant, mock_nanit_client) -> None:
@@ -2202,3 +2055,23 @@ async def test_unnamed_unpaired_speaker_failure_logs_a_real_name(
         await hub.async_setup()
 
     assert "Sound & Light Machine for Sound & Light spk_9abc failed" in caplog.text
+
+
+async def test_setup_without_a_speaker_fetches_babies_once(
+    hass: HomeAssistant, mock_nanit_client
+) -> None:
+    """An account with no Sound & Light Machine makes no second /babies request."""
+    mock_nanit_client.async_get_babies.return_value = [MOCK_BABY_1]
+    mock_nanit_client.camera.side_effect = lambda **kw: _make_mock_camera(kw["uid"], kw["baby_uid"])
+    hub = NanitHub(hass, MagicMock(), _make_entry(hass))
+    with (
+        patch("custom_components.nanit.hub.NanitPushCoordinator") as push_cls,
+        patch("custom_components.nanit.hub.NanitCloudCoordinator") as cloud_cls,
+        patch("custom_components.nanit.hub.NanitNetworkCoordinator") as net_cls,
+    ):
+        push_cls.return_value = MagicMock(async_setup=AsyncMock())
+        cloud_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
+        net_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
+        await hub.async_setup()
+    assert hub.speaker_uid_map == {}
+    mock_nanit_client.rest_client.session.get.assert_not_called()

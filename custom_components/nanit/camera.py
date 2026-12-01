@@ -266,7 +266,6 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._session_providers: list[Any] = []
         self._push_stopped_at = float("-inf")
         self._local_push_stopped_at = float("-inf")
-        self._warned_stop_unsupported = False
         # Stills from the live stream when the cloud snapshot fails: always
         # from a stream already running, and with this option on, also by
         # starting one.
@@ -1084,36 +1083,12 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def _async_send_put_streaming(
         self, rtmps_url: str | None, reconnect_on_failure: bool
     ) -> object:
-        """Send one PUT_STREAMING, degrading gracefully on older aionanit wheels.
-
-        Returns what the client returned, the camera's status on current
-        aionanit.
-        """
-        if not reconnect_on_failure:
-            try:
-                return await self._camera.async_start_streaming(
-                    rtmps_url=rtmps_url, reconnect_on_failure=False
-                )
-            except TypeError as err:
-                if "reconnect_on_failure" not in str(err):
-                    raise
-                _LOGGER.debug(
-                    "Nanit client does not support best-effort PUT_STREAMING; "
-                    "falling back to default send for camera %s",
-                    self._camera.uid,
-                )
-        try:
+        """Send one PUT_STREAMING; returns the camera's status."""
+        if reconnect_on_failure:
             return await self._camera.async_start_streaming(rtmps_url=rtmps_url)
-        except TypeError as err:
-            if "rtmps_url" not in str(err):
-                raise
-            _LOGGER.debug(
-                "Nanit client does not support explicit RTMPS URL reuse; "
-                "falling back to legacy stream start for camera %s",
-                self._camera.uid,
-            )
-            await self._camera.async_start_streaming()
-            return None
+        return await self._camera.async_start_streaming(
+            rtmps_url=rtmps_url, reconnect_on_failure=False
+        )
 
     @callback
     def _record_push(self, url: str, status: object, *, local: bool) -> None:
@@ -1179,18 +1154,6 @@ class NanitCameraEntity(NanitEntity, Camera):
         except (TimeoutError, NanitRequestTimeout):
             _LOGGER.debug("Timed out stopping a push for camera %s", self._camera.uid)
             return False, connected
-        except TypeError as err:
-            if "rtmps_url" not in str(err):
-                _LOGGER.debug("Could not stop a push for camera %s: TypeError", self._camera.uid)
-                return False, False
-            if not self._warned_stop_unsupported:
-                self._warned_stop_unsupported = True
-                _LOGGER.warning(
-                    "The installed aionanit can't stop a stream by URL, so camera %s may "
-                    "stay on the cloud stream after a fallback. Reinstall the integration",
-                    self._camera.uid,
-                )
-            return False, False
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
                 "Could not stop a push for camera %s: %s", self._camera.uid, type(err).__name__

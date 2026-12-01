@@ -141,10 +141,8 @@ def no_errors_logged(
 
 # Requests production makes today that the real API refuses, to be fixed on
 # their own. Exact, so a fix fails here until its line goes, and a new gap
-# fails too. hub._discover_speaker_uids fetches /babies without
-# NANIT_API_HEADERS (its 400 is logged at debug), once at setup; it is the
-# fallback for when no /babies row names a speaker.
-KNOWN_REFUSED = ["GET /babies without nanit-api-version"]
+# fails too.
+KNOWN_REFUSED: list[str] = []
 
 
 @pytest.fixture

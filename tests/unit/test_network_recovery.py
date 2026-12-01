@@ -101,11 +101,11 @@ async def test_recovery_check_handles_null_baby_name(
         assert mock_reload.await_count == 1
 
 
-async def test_recovery_check_tolerates_legacy_baby_without_connected_field(
+async def test_recovery_check_skips_a_camera_with_unknown_status(
     hass: HomeAssistant, mock_nanit_client: MagicMock
 ) -> None:
-    """A Baby from an aionanit wheel without camera_connected must not crash the check."""
-    baby = SimpleNamespace(uid="baby_1", name="Nursery", camera_uid="cam_1", network=None)
+    """A camera Nanit gives no connected status for is not reloaded."""
+    baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     entry = _make_entry(hass)
     hub = _make_hub(hass, entry, {"cam_1"})
 

@@ -356,8 +356,7 @@ class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):
         """Fetch network info from the Nanit API."""
         try:
             # The hub's tolerant fetch parses camera-less baby rows (mixed
-            # accounts), including on published aionanit wheels whose strict
-            # parser raises KeyError on them.
+            # accounts).
             babies = await _async_fetch_with_retries(self, self._hub.async_get_babies_tolerant)
         except NanitAuthError as err:
             raise ConfigEntryAuthFailed(

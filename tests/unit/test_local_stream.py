@@ -2312,22 +2312,6 @@ async def test_sleep_forgets_our_push(hass: HomeAssistant) -> None:
     assert entity._local_push_url is None
 
 
-async def test_old_client_without_stop_by_url_warns_once(
-    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
-) -> None:
-    local = _local_entry(hass, _entry(hass)).camera("cam_1")
-    entity, camera = _entity(hass, local)
-
-    async def old_stop() -> None:
-        return None
-
-    camera.async_stop_streaming = old_stop
-    assert await entity._async_stop_push("rtmps://cloud/url") is False
-    assert await entity._async_stop_push("rtmps://cloud/url") is False
-    assert caplog.text.count("can't stop a stream by URL") == 1
-    assert "rtmps://" not in caplog.text
-
-
 async def test_accepted_local_start_forgets_a_cloud_push_whose_stop_failed(
     hass: HomeAssistant, source_ip: Any
 ) -> None:

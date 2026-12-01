@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import dataclasses
 import logging
 import re
 from collections.abc import Callable, Coroutine
@@ -78,10 +77,6 @@ _FAILED_CAMERA_CHECK_INTERVAL = timedelta(minutes=5)
 # transports are launched (connects continue in the background), so this
 # is a safety net rather than an expected wait.
 _SPEAKER_SETUP_TIMEOUT: float = 60.0
-
-# Timeout for the raw /babies fetches (matches aionanit's own request
-# timeout; without it the shared HA session's 5 minute default applies).
-_RAW_FETCH_TIMEOUT = aiohttp.ClientTimeout(total=15)
 # Pairing status of a speaker no baby is paired with (the app's
 # AVAILABLE_FOR_COUPLING).
 _UNPAIRED_STATUS = "available"
@@ -335,8 +330,7 @@ class NanitHub:
         owners: list[tuple[str, Baby]] = []
         for baby in babies:
             if baby.camera_uid:
-                # getattr: Baby objects from older aionanit wheels lack the field.
-                offline = getattr(baby, "camera_connected", None) is False
+                offline = baby.camera_connected is False
                 tasks.append(
                     asyncio.wait_for(
                         self._setup_camera(baby),
@@ -408,8 +402,7 @@ class NanitHub:
                 raise result
             if kind == "camera":
                 if isinstance(result, NanitConnectionError | NanitCameraUnavailable | TimeoutError):
-                    # getattr: published aionanit 1.8.7 wheels predate camera_connected.
-                    cloud_connected = getattr(baby, "camera_connected", None)
+                    cloud_connected = baby.camera_connected
                     cloud_status = (
                         "cloud reports connected=True (transient failure?)"
                         if cloud_connected is True
@@ -534,7 +527,7 @@ class NanitHub:
         """Reload the entry if Nanit reports a camera that failed setup online.
 
         camera_connected is the Nanit cloud's own "connected" field, so no
-        extra probe is needed (getattr: older aionanit wheels lack the field).
+        extra probe is needed.
         """
         failed = self._failed_camera_uids
         if not failed:
@@ -549,7 +542,7 @@ class NanitHub:
             for b in babies
             if b.camera_uid in failed
             and b.camera_uid not in attempted
-            and getattr(b, "camera_connected", None) is True
+            and b.camera_connected is True
         ]
         if not recovered:
             return
@@ -564,26 +557,15 @@ class NanitHub:
     async def async_get_babies_tolerant(self) -> list[Baby]:
         """Fetch babies, tolerating rows without a camera.
 
-        aionanit's parser now defaults camera_uid to "" on camera-less
-        rows, but published wheels up to 1.10.0 raise KeyError on them.
-        Keep the raw-parse fallback until the fixed library release is
-        the required minimum (camera_uid "" means "no camera" throughout
-        the hub). Also used by NanitNetworkCoordinator so its polling
-        survives mixed accounts on old wheels.
+        aionanit gives a camera-less row camera_uid "" (which means "no
+        camera" throughout the hub) and skips malformed rows. Also used by
+        NanitNetworkCoordinator so its polling survives mixed accounts.
         """
         return list((await self._async_get_babies_fetch()).babies)
 
     async def _async_get_babies_fetch(self) -> BabiesFetch:
         """Fetch babies as ``async_get_babies_tolerant`` does, with the rows skipped."""
-        try:
-            fetch = await self._client.async_get_babies_result()
-        except KeyError:
-            _LOGGER.debug(
-                "aionanit could not parse /babies (baby without camera?); "
-                "falling back to raw parse",
-                exc_info=True,
-            )
-            return await self._async_get_babies_raw()
+        fetch = await self._client.async_get_babies_result()
         # The library takes any non-empty uid. Checked like the speaker uids,
         # and a skipped row counts as dropped.
         babies = tuple(
@@ -596,63 +578,12 @@ class NanitHub:
         _LOGGER.debug("Skipping /babies rows without a usable uid or camera uid")
         return BabiesFetch(babies=babies, dropped=fetch.dropped + len(fetch.babies) - len(babies))
 
-    async def _async_get_babies_raw(self) -> BabiesFetch:
-        """Parse /babies directly, allowing camera-less babies.
-
-        Defensive on shape and content: uids are validated before they can
-        reach registry identifiers, storage keys, or URLs, and a malformed
-        row is skipped rather than failing the whole scan. Transport-level
-        failures surface as NanitConnectionError so setup retries.
-        """
-        from aionanit.rest import NANIT_API_HEADERS, _parse_baby
-
-        tm = self._client.token_manager
-        if tm is None:
-            raise NanitAuthError("Not authenticated — call async_login first")
-        access_token = await tm.async_get_access_token()
-        rest = self._client.rest_client
-        try:
-            async with rest.session.get(
-                f"{rest.base_url}/babies",
-                headers={**NANIT_API_HEADERS, "Authorization": access_token},
-                timeout=_RAW_FETCH_TIMEOUT,
-            ) as resp:
-                if resp.status == 401:
-                    raise NanitAuthError("Access token invalid")
-                resp.raise_for_status()
-                body = await resp.json()
-        except (TimeoutError, aiohttp.ClientError) as err:
-            raise NanitConnectionError(str(err)) from err
-
-        rows = body.get("babies") if isinstance(body, dict) else None
-        if not isinstance(rows, list):
-            raise NanitConnectionError("Invalid babies response: no babies list")
-        babies: list[Baby] = []
-        for baby in rows:
-            if not isinstance(baby, dict):
-                continue
-            uid = _clean_uid(baby.get("uid"))
-            if uid is None:
-                _LOGGER.debug("Skipping /babies row without a usable uid")
-                continue
-            # The library's own parse, so the row keeps every field it does,
-            # with the device uids then checked like the baby's.
-            parsed = _parse_baby({**baby, "uid": uid})
-            if parsed is None:
-                continue
-            if parsed.camera_uid and _clean_uid(parsed.camera_uid) is None:
-                _LOGGER.debug("Skipping /babies row without a usable camera uid")
-                continue
-            babies.append(dataclasses.replace(parsed, speaker_uid=_clean_uid(parsed.speaker_uid)))
-        return BabiesFetch(babies=tuple(babies), dropped=len(rows) - len(babies))
-
     async def _async_resolve_speaker_uids(self, babies: list[Baby]) -> dict[str, str]:
         """Resolve each baby's speaker uid, keyed by baby uid.
 
-        Sources, in order: the live /babies response (authoritative), the
+        Sources, in order: the live /babies response (authoritative), then the
         map persisted from an earlier run (also accepts the legacy
-        camera_uid-keyed shape), then the raw /babies API as final fallback
-        for an installed aionanit that predates the speaker_uid field.
+        camera_uid-keyed shape).
 
         Side effects: records the live speaker uids (for the device
         removal hook) and every known camera→speaker pairing including
@@ -663,7 +594,7 @@ class NanitHub:
         self._live_speaker_uids = set()
         self._camera_speaker_pairs = {}
         for baby in babies:
-            uid = _clean_uid(getattr(baby, "speaker_uid", None))
+            uid = _clean_uid(baby.speaker_uid)
             if uid:
                 speaker_uid_map[baby.uid] = uid
                 self._live_speaker_uids.add(uid)
@@ -700,14 +631,6 @@ class NanitHub:
                     # the account: unusable for setup, still needed by the
                     # identity migration to rename the old registry rows.
                     self._camera_speaker_pairs.setdefault(key, uid)
-
-        if not speaker_uid_map:
-            try:
-                speaker_uid_map = await self._discover_speaker_uids()
-            except Exception:
-                _LOGGER.debug("Speaker UID discovery from raw API failed", exc_info=True)
-            else:
-                self._live_speaker_uids |= set(speaker_uid_map.values())
 
         return speaker_uid_map
 
@@ -1036,38 +959,3 @@ class NanitHub:
                 await tm.async_wait_for_refresh()
             self._unsubscribe_tokens()
             self._unsubscribe_tokens = None
-
-    async def _discover_speaker_uids(self) -> dict[str, str]:
-        """Fetch speaker UIDs from the raw /babies API response, keyed by baby uid.
-
-        Fallback for when the installed aionanit package's Baby dataclass
-        does not yet include the speaker_uid field.
-        """
-        tm = self._client.token_manager
-        if tm is None:
-            return {}
-        access_token = await tm.async_get_access_token()
-        rest = self._client.rest_client
-        async with rest.session.get(
-            f"{rest.base_url}/babies",
-            headers={"Authorization": access_token},
-            timeout=_RAW_FETCH_TIMEOUT,
-        ) as resp:
-            resp.raise_for_status()
-            body = await resp.json()
-
-        result: dict[str, str] = {}
-        rows = body.get("babies", []) if isinstance(body, dict) else []
-        for baby in rows if isinstance(rows, list) else []:
-            if not isinstance(baby, dict):
-                continue
-            baby_uid = _clean_uid(baby.get("uid"))
-            speaker_data = baby.get("speaker")
-            speaker_obj = speaker_data.get("speaker") if isinstance(speaker_data, dict) else None
-            speaker_uid = (
-                _clean_uid(speaker_obj.get("uid")) if isinstance(speaker_obj, dict) else None
-            )
-            if baby_uid and speaker_uid:
-                result[baby_uid] = speaker_uid
-                _LOGGER.debug("Discovered speaker UID %s for baby %s", speaker_uid, baby_uid)
-        return result

@@ -40,7 +40,7 @@ from .const import (
     unloaded_marker,
 )
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
-from .device_links import async_get_device
+from .device_links import async_get_device, async_remove_device
 from .frontend import async_register_card
 from .hub import CameraData, NanitHub, SpeakerData, _clean_uid
 from .local_stream import LocalStreamEntry, async_setup_local_stream, async_unload_local_stream
@@ -511,11 +511,7 @@ def _async_remove_stale_devices(
                 "Removing stale device %s (no longer on account)",
                 device.name,
             )
-            # Detach from this entry only; HA deletes the device when the
-            # last config entry releases it, so a device shared with a
-            # second Nanit account (hardware moved between accounts) is
-            # never yanked out from under the other entry.
-            device_reg.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+            async_remove_device(device_reg, device.id, entry.entry_id)
 
 
 async def async_remove_config_entry_device(

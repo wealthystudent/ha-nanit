@@ -49,6 +49,8 @@ EXPECTED_LOGGERS = (
 )
 CAMERA = "camera.nursery"
 CAMERA_STREAM_LOGGER = f"homeassistant.components.stream.stream.{CAMERA}"
+RENAMED_CAMERA = "camera.nursery_renamed"
+RENAMED_CAMERA_STREAM_LOGGER = f"homeassistant.components.stream.stream.{RENAMED_CAMERA}"
 
 
 def _filters_on(name: str) -> list[StreamTokenFilter]:
@@ -60,7 +62,7 @@ def _clean_loggers():
     """Loggers outlive each test's hass, so start and end every test without the filter."""
 
     def strip() -> None:
-        for name in (*EXPECTED_LOGGERS, CAMERA_STREAM_LOGGER):
+        for name in (*EXPECTED_LOGGERS, CAMERA_STREAM_LOGGER, RENAMED_CAMERA_STREAM_LOGGER):
             for f in _filters_on(name):
                 logging.getLogger(name).removeFilter(f)
 
@@ -303,6 +305,27 @@ async def test_camera_entity_keeps_filtering_its_stream_logger_after_removal(
     # A reload adds the same entity_id again.
     with patch.object(CoordinatorEntity, "async_added_to_hass", AsyncMock()):
         await entity.async_added_to_hass()
+    assert len(_filters_on(CAMERA_STREAM_LOGGER)) == 1
+
+
+async def test_camera_entity_filters_its_new_stream_logger_when_renamed_in_place(
+    hass: HomeAssistant,
+) -> None:
+    """HA 2026.11 and later rename in place, without adding the entity again."""
+    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
+    entity = NanitCameraEntity(coordinator, MagicMock(uid="cam_1"))
+    entity.hass = hass
+    entity.entity_id = CAMERA
+    with patch.object(CoordinatorEntity, "async_added_to_hass", AsyncMock()):
+        await entity.async_added_to_hass()
+
+    # Core sets the new entity_id before it calls the hook.
+    entity.entity_id = RENAMED_CAMERA
+    entity.async_entity_id_changed(CAMERA)
+    entity.async_entity_id_changed(CAMERA)
+
+    assert len(_filters_on(RENAMED_CAMERA_STREAM_LOGGER)) == 1
+    # A stream started before the rename still logs under the old id.
     assert len(_filters_on(CAMERA_STREAM_LOGGER)) == 1
 
 

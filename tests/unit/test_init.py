@@ -329,12 +329,13 @@ async def test_stale_device_removed_when_camera_no_longer_on_account(
             "homeassistant.helpers.device_registry.async_entries_for_config_entry",
             return_value=[stale_device],
         ),
+        # test_device_links covers the HA before 2026.8 path.
+        patch("custom_components.nanit.device_links.HAS_DEVICE_ID_LINKS", True),
     ):
         assert await async_setup_entry(hass, entry)
 
-    mock_device_registry.async_update_device.assert_called_once_with(
-        "device_stale", remove_config_entry_id=entry.entry_id
-    )
+    mock_device_registry.async_remove_device.assert_called_once_with("device_stale")
+    mock_device_registry.async_update_device.assert_not_called()
 
 
 async def test_active_device_not_removed(

@@ -1020,6 +1020,24 @@ async def test_half_open_range_and_boundaries(
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def test_a_renamed_calendar_still_answers(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    """HA before 2027.11 renames by removing the entity and adding it back."""
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    fake.add(_log("in_range", "diaper_change", RANGE_START + timedelta(hours=1)))
+    entry, calendar = await _one_calendar(hass, client, fake)
+
+    er.async_get(hass).async_update_entity(calendar.entity_id, new_entity_id="calendar.renamed")
+    await hass.async_block_till_done()
+
+    assert calendar.entity_id == "calendar.renamed"
+    events = await _events(hass, calendar, RANGE_START, RANGE_END)
+    assert len(events) == 1
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 async def test_reaches_back_24_hours_in_whole_seconds(
     hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
 ) -> None:

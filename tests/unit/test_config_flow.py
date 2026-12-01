@@ -7,8 +7,10 @@ from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     CONF_ACCESS_TOKEN,
     CONF_EMAIL,
@@ -53,6 +55,7 @@ from .conftest import (
     MOCK_MFA_TOKEN,
     MOCK_PASSWORD,
     MOCK_REFRESH_TOKEN,
+    mock_entry_data_v2,
 )
 
 pytestmark = [
@@ -1305,6 +1308,47 @@ async def test_reauth_entry_without_stored_email_succeeds_and_adopts(
     assert result.get("reason") == "reauth_successful"
     assert entry.data[CONF_EMAIL] == MOCK_EMAIL
     assert entry.data[CONF_ACCESS_TOKEN] == MOCK_ACCESS_TOKEN
+
+
+async def test_reauth_of_loaded_entry_reloads_once_without_report(
+    hass: HomeAssistant,
+    mock_nanit_client,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """HA reports async_update_reload_and_abort on an entry with an update listener."""
+    hass = await _resolve_hass(hass)
+    entry = MockConfigEntry(
+        domain=DOMAIN, data=mock_entry_data_v2(), version=2, minor_version=3, unique_id=MOCK_EMAIL
+    )
+    entry.add_to_hass(hass)
+    with patch.object(
+        hass.config_entries, "async_forward_entry_setups", AsyncMock(return_value=True)
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.update_listeners
+
+    with (
+        patch("custom_components.nanit.config_flow.NanitClient") as client_cls,
+        patch.object(hass.config_entries, "async_reload", AsyncMock(return_value=True)) as reload,
+    ):
+        client_cls.return_value.async_login = AsyncMock(
+            return_value={"access_token": "new_access", "refresh_token": "new_refresh"}
+        )
+        result = await entry.start_reauth_flow(hass)
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"], {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD}
+        )
+        await hass.async_block_till_done()
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "reauth_successful"
+    assert entry.data[CONF_ACCESS_TOKEN] == "new_access"
+    # The update listener ignores a data change, so this is the only reload.
+    reload.assert_awaited_once_with(entry.entry_id)
+    assert "has an update listener and should use it for scheduling a reload" not in caplog.text
+    assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 async def test_options_flow_preserves_unrelated_options(hass: HomeAssistant) -> None:

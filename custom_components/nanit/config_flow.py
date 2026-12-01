@@ -380,7 +380,12 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
         # by anything (reauth always prompts), so it was pure liability.
         new_data.pop(CONF_PASSWORD, None)
         new_data.pop(CONF_STORE_CREDENTIALS, None)
-        return self.async_update_reload_and_abort(reauth_entry, data=new_data)
+        # The update listener only reloads on an options change, so the
+        # reload is scheduled here. HA reports async_update_reload_and_abort
+        # on an entry that has an update listener.
+        result = self.async_update_and_abort(reauth_entry, data=new_data)
+        self.hass.config_entries.async_schedule_reload(reauth_entry.entry_id)
+        return result
 
     # ------------------------------------------------------------------
     # Options flow

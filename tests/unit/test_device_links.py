@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import pytest
 from homeassistant.const import MAJOR_VERSION, MINOR_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -47,3 +48,29 @@ async def test_legacy_lookup_finds_own_device_and_ignores_other_entries(
 
 def test_detects_device_id_links_by_version() -> None:
     assert ((MAJOR_VERSION, MINOR_VERSION) >= (2026, 8)) == device_links.HAS_DEVICE_ID_LINKS
+
+
+async def test_removes_device_without_the_deprecated_detach(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    ours, _ = _entries(hass)
+    dev_reg = dr.async_get(hass)
+    device = dev_reg.async_get_or_create(config_entry_id=ours.entry_id, identifiers={(DOMAIN, "a")})
+
+    device_links.async_remove_device(dev_reg, device.id, ours.entry_id)
+
+    assert dev_reg.async_get(device.id) is None
+    # remove_config_entry_id is reported from HA 2026.9 and stops working in 2027.8.
+    assert "remove_config_entry_id" not in caplog.text
+
+
+def test_legacy_removal_only_detaches_this_entry() -> None:
+    dev_reg = MagicMock()
+
+    with patch.object(device_links, "HAS_DEVICE_ID_LINKS", False):
+        device_links.async_remove_device(dev_reg, "device_a", "entry_1")
+
+    dev_reg.async_update_device.assert_called_once_with(
+        "device_a", remove_config_entry_id="entry_1"
+    )
+    dev_reg.async_remove_device.assert_not_called()

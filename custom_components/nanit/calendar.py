@@ -553,6 +553,11 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
         """
         return None
 
+    async def async_added_to_hass(self) -> None:
+        """Answer again after a rename, which removes the entity and adds it back."""
+        await super().async_added_to_hass()
+        self._removed = False
+
     async def async_will_remove_from_hass(self) -> None:
         """Drop everything kept in memory and stop fetches still running."""
         self._removed = True

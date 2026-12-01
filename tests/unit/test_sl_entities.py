@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1110,6 +1111,32 @@ async def test_sl_entity_device_info_links_camera_by_registry_id(
     speaker = dev_reg.async_get_or_create(config_entry_id=entry.entry_id, **info)
     assert speaker.via_device_id == camera.id
     assert "deprecated" not in caplog.text
+
+
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="via_device_id needs HA 2026.8 or later")
+async def test_sl_entity_device_info_passes_the_link_when_built(hass: HomeAssistant) -> None:
+    """HA 2026.12 reports a dict-style write to DeviceInfo, a dataclass since 2026.11."""
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    camera = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, "cam_1")}
+    )
+    coordinator = _sl_coordinator(SoundLightFullState())
+    coordinator.config_entry = entry
+    entity = NanitSoundLightLight(coordinator)
+    entity.hass = hass
+
+    # Read-only, so a write after building fails as it will once HA drops
+    # the dict compatibility.
+    with patch(
+        "custom_components.nanit.entity.DeviceInfo",
+        lambda **kwargs: MappingProxyType(kwargs),
+    ):
+        info = entity.device_info
+
+    assert info["via_device_id"] == camera.id
+    assert info["identifiers"] == {(DOMAIN, "speaker_1")}
+    assert info["model"] == "Sound & Light Machine"
 
 
 @pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="device id links, HA 2026.8+")

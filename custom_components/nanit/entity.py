@@ -111,15 +111,24 @@ class NanitSoundLightEntity(CoordinatorEntity[NanitSoundLightCoordinator]):
         # via_device_id must name a registered device, or HA refuses the
         # entity. async_setup_entry registers every camera device before the
         # platforms run, so the lookup only misses if the camera is gone.
-        if self.hass is not None:
-            camera_device = async_get_device(
-                dr.async_get(self.hass),
-                (DOMAIN, camera_uid),
-                self.coordinator.config_entry.entry_id,
-            )
-            if camera_device is not None:
-                info["via_device_id"] = camera_device.id
-        return info
+        if self.hass is None:
+            return info
+        camera_device = async_get_device(
+            dr.async_get(self.hass),
+            (DOMAIN, camera_uid),
+            self.coordinator.config_entry.entry_id,
+        )
+        if camera_device is None:
+            return info
+        # DeviceInfo is a dataclass from HA 2026.11 on, and writing to it like
+        # a dict is deprecated, so the link is passed when it is built.
+        return DeviceInfo(
+            identifiers={(DOMAIN, speaker_uid)},
+            name=name,
+            manufacturer="Nanit",
+            model="Sound & Light Machine",
+            via_device_id=camera_device.id,
+        )
 
     @property
     def available(self) -> bool:

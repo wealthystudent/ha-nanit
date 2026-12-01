@@ -429,10 +429,11 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Mask the access token in this camera's stream log lines."""
         await super().async_added_to_hass()
         # Home Assistant logs each camera's stream under its own logger, keyed
-        # by entity_id, and a rename re-runs this with the new id.
+        # by entity_id. HA before 2026.11 renames by removing the entity and
+        # adding it back, which re-runs this with the new id.
         async_attach_to_camera_stream(self.entity_id)
-        # A rename removes the entity and adds the same object back, and the
-        # removal detached it from the receiver.
+        # A rename that removes the entity and adds the same object back
+        # detached it from the receiver.
         self._removed = False
         self._attach_local()
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
@@ -445,6 +446,16 @@ class NanitCameraEntity(NanitEntity, Camera):
         local = self._local
         if local is not None and local.channel.publishing and not local.channel.consumer_count:
             self._arm_local_idle_stop()
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Mask the token under the new entity_id's stream logger too.
+
+        HA 2026.11 and later rename in place and call this instead of
+        removing the entity and adding it back. The old logger keeps the
+        filter: a stream started before the rename still logs under it.
+        """
+        async_attach_to_camera_stream(self.entity_id)
 
     async def async_will_remove_from_hass(self) -> None:
         """Tear down stream bookkeeping so nothing outlives the entity.
@@ -523,8 +534,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         if derived and results[-1][1]:
             self._derived_stop_attempts += 1
         if any(stopped):
-            # A rename adds this object back at once, and a viewer then can
-            # land in the wind-down.
+            # Before HA 2026.11 a rename adds this object back at once, and a
+            # viewer then can land in the wind-down.
             self._push_stopped_at = time.monotonic()
         if local_url is not None and stopped[-1]:
             self._local_push_stopped_at = self._push_stopped_at

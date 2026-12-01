@@ -173,7 +173,11 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
             elapsed = time.monotonic() - self._command_ts
             pb = self.coordinator.data.playback
             if elapsed < _COMMAND_GRACE_PERIOD:
-                if pb.playing == self._command_playing:
+                confirmed = pb.playing == self._command_playing
+                if confirmed and self._command_playing and self._command_track is not None:
+                    # Still playing the previous track is a stale echo too.
+                    confirmed = pb.current_track == self._command_track
+                if confirmed:
                     # Push confirms the command — clear grace.
                     self._command_playing = None
                     self._command_track = None

@@ -418,6 +418,59 @@ async def test_media_player_select_source_calls_start_playback_with_track() -> N
     camera.async_start_playback.assert_awaited_once_with(track="Birds.wav")
 
 
+async def test_media_player_select_source_ignores_stale_echo_of_previous_track() -> None:
+    """A playing echo of the old track must not end the optimistic track."""
+    coordinator = _push_coordinator(
+        _camera_state(playback=PlaybackState(playing=True, current_track="Waves.wav"))
+    )
+    camera = MagicMock(uid="cam_1")
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    mid_await: list[tuple[MediaPlayerState | None, str | None]] = []
+
+    async def start_playback(track: str) -> None:
+        # A stale reply still playing Waves lands while the PUT is in flight.
+        coordinator.data = _camera_state(
+            playback=PlaybackState(playing=True, current_track="Waves.wav")
+        )
+        entity._handle_coordinator_update()
+        mid_await.append((entity.state, entity.source))
+        # aionanit pushes its optimistic update before the call returns.
+        coordinator.data = _camera_state(playback=PlaybackState(playing=True, current_track=track))
+        entity._handle_coordinator_update()
+
+    camera.async_start_playback = AsyncMock(side_effect=start_playback)
+
+    with patch("custom_components.nanit.media_player.time.monotonic", return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+
+    assert mid_await == [(MediaPlayerState.PLAYING, "Birds.wav")]
+    assert entity._command_track is None
+    assert entity.source == "Birds.wav"
+
+
+async def test_media_player_stop_after_select_source_confirms_without_track() -> None:
+    """A stop is confirmed by playing=False whatever track the camera reports."""
+    coordinator = _push_coordinator(
+        _camera_state(playback=PlaybackState(playing=True, current_track="Waves.wav"))
+    )
+    camera = MagicMock(uid="cam_1")
+    camera.async_start_playback = AsyncMock()
+    camera.async_stop_playback = AsyncMock()
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+
+    with patch("custom_components.nanit.media_player.time.monotonic", return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+        await entity.async_media_stop()
+
+        coordinator.data = _camera_state(playback=PlaybackState(playing=False, current_track=None))
+        entity._handle_coordinator_update()
+
+    assert entity._command_playing is None
+    assert entity._command_track is None
+
+
 async def test_media_player_set_volume_level_calls_set_settings_with_volume() -> None:
     coordinator = _push_coordinator(_camera_state())
     camera = MagicMock(uid="cam_1")
@@ -989,12 +1042,17 @@ async def test_camera_reset_stream_times_out_hung_worker_and_releases_cache(
     never_finishes = asyncio.Event()
     stream = MagicMock()
     stream.stop = AsyncMock(side_effect=never_finishes.wait)
+    stream._stop = AsyncMock()
     cast(Any, entity).stream = stream
     entity._stream_source_started_at = 100.0
 
-    with patch("custom_components.nanit.camera._STREAM_STOP_TIMEOUT", 0.01):
-        await asyncio.wait_for(entity._async_invalidate_stream("test timeout"), timeout=0.1)
+    # A zero timeout expires on the next loop pass, so the hung stop is cut
+    # without depending on wall clock time. The outer bound only fails a hang.
+    with patch("custom_components.nanit.camera._STREAM_STOP_TIMEOUT", 0):
+        await asyncio.wait_for(entity._async_invalidate_stream("test timeout"), timeout=10)
 
+    stream.stop.assert_awaited_once()
+    stream._stop.assert_not_awaited()
     assert entity.stream is None
     assert entity._stream_source_started_at == 0.0
 

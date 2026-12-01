@@ -132,13 +132,52 @@ def _speaker_entities(hass: HomeAssistant, entry: MockConfigEntry, device_id: st
     return er.async_entries_for_device(er.async_get(hass), device_id)
 
 
+def _log_text(caplog: pytest.LogCaptureFixture) -> str:
+    """Return the captured log without asyncio's warnings.
+
+    asyncio's slow callback warning names the running task, and with it this
+    file, test_via_device_e2e.py, so a slow run would match "via_device".
+    asyncio errors, such as a task exception that was never retrieved, stay.
+    """
+    fmt = logging.Formatter()
+    return "\n".join(
+        fmt.format(r) for r in caplog.records if r.name != "asyncio" or r.levelno >= logging.ERROR
+    )
+
+
 def _assert_clean_log(caplog: pytest.LogCaptureFixture) -> None:
-    text = caplog.text
+    text = _log_text(caplog)
     assert DEPRECATION not in text, text
     assert "DeviceInfoError" not in text, text
     assert "via_device" not in text, text
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert not errors, [r.getMessage() for r in errors]
+
+
+def test_clean_log_ignores_asyncio_slow_callback_naming_this_file(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    logging.getLogger("asyncio").warning(
+        "Executing <Task coro=<test_x() running at %s:1>> took 0.150 seconds", __file__
+    )
+    _assert_clean_log(caplog)
+
+    logging.getLogger("homeassistant.helpers.device_registry").warning("bad via_device")
+    with pytest.raises(AssertionError):
+        _assert_clean_log(caplog)
+
+
+def test_log_text_keeps_asyncio_errors(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    try:
+        raise RuntimeError("DeviceInfoError: bad via_device")
+    except RuntimeError:
+        logging.getLogger("asyncio").exception("Task exception was never retrieved")
+
+    assert "DeviceInfoError" in _log_text(caplog)
+    with pytest.raises(AssertionError):
+        _assert_clean_log(caplog)
 
 
 async def test_camera_and_speaker_link_by_device_id(
@@ -195,9 +234,10 @@ async def test_camera_failure_speaker_loads_unlinked(
     for ent in ents:
         state = hass.states.get(ent.entity_id)
         assert state is not None, ent.entity_id
-    assert DEPRECATION not in caplog.text
-    assert "DeviceInfoError" not in caplog.text
-    assert "via_device" not in caplog.text
+    text = _log_text(caplog)
+    assert DEPRECATION not in text
+    assert "DeviceInfoError" not in text
+    assert "via_device" not in text
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

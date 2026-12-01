@@ -112,10 +112,11 @@ class NanitClient:
     def restore_tokens(self, access_token: str, refresh_token: str) -> None:
         """Restore tokens from storage without a login call.
 
-        Creates a TokenManager from previously persisted tokens.
-        ``expires_in=0`` forces the first call to
-        ``async_get_access_token`` to trigger a refresh, preventing use
-        of a potentially expired access token after HA restarts.
+        Creates a TokenManager from previously persisted tokens. The
+        expiry comes from the access token's JWT ``exp`` claim, so an
+        expired token refreshes on the first ``async_get_access_token``.
+        ``expires_in=0`` is only the fallback when the claim can't be read,
+        and then the first call refreshes too.
         """
         self._token_manager = TokenManager(
             self._rest,
@@ -282,6 +283,9 @@ class NanitClient:
     async def async_close(self) -> None:
         """Stop all cameras and clear the internal cache.
 
+        Then waits for a token refresh a stopped camera left running, so
+        its rotated pair still reaches the token callbacks.
+
         Does NOT close the aiohttp session — the caller owns it.
         """
         for cam in list(self._cameras.values()):
@@ -290,3 +294,5 @@ class NanitClient:
             except Exception:
                 _LOGGER.debug("Error stopping camera %s during close", cam.uid)
         self._cameras.clear()
+        if self._token_manager is not None:
+            await self._token_manager.async_wait_for_refresh()

@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import time
+from collections.abc import Coroutine
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -253,6 +256,264 @@ class TestCallbacks:
         await token_manager.async_get_access_token()
 
         callback.assert_not_called()
+
+    async def test_raising_callback_does_not_skip_the_rest(
+        self,
+        token_manager: TokenManager,
+        mock_rest: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A failing callback must not hide a successful refresh or skip persistence."""
+        failing = MagicMock(side_effect=RuntimeError("boom"))
+        persist = MagicMock()
+        token_manager.on_tokens_refreshed(failing)
+        token_manager.on_tokens_refreshed(persist)
+        token_manager._expires_at = time.monotonic() - 1
+
+        token = await token_manager.async_get_access_token()
+
+        assert token == "new_access"
+        failing.assert_called_once_with("new_access", "new_refresh")
+        persist.assert_called_once_with("new_access", "new_refresh")
+        assert "Token refresh callback failed" in caplog.text
+
+    async def test_raising_callback_on_force_refresh(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        failing = MagicMock(side_effect=RuntimeError("boom"))
+        persist = MagicMock()
+        token_manager.on_tokens_refreshed(failing)
+        token_manager.on_tokens_refreshed(persist)
+
+        await token_manager.async_force_refresh(failed_token="initial_access")
+
+        assert token_manager.refresh_token == "new_refresh"
+        persist.assert_called_once_with("new_access", "new_refresh")
+
+
+class TestCancelledRefresh:
+    """Nanit rotates the refresh token on every refresh, so a refresh must finish.
+
+    If the caller is cancelled after the server rotated the pair, dropping
+    the response leaves a dead refresh token and the account needs reauth.
+    """
+
+    @staticmethod
+    def _gated_refresh(mock_rest: MagicMock) -> tuple[asyncio.Event, asyncio.Event]:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return {"access_token": "new_access", "refresh_token": "new_refresh"}
+
+        mock_rest.async_refresh_token.side_effect = gated
+        return started, release
+
+    async def test_cancelled_caller_still_stores_and_publishes(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        started, release = self._gated_refresh(mock_rest)
+        published = asyncio.Event()
+        callback = MagicMock(side_effect=lambda *_: published.set())
+        token_manager.on_tokens_refreshed(callback)
+        token_manager._expires_at = time.monotonic() - 1
+
+        caller = asyncio.create_task(token_manager.async_get_access_token())
+        await started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        release.set()
+        await asyncio.wait_for(published.wait(), 1)
+
+        assert token_manager.access_token == "new_access"
+        assert token_manager.refresh_token == "new_refresh"
+        callback.assert_called_once_with("new_access", "new_refresh")
+
+    async def test_cancelled_force_refresh_still_stores(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        started, release = self._gated_refresh(mock_rest)
+        published = asyncio.Event()
+        callback = MagicMock(side_effect=lambda *_: published.set())
+        token_manager.on_tokens_refreshed(callback)
+
+        caller = asyncio.create_task(token_manager.async_force_refresh("initial_access"))
+        await started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        release.set()
+        await asyncio.wait_for(published.wait(), 1)
+
+        assert token_manager.refresh_token == "new_refresh"
+        callback.assert_called_once_with("new_access", "new_refresh")
+
+    async def test_next_caller_joins_the_refresh_in_flight(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        """A caller after a cancelled one waits for the same rotation, not a second."""
+        started, release = self._gated_refresh(mock_rest)
+        callback = MagicMock()
+        token_manager.on_tokens_refreshed(callback)
+        token_manager._expires_at = time.monotonic() - 1
+
+        first = asyncio.create_task(token_manager.async_get_access_token())
+        await started.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        second = asyncio.create_task(token_manager.async_get_access_token())
+        third = asyncio.create_task(token_manager.async_force_refresh("initial_access"))
+        await asyncio.sleep(0)
+        release.set()
+
+        assert await second == "new_access"
+        await third
+        assert mock_rest.async_refresh_token.call_count == 1
+        callback.assert_called_once_with("new_access", "new_refresh")
+
+    async def test_failed_orphan_refresh_lets_next_caller_retry(
+        self,
+        token_manager: TokenManager,
+        mock_rest: MagicMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.DEBUG, logger="aionanit.auth")
+        started, release = self._gated_failure(mock_rest)
+        token_manager._expires_at = time.monotonic() - 1
+
+        await self._orphan(token_manager.async_get_access_token(), started)
+        task = token_manager._refresh_task
+        assert task is not None
+        release.set()
+        await asyncio.wait([task])
+
+        assert isinstance(task.exception(), NanitConnectionError)
+        assert token_manager._refresh_task is None
+        assert "Token refresh failed: NanitConnectionError" in caplog.text
+        assert "dns down" not in caplog.text
+
+        mock_rest.async_refresh_token.side_effect = None
+        assert await token_manager.async_get_access_token() == "new_access"
+        assert mock_rest.async_refresh_token.call_count == 2
+
+    async def test_waiter_queued_as_refresh_finishes_does_not_rotate_again(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        """A lock waiter that runs before the done callback sees a finished task."""
+        started, release = self._gated_refresh(mock_rest)
+        callback = MagicMock()
+        token_manager.on_tokens_refreshed(callback)
+        token_manager._expires_at = time.monotonic() - 1
+
+        first = asyncio.create_task(token_manager.async_get_access_token())
+        await started.wait()
+        second = asyncio.create_task(token_manager.async_get_access_token())
+        await asyncio.sleep(0)
+        first.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        assert await second == "new_access"
+        assert mock_rest.async_refresh_token.call_count == 1
+        callback.assert_called_once_with("new_access", "new_refresh")
+
+    async def test_joiner_with_valid_token_gets_it_when_orphan_fails(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        """Only a caller that needed the refresh sees the joined failure."""
+        started, release = self._gated_failure(mock_rest)
+        token_manager._expires_at = time.monotonic() + 200
+
+        await self._orphan(token_manager.async_get_access_token(min_ttl=300), started)
+        relaxed = asyncio.create_task(token_manager.async_get_access_token(min_ttl=60))
+        strict = asyncio.create_task(token_manager.async_get_access_token(min_ttl=300))
+        await asyncio.sleep(0)
+        release.set()
+
+        assert await relaxed == "initial_access"
+        with pytest.raises(NanitConnectionError):
+            await strict
+        assert mock_rest.async_refresh_token.call_count == 2
+
+    async def test_force_refresh_joining_a_failed_orphan_raises(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        started, release = self._gated_failure(mock_rest)
+        token_manager._expires_at = time.monotonic() + 200
+
+        await self._orphan(token_manager.async_get_access_token(min_ttl=300), started)
+        forced = asyncio.create_task(token_manager.async_force_refresh("other_token"))
+        await asyncio.sleep(0)
+        release.set()
+
+        with pytest.raises(NanitConnectionError):
+            await forced
+        assert mock_rest.async_refresh_token.call_count == 1
+
+    @staticmethod
+    def _gated_failure(mock_rest: MagicMock) -> tuple[asyncio.Event, asyncio.Event]:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated_fail(*args, **kwargs):
+            started.set()
+            await release.wait()
+            raise NanitConnectionError("dns down")
+
+        mock_rest.async_refresh_token.side_effect = gated_fail
+        return started, release
+
+    @staticmethod
+    async def _orphan(call: Coroutine[Any, Any, object], started: asyncio.Event) -> None:
+        """Start a refresh through ``call`` and cancel its caller mid request."""
+        caller = asyncio.create_task(call)
+        await started.wait()
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+
+class TestWaitForRefresh:
+    async def test_returns_at_once_without_a_refresh(self, token_manager: TokenManager) -> None:
+        await token_manager.async_wait_for_refresh()
+
+    async def test_waits_for_the_orphan_to_publish(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        started, release = TestCancelledRefresh._gated_refresh(mock_rest)
+        callback = MagicMock()
+        token_manager.on_tokens_refreshed(callback)
+
+        await TestCancelledRefresh._orphan(token_manager.async_force_refresh(), started)
+        waiter = asyncio.create_task(token_manager.async_wait_for_refresh())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        release.set()
+        await waiter
+
+        callback.assert_called_once_with("new_access", "new_refresh")
+        assert token_manager.refresh_token == "new_refresh"
+
+    async def test_swallows_the_orphan_failure(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        started, release = TestCancelledRefresh._gated_failure(mock_rest)
+
+        await TestCancelledRefresh._orphan(token_manager.async_force_refresh(), started)
+        waiter = asyncio.create_task(token_manager.async_wait_for_refresh())
+        await asyncio.sleep(0)
+        release.set()
+        await waiter
+
+        assert token_manager.refresh_token == "initial_refresh"
 
 
 class TestRefreshFailure:

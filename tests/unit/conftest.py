@@ -168,6 +168,7 @@ def mock_nanit_client():
         mock_tm = MagicMock()
         mock_tm.on_tokens_refreshed.return_value = lambda: None
         mock_tm.async_get_access_token = AsyncMock(return_value=MOCK_ACCESS_TOKEN)
+        mock_tm.async_wait_for_refresh = AsyncMock()
         client.token_manager = mock_tm
 
         client.restore_tokens = MagicMock()

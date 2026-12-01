@@ -1004,8 +1004,13 @@ class NanitHub:
                 _LOGGER.debug("Error stopping S&L during close")
         self._sound_lights.clear()
         # Last, so a token refresh that lands while the devices are stopping
-        # is still persisted rather than lost to a stale refresh token.
+        # is still persisted rather than lost to a stale refresh token. A
+        # refresh a stopped device left running still rotates the pair, so
+        # wait for it before unsubscribing.
         if self._unsubscribe_tokens is not None:
+            tm = self._client.token_manager
+            if tm is not None:
+                await tm.async_wait_for_refresh()
             self._unsubscribe_tokens()
             self._unsubscribe_tokens = None
 

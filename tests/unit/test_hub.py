@@ -15,6 +15,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 
+from aionanit.auth import TokenManager
 from aionanit.models import Baby, CareLogFetch, NetworkInfo
 from aionanit.rest import NanitRestClient
 from custom_components.nanit.const import CONF_CAMERA_IPS, CONF_REFRESH_TOKEN, DOMAIN
@@ -22,6 +23,7 @@ from custom_components.nanit.coordinator import NanitCareLogCoordinator, NanitNe
 from custom_components.nanit.hub import NanitHub
 
 from .conftest import (
+    MOCK_ACCESS_TOKEN,
     MOCK_BABY_1,
     MOCK_BABY_2,
     MOCK_BABY_3,
@@ -285,6 +287,51 @@ async def test_token_refresh_callback(hass: HomeAssistant, mock_nanit_client) ->
 
     callback = mock_nanit_client.token_manager.on_tokens_refreshed.call_args.args[0]
     callback("new_access", "new_refresh")
+
+    assert entry.data[CONF_ACCESS_TOKEN] == "new_access"
+    assert entry.data[CONF_REFRESH_TOKEN] == "new_refresh"
+
+
+async def test_close_persists_a_refresh_a_stopped_device_left_running(
+    hass: HomeAssistant, mock_nanit_client
+) -> None:
+    """Nanit rotates the pair on every refresh, so close waits to persist it."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated(*_args: object) -> dict[str, str]:
+        started.set()
+        await release.wait()
+        return {"access_token": "new_access", "refresh_token": "new_refresh"}
+
+    rest = MagicMock(async_refresh_token=AsyncMock(side_effect=gated))
+    tm = TokenManager(rest, MOCK_ACCESS_TOKEN, "old_refresh")
+    mock_nanit_client.token_manager = tm
+    entry = _make_entry(hass)
+    hub = NanitHub(hass, MagicMock(), entry)
+
+    with (
+        patch("custom_components.nanit.hub.NanitPushCoordinator") as push_cls,
+        patch("custom_components.nanit.hub.NanitCloudCoordinator") as cloud_cls,
+        patch("custom_components.nanit.hub.NanitNetworkCoordinator") as net_cls,
+    ):
+        push_cls.return_value = MagicMock(async_setup=AsyncMock())
+        cloud_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
+        net_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
+        await hub.async_setup()
+
+    # A device stopping during close cancels its caller mid refresh.
+    caller = asyncio.create_task(tm.async_force_refresh())
+    await started.wait()
+    caller.cancel()
+    with suppress(asyncio.CancelledError):
+        await caller
+
+    close = asyncio.create_task(hub.async_close())
+    await asyncio.wait([close], timeout=0.1)
+    assert not close.done()
+    release.set()
+    await close
 
     assert entry.data[CONF_ACCESS_TOKEN] == "new_access"
     assert entry.data[CONF_REFRESH_TOKEN] == "new_refresh"

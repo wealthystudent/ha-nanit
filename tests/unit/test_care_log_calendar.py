@@ -2825,7 +2825,7 @@ async def test_two_sign_ins_seeing_the_same_baby_get_two_calendars(
         entry=_entry(hass, notes=True, email="other@example.com"),
     )
     for entry, name in ((first, "first"), (second, "second")):
-        own = MagicMock(async_close=AsyncMock())
+        own = MagicMock(async_close=AsyncMock(), token_manager=None)
         own.async_get_calendar_result = AsyncMock(side_effect=fakes[name].result)
         own.async_get_calendar_details = AsyncMock(side_effect=fakes[name].details)
         entry.runtime_data.hub._client = own

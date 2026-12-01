@@ -17,6 +17,7 @@ import importlib.metadata
 import importlib.util
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 import homeassistant
@@ -88,7 +89,9 @@ def _requirements(requirements: list[str]) -> set[str]:
 def _installed_for_us() -> set[str]:
     manifest = json.loads((INTEGRATION / "manifest.json").read_text(encoding="utf-8"))
     names = _requirements(manifest["requirements"])
-    names |= _requirements(importlib.metadata.requires("aionanit") or [])
+    # aionanit's own pyproject, since CI's Home Assistant legs only put it on the path.
+    aionanit = tomllib.loads((ROOT / "packages" / "aionanit" / "pyproject.toml").read_text())
+    names |= _requirements(aionanit["project"]["dependencies"])
     names |= _requirements(importlib.metadata.requires("homeassistant") or [])
     components = Path(homeassistant.__file__).parent / "components"
     for domain in manifest["dependencies"] + manifest.get("after_dependencies", []):

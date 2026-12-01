@@ -95,7 +95,7 @@ rules:
   icon-translations: done
   reconfiguration-flow:
     status: exempt
-    comment: Sound & Light IPs and read-only mode are configured via the options flow. Account credentials are updated via reauth.
+    comment: All settings (Sound & Light IP and machines added by ID, read-only mode, local streaming, stills and care logs) are in the options flow. Account credentials are updated via reauth.
   repair-issues: done
   stale-devices: done
 

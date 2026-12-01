@@ -1,15 +1,6 @@
 {
   "entity": {
     "sensor": {
-      "temperature": {
-        "default": "mdi:thermometer"
-      },
-      "humidity": {
-        "default": "mdi:water-percent"
-      },
-      "light": {
-        "default": "mdi:brightness-6"
-      },
       "breathing_rate": {
         "default": "mdi:lungs"
       },

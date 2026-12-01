@@ -1,10 +1,10 @@
 # Connection Reliability
 
-Three mechanisms ensure entities never go unavailable and commands never fail due to token expiry or transient disconnections.
+These mechanisms keep entities available and commands working through token expiry and brief disconnections.
 
 ## Pre-emptive token refresh (Fix A — `NanitCamera._token_refresh_loop`)
 
-Nanit access tokens expire after 3600s (1 hour). Instead of waiting for the server to close the WebSocket, a background task in `NanitCamera` calculates the time remaining until token expiry and forces a reconnect ~5 minutes before. The transport's reconnect loop fetches fresh headers (via `_get_headers` → `TokenManager.async_get_access_token`), so the new connection uses a valid token. This eliminates server-initiated disconnects entirely. The loop runs for as long as the camera is started: an inline reconnect stops it during the connect and starts it again whether the connect worked or not.
+Nanit access tokens expire after 3600s (1 hour). Instead of waiting for the server to close the WebSocket, a background task in `NanitCamera` calculates the time remaining until token expiry and refreshes the token itself about 5 minutes before (`async_get_access_token(min_ttl=360)`), then forces one reconnect so the new socket carries the fresh token. Refreshing first matters: the reconnect's own token fetch (min_ttl=60) would reuse the old token. The loop sleeps `max(expires_in - 300, 60)` seconds and skips the reconnect while more than 330 s are left, so a token another path already refreshed causes no reconnect. A failed refresh is retried about 2 minutes later while the old token is still valid. This avoids the server closing the socket at token expiry. The loop runs for as long as the camera is started: an inline reconnect stops it during the connect and starts it again whether the connect worked or not.
 
 ## Availability grace period (Fix B — `NanitPushCoordinator`)
 
@@ -16,9 +16,25 @@ The 2-4 second recovery holds for a socket that was up for at least 30 seconds, 
 
 An `asyncio.Event` tracks the connection state. When a command (`_send_request`) is called while the transport is disconnected, it waits up to 15 seconds for the event to be set (indicating reconnection completed). If reconnection happens within the window, the command proceeds normally. If the timeout expires, it falls through to the existing inline reconnect + retry logic. A request that fails because the socket dropped while the transport's own reconnect loop is running waits up to 15 seconds for that loop the same way instead of connecting inline, so the loop's backoff holds when a peer accepts each socket and drops it.
 
+## Session health check (`NanitCamera._health_check_loop`)
+
+Every 270 s `NanitCamera` sends the camera a lightweight `GET_STATUS`. A dead session is found by the checks below and reconnected before a user's command needs it. A tick also restarts the transport's reconnect loop if the socket is down and nothing is driving recovery (for example after a failed inline reconnect), and finishes a session re-init that failed while the socket stayed up.
+
+## Reconnect before a send on an idle socket (`NanitCamera._send_request`)
+
+If nothing arrived on the socket for more than 300 s (`_STALE_CONNECTION_THRESHOLD`), the server side has probably dropped the session, so a command reconnects first and goes out on the fresh socket. A send that fails, or a request lost to a drop, reconnects and retries once.
+
+## In-flight requests fail on reconnect (#182)
+
+When the transport reports `CONNECTING`, `DISCONNECTED` or `RECONNECTING`, every request still waiting for an answer fails at once with `NanitTransportError`, instead of waiting out its 10 s timeout on a socket that is gone. `CONNECTING` is reported only after the old socket is closed, so this covers an inline reconnect too. The caller then retries once as above.
+
+## Cloud poll retries (#180, `coordinator._async_fetch_with_retries`)
+
+The cloud events, network and care log polls retry a failed request after 5 s and again after 10 s before they mark their sensors unavailable. Nanit's REST API answers a single request with HTTP 5xx or times out several times a day, and a retry seconds later usually works. For the care log poll, a refusal (HTTP 403), a slow-down (HTTP 429) or an answer that is too large ends the poll at once. The cloud events and network polls retry a 403 or 429 like any other failed request. Setup gets no retries, so it still fails fast.
+
 ## Summary
 
-**Together**: A prevents most disconnects. B hides the brief ones that do happen. C ensures commands survive them.
+**Together**: A prevents most disconnects. B hides the brief ones that do happen. C, the idle check and the in-flight failure make commands survive them. The health check keeps the session warm, and the poll retries keep the cloud sensors available through single failed requests.
 
 ## Sound & Light Machine
 

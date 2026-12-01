@@ -3,7 +3,7 @@
     "step": {
       "credentials": {
         "title": "Connect to Nanit",
-        "description": "Enter your Nanit account credentials. All cameras on this account will be added automatically.",
+        "description": "Enter your Nanit account credentials. All cameras and Sound & Light Machines on this account are added automatically.",
         "data": {
           "email": "Email",
           "password": "Password",
@@ -121,7 +121,7 @@
       },
       "stream_stills": {
         "title": "Stills from the live stream",
-        "description": "Fills the camera's picture (HomeKit tiles, picture cards) from the live stream when Nanit's cloud has no still, as it currently has none. When a picture is asked for and the last one is more than about 10 minutes old, Home Assistant starts the camera's stream briefly and keeps one frame. The camera then keeps streaming for about 20 minutes and holds one of its stream slots (it allows about two), so an always-visible tile keeps it streaming and leaves one fewer phone able to watch live. Nothing is taken while the camera is asleep. Needs FFmpeg, which Home Assistant OS and Container include. Applies to every camera on this account, and changing it reloads the integration.",
+        "description": "Fills the camera's picture (HomeKit tiles, picture cards) from the live stream when Nanit's cloud has no still, as it currently has none. When a picture is asked for and the last one is more than about 10 minutes old, Home Assistant starts the camera's stream briefly and keeps one frame. The camera then keeps streaming for about 90 seconds over local streaming, or about 20 minutes over the cloud stream, and meanwhile holds one of its stream slots (it allows about two), so an always-visible tile keeps it streaming and leaves one fewer phone able to watch live. Nothing is taken while the camera is asleep. Needs FFmpeg, which Home Assistant OS and Container include. Applies to every camera on this account, and changing it reloads the integration.",
         "data": {
           "stream_stills": "Stills from the live stream"
         },
@@ -241,7 +241,7 @@
   "issues": {
     "camera_connection_failed": {
       "title": "Nanit camera failed to connect",
-      "description": "Camera **{camera_name}** could not be reached. It is retried automatically the first time Nanit reports it online, and whenever the integration is reloaded.\n\nError: {error}"
+      "description": "Camera **{camera_name}** could not be reached. Home Assistant checks Nanit every 5 minutes and reloads the integration once when Nanit reports the camera online. It is also retried whenever the integration is reloaded.\n\nError: {error}"
     },
     "local_stream_port_in_use": {
       "title": "Nanit local streaming could not start",
@@ -295,15 +295,6 @@
   },
   "entity": {
     "sensor": {
-      "temperature": {
-        "name": "Temperature"
-      },
-      "humidity": {
-        "name": "Humidity"
-      },
-      "light": {
-        "name": "Light Level"
-      },
       "breathing_rate": {
         "name": "Breathing rate"
       },

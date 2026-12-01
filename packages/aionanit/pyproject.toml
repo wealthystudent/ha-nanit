@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
-    "aiohttp>=3.9.0,<4",
+    "aiohttp>=3.9.2,<4",
     "protobuf>=6,<8",
 ]
 

@@ -54,7 +54,7 @@ async with aiohttp.ClientSession() as session:
 ## Requirements
 
 - Python 3.12+
-- aiohttp >= 3.9.0
+- aiohttp >= 3.9.2
 - protobuf >= 6.0
 
 ## License

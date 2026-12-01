@@ -220,7 +220,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.9.0,<4" },
+    { name = "aiohttp", specifier = ">=3.9.2,<4" },
     { name = "av", marker = "extra == 'dev'", specifier = ">=14,<20" },
     { name = "cryptography", marker = "extra == 'dev'", specifier = ">=44,<51" },
     { name = "protobuf", specifier = ">=6,<8" },

@@ -10,6 +10,8 @@ Nanit access tokens expire after 3600s (1 hour). Instead of waiting for the serv
 
 When the WebSocket disconnects, the coordinator does NOT immediately mark entities as unavailable. Instead, it starts a 30-second timer (`_AVAILABILITY_GRACE_SECONDS`). If the connection recovers within the grace period (which it should in 2-4 seconds), the timer is cancelled and entities were never marked unavailable. Only if the grace period expires with no reconnection does `connected` flip to `False`.
 
+The 2-4 second recovery holds for a socket that was up for at least 30 seconds, and for the Fix A reconnect, which always goes out at once. A socket that drops within 30 seconds of opening waits out a growing backoff (up to 60 seconds) before the next try, so a relay that accepts and then closes at once can't drive a tight reconnect loop. Each camera handshake is bounded to 15 seconds.
+
 ## Command wait-for-connection (Fix C — `NanitCamera._connected_event`)
 
 An `asyncio.Event` tracks the connection state. When a command (`_send_request`) is called while the transport is disconnected, it waits up to 15 seconds for the event to be set (indicating reconnection completed). If reconnection happens within the window, the command proceeds normally. If the timeout expires, it falls through to the existing inline reconnect + retry logic.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from importlib.util import find_spec
@@ -86,17 +87,17 @@ async def advance_until(
     """Advance by ``delta`` until ``predicate()`` is true, for timers armed along the way.
 
     For a chain such as a poll that sends, then sleeps before it publishes:
-    the sleep is only armed once the sends went out.
+    the sleep is only armed once the sends went out. The deadline is kept in
+    real time: ``advance`` would fire an ``asyncio.timeout`` too.
     """
-    try:
-        async with asyncio.timeout(5.0):
-            while True:
-                advance(hass, delta)
-                if predicate():
-                    return
-                await asyncio.sleep(0.01)
-    except TimeoutError:
-        raise AssertionError(f"timed out waiting for {what}") from None
+    deadline = time.monotonic() + 5.0
+    while True:
+        advance(hass, delta)
+        if predicate():
+            return
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        await asyncio.sleep(0.01)
 
 
 def entity_id(hass: HomeAssistant, platform: str, key: str, device: str = CAMERA_UID) -> str:

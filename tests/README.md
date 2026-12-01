@@ -54,10 +54,16 @@ and waits for setup. A test then acts on either side and checks the other:
 - `speaker.commands()`: the Settings writes HA sent the speaker;
   `fake_nanit.push_speaker_settings(...)`: a change from the speaker's app.
 - `speaker.hold_acks = True`, then `fake_nanit.release_speaker_acks(uid)`: a
-  busy speaker that acks late. The `aionanit_sl` rules in AGENTS.md are
-  tested this way from the outside: one command in flight, no re-send on a
-  slow ack, combined Settings writes, light on with explicit hue and
-  saturation.
+  busy speaker that acks late. `speaker.ack` picks what a Settings ack
+  carries (the whole state, the request's fields or nothing), and
+  `speaker.reject_next = 500` refuses the next write.
+- `fake_nanit.push_speaker_backend(uid, status)`: the bare or Disconnected
+  backend frames a working speaker sends; `speaker.attached = False`, then
+  `fake_nanit.attach_speaker(uid)`: a relay that has no device behind it yet.
+- The `aionanit_sl` rules in AGENTS.md are tested this way from the outside:
+  one command in flight, no re-send on a slow ack, combined Settings writes,
+  light on with explicit hue and saturation, and the readiness gate that
+  waits for Connected and stays open after it.
 - `advance(hass, timedelta(...))` (in `helpers.py`, with the account's ids)
   runs every asyncio timer due in that time without real sleeps: reconnect
   backoff, the availability grace period and polls, but also aionanit's

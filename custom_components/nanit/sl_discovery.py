@@ -2,7 +2,7 @@
 
 The speaker advertises an `_http._tcp.local.` mDNS service whose instance
 name contains its uid and whose TXT properties carry `UID=<speaker_uid>`
-(e.g. "Nanit Light and Sound (L151AMN2434018)" on port 442). A containerized
+(e.g. "Nanit Light and Sound (L151ABC1234567)" on port 442). A containerized
 Home Assistant usually can't resolve `.local` names through libc (no
 nss-mdns), so instead of resolving the deterministic `Nanit-<uid>.local`
 hostname we browse for the service on HA's shared zeroconf instance and read

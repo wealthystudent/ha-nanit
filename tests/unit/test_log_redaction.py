@@ -23,6 +23,7 @@ _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.log_redaction import (
+    HANDSHAKE_LOGGERS,
     STREAM_LOGGERS,
     StreamTokenFilter,
     async_attach_to_camera_stream,
@@ -46,7 +47,9 @@ EXPECTED_LOGGERS = (
     "homeassistant.components.stream",
     "homeassistant.components.go2rtc.server",
     "haffmpeg.core",
+    "homeassistant.components.homekit.type_cameras",
 )
+EXPECTED_HANDSHAKE_LOGGERS = ("websockets.client",)
 CAMERA = "camera.nursery"
 CAMERA_STREAM_LOGGER = f"homeassistant.components.stream.stream.{CAMERA}"
 RENAMED_CAMERA = "camera.nursery_renamed"
@@ -62,7 +65,12 @@ def _clean_loggers():
     """Loggers outlive each test's hass, so start and end every test without the filter."""
 
     def strip() -> None:
-        for name in (*EXPECTED_LOGGERS, CAMERA_STREAM_LOGGER, RENAMED_CAMERA_STREAM_LOGGER):
+        for name in (
+            *EXPECTED_LOGGERS,
+            *EXPECTED_HANDSHAKE_LOGGERS,
+            CAMERA_STREAM_LOGGER,
+            RENAMED_CAMERA_STREAM_LOGGER,
+        ):
             for f in _filters_on(name):
                 logging.getLogger(name).removeFilter(f)
 
@@ -73,6 +81,7 @@ def _clean_loggers():
 
 def test_every_global_logger_is_covered() -> None:
     assert set(STREAM_LOGGERS) == set(EXPECTED_LOGGERS)
+    assert set(HANDSHAKE_LOGGERS) == set(EXPECTED_HANDSHAKE_LOGGERS)
 
 
 def test_go2rtc_still_relays_through_its_module_logger() -> None:
@@ -109,6 +118,33 @@ def test_filter_redacts_an_ffmpeg_command_line(
     argv += ["-c:v", "mjpeg", "-f", "image2pipe", "-"]
 
     logging.getLogger("haffmpeg.core").debug("Start FFmpeg with %s", str(argv))
+
+    assert TOKEN not in caplog.text
+    assert MASKED in caplog.text
+
+
+def test_homekit_still_logs_ffmpeg_output_through_the_module_logger() -> None:
+    """HomeKit Bridge logs what ffmpeg writes, and ffmpeg names its input URL.
+
+    Read rather than imported: the module needs HAP-python, which the test
+    environment does not install.
+    """
+    components = Path(importlib.import_module("homeassistant.components").__path__[0])
+    source = (components / "homekit" / "type_cameras.py").read_text()
+
+    assert "_LOGGER = logging.getLogger(__name__)" in source
+    assert '_LOGGER.debug("%s: ffmpeg: %s", self.display_name, line.rstrip())' in source
+
+
+def test_filter_redacts_homekit_ffmpeg_output(
+    hass: HomeAssistant, token_filter: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = "homeassistant.components.homekit.type_cameras"
+    caplog.set_level(logging.DEBUG, logger=logger)
+    # A line as HomeKit reads it from ffmpeg's stderr: bytes, logged as their repr.
+    line = f"Input #0, flv, from '{URL}':\n".encode()
+
+    logging.getLogger(logger).debug("%s: ffmpeg: %s", "Nursery", line.rstrip())
 
     assert TOKEN not in caplog.text
     assert MASKED in caplog.text
@@ -208,18 +244,94 @@ def test_filter_leaves_unrelated_records_untouched(
     assert record.args == ("camera.front", 30)
 
 
+# The local socket authenticates with a per-device token, which is not a JWT.
+DEVICE_TOKEN = "0123456789abcdef0123456789abcdef"
+
+
+async def _handshake_log(caplog: pytest.LogCaptureFixture, token: str) -> list[logging.LogRecord]:
+    """Open a real websockets connection with the Sound & Light transport's header.
+
+    Returns what websockets logged on the client side of the handshake.
+    """
+    import websockets
+
+    async def handler(ws: websockets.ServerConnection) -> None:
+        await ws.wait_closed()
+
+    # The server side logs the request it received; Nanit never runs a server.
+    # Set first: set_level also sets the capture handler's level.
+    caplog.set_level(logging.WARNING, logger="websockets.server")
+    caplog.set_level(logging.DEBUG, logger="websockets.client")
+    async with websockets.serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with websockets.connect(
+            f"ws://127.0.0.1:{port}/speaker/user_connect/",
+            additional_headers={"Authorization": f"token {token}"},
+        ):
+            pass
+    return [r for r in caplog.records if r.name == "websockets.client"]
+
+
+@pytest.mark.usefixtures("socket_enabled")
+@pytest.mark.parametrize("token", [TOKEN, DEVICE_TOKEN])
+async def test_websockets_handshake_leaks_the_token_without_the_filter(
+    caplog: pytest.LogCaptureFixture, token: str
+) -> None:
+    """Control: proves the next test drives the line that actually leaks."""
+    lines = [r.getMessage() for r in await _handshake_log(caplog, token)]
+
+    assert f"> Authorization: token {token}" in lines
+
+
+@pytest.mark.usefixtures("socket_enabled")
+@pytest.mark.parametrize("token", [TOKEN, DEVICE_TOKEN])
+async def test_filter_masks_the_authorization_header_in_the_websockets_handshake(
+    hass: HomeAssistant, token_filter: None, caplog: pytest.LogCaptureFixture, token: str
+) -> None:
+    records = await _handshake_log(caplog, token)
+    lines = [r.getMessage() for r in records]
+
+    assert token not in caplog.text
+    assert "> Authorization: token ***" in lines
+    # The rest of the handshake stays as websockets wrote it.
+    assert "> GET /speaker/user_connect/ HTTP/1.1" in lines
+    assert "> Upgrade: websocket" in lines
+    assert "< HTTP/1.1 101 Switching Protocols" in lines
+    upgrade = next(r for r in records if r.getMessage() == "> Upgrade: websocket")
+    assert upgrade.msg == "> %s: %s"
+    assert upgrade.args == ("Upgrade", "websocket")
+
+
+@pytest.mark.parametrize(
+    ("header", "masked"),
+    [
+        (f"> Authorization: token {TOKEN}", "> Authorization: token ***"),
+        (f"> authorization: Bearer {TOKEN}", "> authorization: Bearer ***"),
+        (f"> Authorization: {DEVICE_TOKEN}", "> Authorization: ***"),
+        (f"> Proxy-Authorization: Basic {DEVICE_TOKEN}", "> Proxy-Authorization: Basic ***"),
+    ],
+)
+def test_redact_masks_authorization_values(header: str, masked: str) -> None:
+    assert redact_stream_token(header) == masked
+
+
+def test_redact_leaves_other_headers_alone() -> None:
+    message = "> Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="
+    assert redact_stream_token(message) == message
+
+
 def test_filter_is_shared_and_removed_with_the_last_entry(hass: HomeAssistant) -> None:
     async_install_stream_token_filter(hass, "one")
     async_install_stream_token_filter(hass, "two")
-    for name in EXPECTED_LOGGERS:
+    for name in (*EXPECTED_LOGGERS, *EXPECTED_HANDSHAKE_LOGGERS):
         assert len(_filters_on(name)) == 1
 
     async_remove_stream_token_filter(hass, "one")
-    for name in EXPECTED_LOGGERS:
+    for name in (*EXPECTED_LOGGERS, *EXPECTED_HANDSHAKE_LOGGERS):
         assert len(_filters_on(name)) == 1
 
     async_remove_stream_token_filter(hass, "two")
-    for name in EXPECTED_LOGGERS:
+    for name in (*EXPECTED_LOGGERS, *EXPECTED_HANDSHAKE_LOGGERS):
         assert _filters_on(name) == []
 
 
@@ -236,13 +348,13 @@ async def test_setup_installs_and_unload_removes_the_filter(
         assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    for name in EXPECTED_LOGGERS:
+    for name in (*EXPECTED_LOGGERS, *EXPECTED_HANDSHAKE_LOGGERS):
         assert len(_filters_on(name)) == 1
 
     with patch.object(hass.config_entries, "async_unload_platforms", AsyncMock(return_value=True)):
         assert await hass.config_entries.async_unload(entry.entry_id)
 
-    for name in EXPECTED_LOGGERS:
+    for name in (*EXPECTED_LOGGERS, *EXPECTED_HANDSHAKE_LOGGERS):
         assert _filters_on(name) == []
 
 

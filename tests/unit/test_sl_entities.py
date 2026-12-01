@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib
+import json
 import sys
 from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,7 +23,7 @@ from custom_components.nanit import light as light_platform
 from custom_components.nanit import select as select_platform
 from custom_components.nanit import switch as switch_platform
 from custom_components.nanit.aionanit_sl.exceptions import NanitTransportError
-from custom_components.nanit.aionanit_sl.models import SoundLightFullState
+from custom_components.nanit.aionanit_sl.models import SoundLightFullState, SoundLightRoutine
 from custom_components.nanit.const import DEFAULT_SOUND_MACHINE_SOUNDS, DOMAIN
 from custom_components.nanit.device_links import HAS_DEVICE_ID_LINKS
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
@@ -548,6 +550,99 @@ async def test_async_get_config_entry_diagnostics_includes_cloud_data_when_prese
     assert cloud_diag["last_exception"] == "cloud boom"
     assert cloud_diag["data"][0]["event_type"] == "MOTION"
     assert cloud_diag["data"][0]["baby_uid"] == REDACTED
+
+
+async def test_diagnostics_keep_the_speaker_wifi_and_routines_out() -> None:
+    state = SoundLightFullState(
+        brightness=0.5,
+        light_enabled=True,
+        color_r=0.1,
+        color_g=0.2,
+        clock_enabled=True,
+        clock_brightness=4,
+        sound_on=True,
+        current_track="White Noise",
+        volume=0.3,
+        available_tracks=("White Noise", "Rain"),
+        power_on=True,
+        temperature_c=21.5,
+        humidity_pct=40.0,
+        battery_percent=80,
+        battery_charging=False,
+        wifi_rssi=-55,
+        wifi_ssid="SmithFamilyWiFi",
+        wifi_bssid="a4:2b:b0:12:34:56",
+        wifi_channel=6,
+        firmware_version="1.3.1",
+        routines=(SoundLightRoutine(name="Emma bedtime", sound_name="Rain", volume=0.4),),
+        timezone_rule="CET-1CEST,M3.5.0,M10.5.0/3",
+    )
+    # Every field set, so a field added later is dumped here too.
+    assert all(getattr(state, f.name) not in (None, ()) for f in dataclasses.fields(state))
+    coordinator = MagicMock(connected=True, last_update_success=True, data=state)
+    speaker = MagicMock(
+        coordinator=coordinator,
+        baby=Baby(uid="baby_1", name="Nursery", camera_uid="cam_1"),
+        speaker_uid="L151ABC1234567",
+        sound_light=MagicMock(connection_mode="local"),
+    )
+    entry = MagicMock(
+        data={},
+        options={},
+        runtime_data=MagicMock(cameras={}, speakers={"L151ABC1234567": speaker}),
+    )
+
+    result = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+    dumped = json.dumps(result, default=str)
+    for private in ("SmithFamilyWiFi", "a4:2b:b0:12:34:56", "CET-1CEST", "Emma bedtime"):
+        assert private not in dumped
+    data = result["speakers"]["speaker_0"]["data"]
+    assert data["firmware_version"] == "1.3.1"
+    assert data["routines"] == [
+        {"name": REDACTED, "sound_name": "Rain", "volume": 0.4, "brightness": None}
+    ]
+
+
+async def test_diagnostics_mask_device_uids_in_error_text() -> None:
+    """Error text can quote a request URL, and with it a device uid."""
+    baby = Baby(uid="babyuid123", name="Nursery", camera_uid="camuid456", speaker_uid="spkuid789")
+    url = "https://api.nanit.com/babies/babyuid123/messages?limit=20"
+    push = MagicMock(
+        last_update_success=False,
+        last_exception=RuntimeError("wss://api.nanit.com/focus/cameras/camuid456/user_connect"),
+        connected=False,
+        data=CameraState(
+            connection=ConnectionInfo(
+                last_error="403, url='wss://api.nanit.com/focus/cameras/CAMUID456/user_connect'"
+            )
+        ),
+    )
+    cloud = MagicMock(
+        last_update_success=False, last_exception=RuntimeError(f"url='{url}'"), data=None
+    )
+    care = MagicMock(last_update_success=False, last_exception=RuntimeError(url), data=None)
+    cam_data = MagicMock(
+        baby=baby, push_coordinator=push, cloud_coordinator=cloud, care_log_coordinator=care
+    )
+    entry = MagicMock(
+        data={},
+        options={},
+        runtime_data=MagicMock(cameras={"camuid456": cam_data}, speakers={}),
+    )
+
+    result = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+    dumped = json.dumps(result, default=str)
+    for uid in ("babyuid123", "camuid456", "CAMUID456"):
+        assert uid not in dumped
+    camera = result["cameras"]["camera_0"]
+    assert camera["cloud_coordinator"]["last_exception"] == (
+        f"url='https://api.nanit.com/babies/{REDACTED}/messages?limit=20'"
+    )
+    assert camera["push_coordinator"]["data"]["connection"]["last_error"] == (
+        f"403, url='wss://api.nanit.com/focus/cameras/{REDACTED}/user_connect'"
+    )
 
 
 # ---------------------------------------------------------------------------

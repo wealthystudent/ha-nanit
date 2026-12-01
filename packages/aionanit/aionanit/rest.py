@@ -12,6 +12,7 @@ from collections.abc import Callable
 from datetime import UTC, date, datetime
 from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -54,11 +55,32 @@ def _classify_http_error(resp: aiohttp.ClientResponse, what: str) -> None:
     retryable connection error. Mapping any of them to NanitAuthError
     would stop the coordinator and raise a reauth prompt that can
     never succeed.
+
+    Only the status is kept: aiohttp's own error quotes the request URL,
+    which can carry a baby or speaker uid, so none is raised or chained.
     """
-    try:
-        resp.raise_for_status()
-    except aiohttp.ClientResponseError as err:
-        raise NanitConnectionError(f"{what} failed with HTTP {err.status}") from err
+    if resp.ok:
+        return
+    # What raise_for_status() does before it raises.
+    resp.release()
+    raise NanitConnectionError(f"{what} failed with HTTP {resp.status}")
+
+
+def _request_failure(what: str, base_url: str, err: BaseException) -> str:
+    """Return the text for a request that got no answer, naming the host but not the path.
+
+    aiohttp's errors can quote the whole request URL (a connection timeout,
+    a redirect loop), and the path can carry a baby or speaker uid. Only a
+    refused connection's own host, port and reason are kept, and for any
+    other error its type and the API's host.
+    """
+    name = type(err).__name__
+    if isinstance(err, aiohttp.ClientConnectorError):
+        where = err.host if err.port is None else f"{err.host}:{err.port}"
+        reason = f" [{err.strerror}]" if err.strerror else ""
+        return f"{what} failed: {name}: Cannot connect to host {where}{reason}"
+    host = urlsplit(base_url).hostname
+    return f"{what} failed: {name} (host {host})" if host else f"{what} failed: {name}"
 
 
 _RETRY_AFTER_SECONDS_RE = re.compile(r"[0-9]+")
@@ -685,6 +707,9 @@ class NanitRestClient:
         # The udtokens endpoint requires NanitLite headers (token prefix,
         # NanitLite User-Agent) rather than the standard NANIT_API_HEADERS.
         headers = _nanit_lite_headers(access_token)
+        # aiohttp's errors can quote the URL, and with it the speaker's uid:
+        # none is chained, and only its type, host or HTTP status is kept.
+        failure: str | None = None
         try:
             resp = await self._session.get(
                 f"{self._base_url}/speakers/{speaker_uid}/udtokens",
@@ -692,7 +717,9 @@ class NanitRestClient:
                 timeout=_DEFAULT_TIMEOUT,
             )
         except (TimeoutError, aiohttp.ClientError) as err:
-            raise NanitConnectionError(str(err) or type(err).__name__) from err
+            failure = _request_failure("Device token fetch", self._base_url, err)
+        if failure is not None:
+            raise NanitConnectionError(failure)
 
         if resp.status == 401:
             raise NanitAuthError("Access token invalid")
@@ -701,10 +728,12 @@ class NanitRestClient:
         try:
             body = await resp.json(content_type=None)
         except (TimeoutError, aiohttp.ClientError, ValueError) as err:
-            raise NanitConnectionError(f"Invalid udtokens response: {err}") from err
+            failure = type(err).__name__
+        if failure is not None:
+            raise NanitConnectionError(f"Invalid udtokens response: {failure}")
         token: str | None = body.get("user_device_token", {}).get("token")
         if not token:
-            raise NanitConnectionError(f"No token in udtokens response for speaker {speaker_uid}")
+            raise NanitConnectionError("No token in udtokens response")
         return token
 
     async def async_get_events(
@@ -713,6 +742,8 @@ class NanitRestClient:
         baby_uid: str,
         limit: int = 20,
     ) -> list[CloudEvent]:
+        # As for udtokens: the URL carries the baby's uid.
+        failure: str | None = None
         try:
             resp = await self._session.get(
                 f"{self._base_url}/babies/{baby_uid}/messages",
@@ -721,7 +752,9 @@ class NanitRestClient:
                 timeout=_DEFAULT_TIMEOUT,
             )
         except (TimeoutError, aiohttp.ClientError) as err:
-            raise NanitConnectionError(str(err) or type(err).__name__) from err
+            failure = _request_failure("Events fetch", self._base_url, err)
+        if failure is not None:
+            raise NanitConnectionError(failure)
 
         if resp.status == 401:
             raise NanitAuthError("Access token invalid")
@@ -730,7 +763,9 @@ class NanitRestClient:
         try:
             body = await resp.json()
         except (TimeoutError, aiohttp.ClientError, ValueError) as err:
-            raise NanitConnectionError(f"Invalid events response: {err}") from err
+            failure = type(err).__name__
+        if failure is not None:
+            raise NanitConnectionError(f"Invalid events response: {failure}")
 
         return [
             CloudEvent(
@@ -809,9 +844,9 @@ class NanitRestClient:
         aiohttp's errors can quote the request URL, and with it the baby's
         uid, which diagnostics and a logged traceback would show
         unredacted. So every error here is fixed text with only an error's
-        type or an HTTP status, and is raised outside the handler that
-        caught the original: nothing of it is chained as a cause or context.
-        The response is released on every way out.
+        type, the host or an HTTP status, and is raised outside the handler
+        that caught the original: nothing of it is chained as a cause or
+        context. The response is released on every way out.
         """
         failure: str | None = None
         try:
@@ -822,9 +857,9 @@ class NanitRestClient:
                 timeout=_DEFAULT_TIMEOUT,
             )
         except (TimeoutError, aiohttp.ClientError) as err:
-            failure = type(err).__name__
+            failure = _request_failure("Calendar fetch", self._base_url, err)
         if failure is not None:
-            raise NanitConnectionError(f"Calendar fetch failed: {failure}")
+            raise NanitConnectionError(failure)
 
         body: bytes | None = None
         try:
@@ -840,7 +875,7 @@ class NanitRestClient:
                 raise NanitRateLimited(
                     "Calendar fetch", _retry_after(resp.headers.get("Retry-After"))
                 )
-            # Like _classify_http_error, without chaining aiohttp's error.
+            # Like _classify_http_error.
             if not resp.ok:
                 raise NanitConnectionError(f"Calendar fetch failed with HTTP {resp.status}")
             # The check resp.json() makes, by the name of the error it raises.
@@ -871,6 +906,8 @@ class NanitRestClient:
         baby_uid: str,
     ) -> list[SpeakerCandidate]:
         """List the account's Sound & Light Machines from a baby's pairing view."""
+        # As for udtokens: the URL carries the baby's uid.
+        failure: str | None = None
         try:
             resp = await self._session.get(
                 f"{self._base_url}/babies/{baby_uid}/candidates/speakers",
@@ -878,7 +915,9 @@ class NanitRestClient:
                 timeout=_DEFAULT_TIMEOUT,
             )
         except (TimeoutError, aiohttp.ClientError) as err:
-            raise NanitConnectionError(str(err) or type(err).__name__) from err
+            failure = _request_failure("Speaker candidates fetch", self._base_url, err)
+        if failure is not None:
+            raise NanitConnectionError(failure)
 
         if resp.status == 401:
             raise NanitAuthError("Access token invalid")
@@ -887,7 +926,9 @@ class NanitRestClient:
         try:
             body = await resp.json()
         except (TimeoutError, aiohttp.ClientError, ValueError) as err:
-            raise NanitConnectionError(f"Invalid speaker candidates response: {err}") from err
+            failure = type(err).__name__
+        if failure is not None:
+            raise NanitConnectionError(f"Invalid speaker candidates response: {failure}")
 
         rows = body.get("speakers") if isinstance(body, dict) else None
         if not isinstance(rows, list):

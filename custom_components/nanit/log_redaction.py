@@ -11,8 +11,14 @@ a logger does not apply to records from its child loggers, so it has to sit on t
 that prints the URL. For the stream worker that is a per-camera logger: Home Assistant creates
 each camera's stream with ``stream_label=<entity_id>`` and logs it under
 ``homeassistant.components.stream.stream.<entity_id>``, so each camera entity attaches the filter
-to its own stream logger. go2rtc relays its output through one fixed logger, covered globally,
-and so does ha-ffmpeg, which logs its command line when a still is read from the stream.
+to its own stream logger. go2rtc relays its output through one fixed logger, covered globally.
+So do ha-ffmpeg, which logs its command line when a still is read from the stream, and HomeKit
+Bridge, which logs ffmpeg's own output.
+
+The Sound & Light sockets authenticate with ``Authorization: token <token>``: the access token
+on the cloud relay and a per-device token on the local socket. With debug logging on for
+``websockets``, the library logs every handshake header on ``websockets.client``, so the same
+filter masks the Authorization value there too.
 """
 
 from __future__ import annotations
@@ -32,7 +38,14 @@ STREAM_LOGGERS = (
     # ha-ffmpeg logs each ffmpeg command line, input URL included, when the
     # camera takes a still from the live stream.
     "haffmpeg.core",
+    # HomeKit Bridge logs each line ffmpeg writes at DEBUG, and ffmpeg names
+    # its input URL ("Input #0, flv, from '<url>':").
+    "homeassistant.components.homekit.type_cameras",
 )
+# websockets logs each request header at DEBUG as "> <name>: <value>"
+# (ClientProtocol.send_request) on this logger, for every websockets client in
+# the process.
+HANDSHAKE_LOGGERS = ("websockets.client",)
 
 # The baby uid has no dots, and the token is a JWT: base64url segments joined by
 # dots. The host may carry a port, and the slashes may be percent-encoded.
@@ -54,6 +67,11 @@ _LOCAL_FLV_SECRET = re.compile(
 _LOCAL_PUSH_KEY = re.compile(
     r"(rtmps?://(?!media-secured\.nanit\.com)[^/\s]+/nanit/)[A-Za-z0-9_\-]+", re.IGNORECASE
 )
+# The scheme word stays ("token" or "Bearer"), so the line still shows how the
+# client authenticated. The rest of the line is the credential.
+_AUTHORIZATION_VALUE = re.compile(
+    r"(Authorization:[ \t]*(?:(?:token|bearer|basic)[ \t]+)?)[^\r\n]+", re.IGNORECASE
+)
 _REDACTED = "***"
 _FORMATTER = logging.Formatter()
 
@@ -61,10 +79,11 @@ _DATA_KEY = f"{DOMAIN}_stream_token_filter"
 
 
 def redact_stream_token(text: str) -> str:
-    """Mask the access token in any Nanit stream URL in ``text``."""
+    """Mask the token in any Nanit stream URL or Authorization header in ``text``."""
     text = _STREAM_TOKEN.sub(rf"\g<1>{_REDACTED}", text)
     text = _LOCAL_FLV_SECRET.sub(rf"\g<1>{_REDACTED}", text)
-    return _LOCAL_PUSH_KEY.sub(rf"\g<1>{_REDACTED}", text)
+    text = _LOCAL_PUSH_KEY.sub(rf"\g<1>{_REDACTED}", text)
+    return _AUTHORIZATION_VALUE.sub(rf"\g<1>{_REDACTED}", text)
 
 
 class StreamTokenFilter(logging.Filter):
@@ -97,7 +116,7 @@ _FILTER = StreamTokenFilter()
 @callback
 def async_install_stream_token_filter(hass: HomeAssistant, entry_id: str) -> None:
     """Install the filter, and record that this entry needs it."""
-    for name in STREAM_LOGGERS:
+    for name in (*STREAM_LOGGERS, *HANDSHAKE_LOGGERS):
         logging.getLogger(name).addFilter(_FILTER)
     hass.data.setdefault(_DATA_KEY, set()).add(entry_id)
 
@@ -110,7 +129,7 @@ def async_remove_stream_token_filter(hass: HomeAssistant, entry_id: str) -> None
     if entries:
         return
     hass.data.pop(_DATA_KEY, None)
-    for name in STREAM_LOGGERS:
+    for name in (*STREAM_LOGGERS, *HANDSHAKE_LOGGERS):
         logging.getLogger(name).removeFilter(_FILTER)
 
 

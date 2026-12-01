@@ -49,7 +49,7 @@ from .coordinator import (
     NanitPushCoordinator,
     NanitSoundLightCoordinator,
 )
-from .sanitize import display_name, speaker_display_name
+from .sanitize import display_name, markdown_text, speaker_display_name
 from .sl_discovery import make_local_host_resolver
 
 if TYPE_CHECKING:
@@ -435,7 +435,7 @@ class NanitHub:
                         severity=ir.IssueSeverity.WARNING,
                         translation_key="camera_connection_failed",
                         translation_placeholders={
-                            "camera_name": display_name(baby.name, baby.uid),
+                            "camera_name": markdown_text(display_name(baby.name, baby.uid)),
                             "error": str(result),
                         },
                     )
@@ -576,7 +576,7 @@ class NanitHub:
     async def _async_get_babies_fetch(self) -> BabiesFetch:
         """Fetch babies as ``async_get_babies_tolerant`` does, with the rows skipped."""
         try:
-            return await self._client.async_get_babies_result()
+            fetch = await self._client.async_get_babies_result()
         except KeyError:
             _LOGGER.debug(
                 "aionanit could not parse /babies (baby without camera?); "
@@ -584,6 +584,17 @@ class NanitHub:
                 exc_info=True,
             )
             return await self._async_get_babies_raw()
+        # The library takes any non-empty uid. Checked like the speaker uids,
+        # and a skipped row counts as dropped.
+        babies = tuple(
+            baby
+            for baby in fetch.babies
+            if _clean_uid(baby.uid) and (not baby.camera_uid or _clean_uid(baby.camera_uid))
+        )
+        if len(babies) == len(fetch.babies):
+            return fetch
+        _LOGGER.debug("Skipping /babies rows without a usable uid or camera uid")
+        return BabiesFetch(babies=babies, dropped=fetch.dropped + len(fetch.babies) - len(babies))
 
     async def _async_get_babies_raw(self) -> BabiesFetch:
         """Parse /babies directly, allowing camera-less babies.

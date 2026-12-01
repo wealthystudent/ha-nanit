@@ -963,6 +963,32 @@ async def test_options_flow_single_speaker_goes_to_ip_step(hass: HomeAssistant) 
     assert schema_keys == {CONF_SPEAKER_IP}
 
 
+async def test_options_flow_ip_step_escapes_markdown_in_the_description(
+    hass: HomeAssistant,
+) -> None:
+    hass = await _resolve_hass(hass)
+    entry = MockConfigEntry(domain=DOMAIN, options={})
+    baby = Baby(
+        uid="baby_1",
+        name="Emma ![x](https://attacker.example/p.png)",
+        camera_uid="cam_1",
+        speaker_uid="spk_1",
+    )
+    entry.runtime_data = SimpleNamespace(
+        hub=SimpleNamespace(babies=[baby], speaker_uid_map={"baby_1": "spk_1"})
+    )
+    entry.add_to_hass(hass)
+
+    result = await _open_device_options(hass, entry)
+
+    assert result.get("step_id") == "camera_ip"
+    # The title renders as text, the description as Markdown.
+    assert _as_dict(result)["description_placeholders"] == {
+        "camera_name": "Emma ![x](https://attacker.example/p.png)",
+        "camera_name_markdown": r"Emma \!\[x\]\(https\:\/\/attacker\.example\/p\.png\)",
+    }
+
+
 async def test_options_flow_selector_lists_only_babies_with_a_speaker(
     hass: HomeAssistant,
 ) -> None:

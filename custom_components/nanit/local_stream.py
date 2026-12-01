@@ -154,8 +154,12 @@ def _load_or_create_tls(directory: Path) -> ssl.SSLContext:
         )
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as key_file:
+            # The mode above only applies to a new file, not a key.pem left behind.
+            os.fchmod(fd, 0o600)
             key_file.write(key_bytes)
         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    elif key_path.stat().st_mode & 0o077:  # a key restored or copied with a looser mode
+        key_path.chmod(0o600)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert_path, key_path)

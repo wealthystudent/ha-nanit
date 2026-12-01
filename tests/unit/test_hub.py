@@ -230,6 +230,28 @@ async def test_camera_connection_failure_creates_repair_issue(
     }
 
 
+async def test_repair_issue_escapes_markdown_in_the_camera_name(
+    hass: HomeAssistant, mock_nanit_client
+) -> None:
+    # The issue description is Markdown, and the name comes from the Nanit app.
+    baby = Baby(uid="baby_1", name="Emma [Fix now](https://attacker.example)", camera_uid="cam_1")
+    mock_nanit_client.async_get_babies.return_value = [baby]
+    hub = NanitHub(hass, MagicMock(), _make_entry(hass))
+
+    with (
+        patch("custom_components.nanit.hub.NanitPushCoordinator") as push_cls,
+        patch("custom_components.nanit.hub.ir.async_create_issue") as mock_create_issue,
+        pytest.raises(NanitConnectionError),
+    ):
+        push_cls.return_value = MagicMock(
+            async_setup=AsyncMock(side_effect=NanitConnectionError("unreachable"))
+        )
+        await hub.async_setup()
+
+    placeholders = mock_create_issue.call_args.kwargs["translation_placeholders"]
+    assert placeholders["camera_name"] == (r"Emma \[Fix now\]\(https\:\/\/attacker\.example\)")
+
+
 async def test_successful_camera_setup_deletes_repair_issue(
     hass: HomeAssistant, mock_nanit_client
 ) -> None:
@@ -1169,8 +1191,14 @@ async def _set_up_twice(
 @pytest.mark.parametrize("fallback", [False, True], ids=["library", "fallback"])
 @pytest.mark.parametrize(
     "unreadable",
-    [None, {**_ROW_2, "uid": 12345}, {**_ROW_2, "camera_uid": {"uid": "cam_2"}}],
-    ids=["null_row", "numeric_uid", "object_camera_uid"],
+    [
+        None,
+        {**_ROW_2, "uid": 12345},
+        {**_ROW_2, "camera_uid": {"uid": "cam_2"}},
+        {**_ROW_2, "uid": "../baby_2"},
+        {**_ROW_2, "camera_uid": "cam_2/../x"},
+    ],
+    ids=["null_row", "numeric_uid", "object_camera_uid", "bad_uid", "bad_camera_uid"],
 )
 async def test_an_unreadable_baby_row_keeps_its_registered_device(
     hass: HomeAssistant, mock_nanit_client, unreadable: object, fallback: bool

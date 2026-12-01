@@ -45,7 +45,7 @@ from .const import (
     local_stream_default,
 )
 from .hub import NanitHub, _clean_uid
-from .sanitize import display_name
+from .sanitize import display_name, markdown_text
 
 # Home Assistant types its flow schemas with probatio from 2026.10. At runtime
 # it has aliased voluptuous to probatio since 2026.9, and older versions ship
@@ -714,9 +714,14 @@ class NanitOptionsFlow(OptionsFlow):
             ): cv.string
         }
 
+        # The title is plain text, the description Markdown.
+        camera_name = display_name(baby.name, baby.uid)
         return self.async_show_form(
             step_id="camera_ip",
             data_schema=vol.Schema(schema_fields),
-            description_placeholders={"camera_name": display_name(baby.name, baby.uid)},
+            description_placeholders={
+                "camera_name": camera_name,
+                "camera_name_markdown": markdown_text(camera_name),
+            },
             errors=errors,
         )

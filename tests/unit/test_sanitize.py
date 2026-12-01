@@ -6,7 +6,7 @@ import re
 
 import pytest
 
-from custom_components.nanit.sanitize import display_name, sanitize_name
+from custom_components.nanit.sanitize import display_name, markdown_text, sanitize_name
 
 
 def test_plain_name_unchanged() -> None:
@@ -112,3 +112,25 @@ def test_display_name_with_empty_falls_back_to_uid() -> None:
 
 def test_display_name_with_html_only_falls_back_to_uid() -> None:
     assert display_name("<script></script>", "abc12345") == "Baby abc12345"
+
+
+def test_markdown_text_leaves_a_plain_name() -> None:
+    assert markdown_text("Nursery 2") == "Nursery 2"
+
+
+def test_markdown_text_breaks_links_and_images() -> None:
+    # A name set in the Nanit app, shown in a repair or options description.
+    name = sanitize_name(
+        "Emma ![x](https://attacker.example/p.png) [Fix now](https://attacker.example/login)"
+    )
+    shown = markdown_text(name)
+    assert "](" not in shown
+    assert "![" not in shown
+    assert "https://" not in shown
+    assert re.sub(r"\\(.)", r"\1", shown) == name
+
+
+def test_markdown_text_escapes_every_ascii_punctuation() -> None:
+    punctuation = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+    assert markdown_text(punctuation) == "".join("\\" + c for c in punctuation)
+    assert markdown_text("Bébé 🍼") == "Bébé 🍼"

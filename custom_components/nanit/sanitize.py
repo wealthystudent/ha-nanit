@@ -11,6 +11,8 @@ import re
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 # A "<" that a browser would read as the start of a tag, comment or end tag.
 _TAG_OPENER_RE = re.compile(r"<(?=[A-Za-z/!?])")
+# ASCII punctuation, which Markdown lets a backslash escape.
+_MARKDOWN_PUNCTUATION_RE = re.compile(r"([!-/:-@\[-`{-~])")
 
 
 def sanitize_name(value: str | None) -> str:
@@ -43,6 +45,17 @@ def display_name(value: str | None, uid: str) -> str:
     """Return a sanitized display name with a UID-based fallback for unnamed babies."""
     name = sanitize_name(value)
     return name if name else f"Baby {uid[:8]}"
+
+
+def markdown_text(value: str) -> str:
+    """Escape a name for text rendered as Markdown (repair and flow descriptions).
+
+    Names come from the Nanit app, so without this one could add a link or
+    an image that loads from any host. Every ASCII punctuation character is
+    escaped, which also stops bare URLs and emails from becoming links.
+    Entity and device names render as text and must not go through this.
+    """
+    return _MARKDOWN_PUNCTUATION_RE.sub(r"\\\1", value)
 
 
 def speaker_display_name(value: str | None, uid: str) -> str:

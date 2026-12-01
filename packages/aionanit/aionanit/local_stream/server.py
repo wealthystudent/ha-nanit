@@ -40,6 +40,21 @@ MAX_REJECTION_WARNINGS = 5
 HEADER_WAIT = 10.0
 CLOSE_TIMEOUT = 2.0
 APP_NAME = "nanit"
+# Listed rather than taken from is_private, which also counts 6to4 and
+# Teredo, and those reach a host from the internet through public relays.
+_LOCAL_NETWORKS = tuple(
+    ipaddress.ip_network(net)
+    for net in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "127.0.0.0/8",
+        "fc00::/7",
+        "fe80::/10",
+        "::1/128",
+    )
+)
 
 
 def peer_is_local(peer: str | None) -> bool:
@@ -58,7 +73,7 @@ def peer_is_local(peer: str | None) -> bool:
         return False
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    return addr.is_private or addr.is_link_local or addr.is_loopback
+    return any(addr in net for net in _LOCAL_NETWORKS)
 
 
 _ids = itertools.count(1)

@@ -594,6 +594,26 @@ def test_tls_material_is_created_once(tmp_path: Path) -> None:
     assert (tmp_path / "key.pem").stat().st_mode & 0o777 == 0o600
 
 
+def test_a_new_key_tightens_a_key_file_left_behind(tmp_path: Path) -> None:
+    # No cert, so a new key is written into the file that is already there.
+    key_path = tmp_path / "key.pem"
+    key_path.write_bytes(b"old")
+    key_path.chmod(0o644)
+    ls._load_or_create_tls(tmp_path)
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    assert key_path.read_bytes() != b"old"
+
+
+def test_a_reused_key_is_tightened(tmp_path: Path) -> None:
+    ls._load_or_create_tls(tmp_path)
+    key_path = tmp_path / "key.pem"
+    key = key_path.read_bytes()
+    key_path.chmod(0o644)
+    ls._load_or_create_tls(tmp_path)
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    assert key_path.read_bytes() == key
+
+
 # ----------------------------------------------------------------------
 # Redaction and diagnostics
 # ----------------------------------------------------------------------

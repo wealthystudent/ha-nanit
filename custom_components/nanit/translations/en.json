@@ -72,7 +72,7 @@
       },
       "camera_ip": {
         "title": "Sound & Light IP for {camera_name}",
-        "description": "Enter the local IP address of **{camera_name}**'s Sound & Light Machine to use it over your network. Leave blank to find it automatically.",
+        "description": "Enter the local IP address of **{camera_name_markdown}**'s Sound & Light Machine to use it over your network. Leave blank to find it automatically.",
         "data": {
           "speaker_ip": "Sound & Light Machine IP Address"
         }

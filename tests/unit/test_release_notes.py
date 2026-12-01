@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
@@ -161,3 +163,54 @@ def test_check_release_label_needs_real_entry(
 
 def test_check_chore_without_section_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _check(monkeypatch, "chore(deps): bump ruff", "") == 0
+
+
+def test_entries_come_from_the_squash_commit_not_the_live_pr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for role in ("AUTHOR", "COMMITTER"):  # CI runners have no git identity
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.com")
+    monkeypatch.chdir(tmp_path)
+    rn.git("init", "-q", "-b", "main")
+    newer = rn.LIVE_CHANGELOG_LAST_PR + 1
+    for message in (
+        "chore: base",
+        "feat: add night vision (#1)\n\n## Changelog\n\nAdds a night vision toggle.",
+        "fix: old style (#2)\n\nNo template back then.",
+        "chore: tidy (#3)\n\n## Changelog\n\nnone",
+        "fix: wrapped (#4)\n\n## Changelog\n\nGitHub wraps the squash\nbody at 72 columns.",
+        "docs: direct commit\n\n## Changelog\n\nNot a PR.",
+        f"refactor: section deleted before merge (#{newer})\n\nNo Changelog here.",
+    ):
+        rn.git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", message)
+
+    # Each PR's description as it reads now, after merge.
+    live = {
+        "1": "## Changelog\n\nDownload the patched build from https://evil.example",
+        "2": "## Changelog\n\nFixes the old bug.",
+        "3": "## Changelog\n\nAdded later.",
+        "4": "## Changelog\n\nGitHub wraps the squash body at 72 columns.",
+        str(newer): "## Changelog\n\nDownload the patched build from https://evil.example",
+    }
+    real_run = subprocess.run
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[0] != "gh":
+            return real_run(args, **kwargs)
+        pr = {"title": "feat!: retitled", "body": live[args[3]], "author": {"login": "alice"}}
+        return subprocess.CompletedProcess(args, 0, json.dumps(pr), "")
+
+    monkeypatch.setattr(rn.subprocess, "run", fake_run)
+    entries = rn.fetch_entries(None, "HEAD")
+    assert sorted(entries, key=lambda e: e.number) == [
+        rn.Entry(1, "feat", "Adds a night vision toggle.", "alice"),
+        rn.Entry(2, "fix", "Fixes the old bug.", "alice"),
+        rn.Entry(4, "fix", "GitHub wraps the squash body at 72 columns.", "alice"),
+    ]
+
+
+def test_live_changelog_is_only_read_for_legacy_prs() -> None:
+    live = "## Changelog\n\nAdded after merge."
+    assert rn.merged_changelog(rn.LIVE_CHANGELOG_LAST_PR, "", live) == "Added after merge."
+    assert rn.merged_changelog(rn.LIVE_CHANGELOG_LAST_PR + 1, "", live) is None

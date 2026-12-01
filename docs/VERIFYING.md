@@ -34,7 +34,7 @@ just verify areas    # what a change to each part of the repo must show
 | `library` | aionanit tests | |
 | `card` | the committed card bundle matches `frontend/src` (when the card changed) | `just card` |
 | `protobuf` | generated code matches the `.proto` (when it changed, with protoc 29.5) | regenerate |
-| `tree` | nothing uncommitted, so the receipt describes what you push | commit |
+| `tree` | nothing uncommitted, so the receipt describes what you push | commit what belongs to the change, delete or ignore the rest; never commit local data with tokens |
 | `signed` | every commit on the branch is signed | [Signed commits](../CONTRIBUTING.md#signed-commits) |
 | `credit` | no AI co-author trailers or "generated with" lines | reword the commit |
 | `messages` | conventional commit subjects (a warning: only the PR title reaches `main`) | |

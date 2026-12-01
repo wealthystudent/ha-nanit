@@ -327,6 +327,47 @@ def test_is_signed_reads_the_signature_header(monkeypatch: pytest.MonkeyPatch) -
     assert not verify.is_signed("u")
 
 
+def test_dirty_tree_lists_the_files_and_warns_about_local_data(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dirty = "?? dev/ha-config/\n M tools/verify.py"
+    tree = verify.branch_checks("origin/main", [], dirty)[0]
+    assert (tree.status, tree.name) == ("fail", "tree")
+    verify.print_checks([tree])
+    verify.print_fixes([tree])
+    out = capsys.readouterr().out
+    assert "  fail  tree      2 uncommitted or untracked files\n" in out
+    assert "?? dev/ha-config/" in out
+    assert "   M tools/verify.py" in out  # the status column stays aligned
+    assert "never commit local data such as dev/ha-config/" in out
+
+
+def test_git_status_keeps_the_first_status_column(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import subprocess
+
+    for role in ("AUTHOR", "COMMITTER"):  # CI runners have no git identity
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "test@example.com")
+    subprocess.run(["git", "init", "-q", "-b", "main", str(tmp_path)], check=True)
+    monkeypatch.setattr(verify, "ROOT", tmp_path)
+    (tmp_path / "a").write_text("1")
+    verify.git("add", "a")
+    verify.git("commit", "-q", "--no-gpg-sign", "-m", "chore: a")
+    (tmp_path / "a").write_text("2")
+    (tmp_path / "b").write_text("1")
+    assert verify.git_status() == " M a\n?? b"
+
+
+def test_dirty_tree_list_is_capped() -> None:
+    dirty = "\n".join(f"?? f{i}" for i in range(25))
+    detail = verify.branch_checks("origin/main", [], dirty)[0].detail
+    assert "?? f19" in detail
+    assert "?? f20" not in detail
+    assert detail.endswith("and 5 more")
+
+
 # ─── CI (PR Metadata) ─────────────────────────────────────────────────
 
 

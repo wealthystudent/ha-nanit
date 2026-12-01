@@ -130,6 +130,14 @@ def git(*args: str) -> str:
     return result.stdout.strip()
 
 
+def git_status() -> str:
+    """`git status --porcelain`, keeping the status column of its first line."""
+    result = run("git", "status", "--porcelain", "--untracked-files=normal")
+    if result.returncode != 0:
+        raise RuntimeError(f"git status: {result.stderr.strip()}")
+    return result.stdout.rstrip()
+
+
 def upstream_remote() -> str:
     """The remote that points at wealthystudent/ha-nanit (origin, or upstream in a fork)."""
     for line in git("remote", "-v").splitlines():
@@ -371,13 +379,18 @@ def branch_checks(base_ref: str, commits: list[str], dirty: str) -> list[Check]:
     checks: list[Check] = []
 
     if dirty:
+        files = dirty.splitlines()
+        listed = "\n".join(f"  {f}" for f in files[:20])
+        if len(files) > 20:
+            listed += f"\n  and {len(files) - 20} more"
         checks.append(
             Check(
                 "fail",
                 "tree",
-                f"{len(dirty.splitlines())} uncommitted or untracked files",
-                "Commit them (or add them to .gitignore): the receipt must describe exactly "
-                "what you push.",
+                f"{len(files)} uncommitted or untracked files\n{listed}",
+                "Check each file before you commit it: the receipt must describe exactly what "
+                "you push. Delete or .gitignore what doesn't belong, and never commit local "
+                "data such as dev/ha-config/ or .nanit-session, which hold tokens.",
             )
         )
     else:
@@ -716,7 +729,7 @@ def print_fixes(checks: list[Check]) -> None:
 def cmd_verify(*, full: bool) -> int:
     base_ref, merge_base, commits, files = context()
     areas, unmapped = areas_for(files)
-    dirty = git("status", "--porcelain", "--untracked-files=normal")
+    dirty = git_status()
     checks = code_checks(areas, clean=not dirty) if full else []
     checks += branch_checks(base_ref, commits, dirty)
     checks += pr_check(commits, full=full)

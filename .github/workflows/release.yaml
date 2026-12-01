@@ -41,6 +41,7 @@ jobs:
       actions: read # read the release-stable environment's protection rules
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
       is_stable: ${{ steps.meta.outputs.is_stable }}
       semver: ${{ steps.meta.outputs.semver }}
       pep440: ${{ steps.meta.outputs.pep440 }}
@@ -69,18 +70,20 @@ jobs:
             exit 1
           fi
 
-          if ! git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+          # Later jobs check out this commit, not the tag name: checkout
+          # prefers a branch over a tag of the same name.
+          if ! sha=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
             echo "::error::Tag $TAG does not exist"
             exit 1
           fi
           # Only reviewed code ships: the tag must point into main's history.
-          if ! git merge-base --is-ancestor "$TAG" origin/main; then
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
             echo "::error::Tag $TAG is not on main"
             exit 1
           fi
           # The gate below is main's ci.yaml run against the tag's tree, which
           # needs uv.lock. Tags from before the uv pipeline can't be rebuilt.
-          if ! git cat-file -e "$TAG:uv.lock" 2> /dev/null; then
+          if ! git cat-file -e "$sha:uv.lock" 2> /dev/null; then
             echo "::error::Tag $TAG predates the uv pipeline and can't be rebuilt"
             exit 1
           fi
@@ -98,6 +101,7 @@ jobs:
 
           {
             echo "tag=$TAG"
+            echo "sha=$sha"
             echo "is_stable=$is_stable"
             echo "semver=$semver"
             echo "pep440=$pep440"
@@ -130,7 +134,8 @@ jobs:
     # The exact checks a PR runs, against the tagged commit.
     uses: ./.github/workflows/ci.yaml
     with:
-      ref: ${{ needs.resolve.outputs.tag }}
+      ref: ${{ needs.resolve.outputs.sha }}
+      no-cache: true
 
   build:
     name: Build
@@ -143,12 +148,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          # Never restore a cache on the way to PyPI: any job on main can
+          # write it, including the unpinned hassfest and HACS actions.
+          enable-cache: false
 
       - name: Inject version from tag
         # Version files on main hold a 0.0.0 placeholder; the tag is the
@@ -159,13 +170,24 @@ jobs:
           PEP440: ${{ needs.resolve.outputs.pep440 }}
         run: |
           sed -i "s/^version = \".*\"/version = \"$PEP440\"/" packages/aionanit/pyproject.toml
+          cp custom_components/nanit/manifest.json "$RUNNER_TEMP/manifest.json"
           jq --arg v "$SEMVER" --arg r "aionanit==$PEP440" \
             '.version = $v | .requirements |= map(if startswith("aionanit") then $r else . end)' \
             custom_components/nanit/manifest.json > manifest.json.tmp
           mv manifest.json.tmp custom_components/nanit/manifest.json
           grep -q "^version = \"$PEP440\"" packages/aionanit/pyproject.toml
-          jq -e --arg r "aionanit==$PEP440" '.requirements | index($r)' \
-            custom_components/nanit/manifest.json > /dev/null
+          # Only the aionanit pin may change. Replacing the whole list once
+          # dropped websockets from every release.
+          if ! jq -en --arg r "aionanit==$PEP440" \
+            --slurpfile old "$RUNNER_TEMP/manifest.json" \
+            --slurpfile new custom_components/nanit/manifest.json '
+              def others: map(select(startswith("aionanit") | not));
+              ($old[0].requirements | length) == ($new[0].requirements | length)
+              and ($old[0].requirements | others) == ($new[0].requirements | others)
+              and ($new[0].requirements | index($r)) != null' > /dev/null; then
+            echo "::error::Version stamping changed the manifest requirements beyond the aionanit pin"
+            exit 1
+          fi
 
       - name: Build aionanit
         run: uv build --package aionanit --out-dir dist/

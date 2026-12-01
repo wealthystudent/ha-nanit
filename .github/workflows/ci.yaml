@@ -11,15 +11,20 @@ on:
   workflow_call:
     inputs:
       ref:
-        description: Git ref to check out (the release workflow passes its tag)
+        description: Git ref to check out (the release workflow passes the tag's commit)
         type: string
         default: ""
+      no-cache:
+        description: Skip the uv cache (the release gate sets this)
+        type: boolean
+        default: false
 
 # PR pushes share a group per PR, so a newer push cancels the older run.
-# Main pushes and release gates get a group of their own (commit or tag), so
-# a burst of merges never cancels a queued run on main.
+# Main pushes get a group per commit, so a burst of merges never cancels a
+# queued run on main. A release gate gets its release run's own group, so it
+# never waits on main's run for the same commit.
 concurrency:
-  group: ci-${{ inputs.ref || (github.event_name == 'pull_request' && github.ref) || github.sha }}
+  group: ci-${{ inputs.ref && format('release-{0}', github.run_id) || (github.event_name == 'pull_request' && github.ref) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -41,8 +46,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
-          enable-cache: true
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          enable-cache: ${{ !inputs.no-cache }}
 
       - name: Install dependencies
         # Python version from .python-version, packages from uv.lock; fails
@@ -67,8 +75,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
-          enable-cache: true
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          enable-cache: ${{ !inputs.no-cache }}
 
       - name: Install dependencies
         run: uv sync --locked
@@ -89,8 +100,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
-          enable-cache: true
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          enable-cache: ${{ !inputs.no-cache }}
 
       - name: Install dependencies
         run: uv sync --locked
@@ -121,7 +135,10 @@ jobs:
       # the one the locked jobs and the release build restore.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           enable-cache: false
 
       - name: Install Home Assistant 2025.12.0
@@ -164,7 +181,10 @@ jobs:
       # the cache the locked jobs and the release build restore.
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
           enable-cache: false
 
       - name: Install the newest Home Assistant
@@ -202,8 +222,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
-          enable-cache: true
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          enable-cache: ${{ !inputs.no-cache }}
 
       - name: Install dependencies
         # The library without Home Assistant installed. Versions still come
@@ -306,7 +329,11 @@ jobs:
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.10" # at or above required-version in pyproject.toml
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz (what these runners
+          # fetch). setup-uv v10.3.3 only has hashes up to 0.13.6 built in.
+          checksum: "bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c"
+          enable-cache: ${{ !inputs.no-cache }}
 
       - name: zizmor
         env:

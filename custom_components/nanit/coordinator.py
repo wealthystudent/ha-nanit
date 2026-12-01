@@ -31,8 +31,10 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.typing import UNDEFINED
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -64,6 +66,8 @@ from .const import (
     DOMAIN,
     NETWORK_POLL_INTERVAL,
 )
+from .device_links import async_get_device
+from .sanitize import device_string
 
 if TYPE_CHECKING:
     from aionanit import NanitCamera
@@ -190,6 +194,29 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
             self._start_breathing_timer()
 
         self.async_set_updated_data(event.state)
+        if event.kind is CameraEventKind.STATUS_UPDATE:
+            self.async_update_device_versions()
+
+    @callback
+    def async_update_device_versions(self) -> None:
+        """Copy the camera's firmware and hardware versions to its device.
+
+        A version the camera left out keeps the one the device has.
+        """
+        status = self.camera.state.status
+        firmware = device_string(status.firmware_version)
+        hardware = device_string(status.hardware_version)
+        if firmware is None and hardware is None:
+            return
+        dev_reg = dr.async_get(self.hass)
+        device = async_get_device(dev_reg, (DOMAIN, self.camera.uid), self.config_entry.entry_id)
+        if device is None:
+            return
+        dev_reg.async_update_device(
+            device.id,
+            sw_version=firmware or UNDEFINED,
+            hw_version=hardware or UNDEFINED,
+        )
 
     @callback
     def _on_breathing_stale(self, _now: object) -> None:

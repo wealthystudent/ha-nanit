@@ -1404,6 +1404,172 @@ async def test_credentials_duplicate_of_legacy_camera_uid_entry_aborts(
     assert result_data.get("reason") == "already_configured"
 
 
+def _reauth_entry(hass: HomeAssistant) -> MockConfigEntry:
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_ACCESS_TOKEN: "old_access",
+            CONF_REFRESH_TOKEN: "old_refresh",
+            CONF_EMAIL: MOCK_EMAIL,
+        },
+        unique_id=MOCK_EMAIL,
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+async def test_reauth_with_another_account_aborts_and_keeps_the_tokens(
+    hass: HomeAssistant,
+    mock_config_flow_client,
+) -> None:
+    """Signing in to a different account must not swap this entry's account."""
+    hass = await _resolve_hass(hass)
+    entry = _reauth_entry(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": entry.entry_id},
+        data=entry.data,
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_EMAIL: "other@example.com", CONF_PASSWORD: MOCK_PASSWORD},
+    )
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "reauth_email_mismatch"
+    assert entry.data[CONF_ACCESS_TOKEN] == "old_access"
+    assert entry.data[CONF_REFRESH_TOKEN] == "old_refresh"
+    assert entry.data[CONF_EMAIL] == MOCK_EMAIL
+
+
+async def test_reauth_email_matches_regardless_of_case_and_spaces(
+    hass: HomeAssistant,
+    mock_config_flow_client,
+) -> None:
+    hass = await _resolve_hass(hass)
+    entry = _reauth_entry(hass)
+
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": "reauth", "entry_id": entry.entry_id},
+        data=entry.data,
+    )
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_EMAIL: " Test@Example.COM ", CONF_PASSWORD: MOCK_PASSWORD},
+    )
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "reauth_successful"
+    assert entry.data[CONF_ACCESS_TOKEN] == MOCK_ACCESS_TOKEN
+    assert entry.data[CONF_EMAIL] == MOCK_EMAIL
+
+
+async def test_entry_added_during_login_aborts_the_flow(
+    hass: HomeAssistant,
+    mock_config_flow_client,
+) -> None:
+    """The duplicate check runs again after login, for a flow that finished meanwhile."""
+    hass = await _resolve_hass(hass)
+    login_result = mock_config_flow_client.async_login.return_value
+
+    async def login_while_another_flow_finishes(*_args: Any) -> dict[str, str]:
+        MockConfigEntry(
+            domain=DOMAIN, data={CONF_EMAIL: MOCK_EMAIL}, unique_id="cam_legacy_uid"
+        ).add_to_hass(hass)
+        return login_result
+
+    mock_config_flow_client.async_login.side_effect = login_while_another_flow_finishes
+
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD},
+    )
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "already_configured"
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+@pytest.mark.parametrize(
+    ("babies", "title"),
+    [
+        ([MOCK_BABY_1, MOCK_BABY_3], "Nanit (2 cameras)"),
+        ([], "Nanit"),
+        (RuntimeError("babies unavailable"), "Nanit"),
+    ],
+)
+async def test_entry_title(
+    hass: HomeAssistant,
+    mock_config_flow_client,
+    babies: list[Baby] | Exception,
+    title: str,
+) -> None:
+    hass = await _resolve_hass(hass)
+    if isinstance(babies, Exception):
+        mock_config_flow_client.async_get_babies.side_effect = babies
+    else:
+        mock_config_flow_client.async_get_babies.return_value = babies
+
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD},
+    )
+
+    assert result.get("type") is FlowResultType.CREATE_ENTRY
+    assert result.get("title") == title
+
+
+async def test_options_flow_baby_gone_since_the_selector_aborts(hass: HomeAssistant) -> None:
+    """A reload while the dialog is open can drop the baby the user then picks."""
+    hass = await _resolve_hass(hass)
+    entry = MockConfigEntry(domain=DOMAIN, options={})
+    entry.runtime_data = SimpleNamespace(
+        hub=SimpleNamespace(
+            babies=[_BABY_WITH_SPEAKER, _BABY_2_WITH_SPEAKER],
+            speaker_uid_map={"baby_1": "spk_1", "baby_2": "spk_2"},
+        )
+    )
+    entry.add_to_hass(hass)
+
+    result = await _open_device_options(hass, entry)
+    assert result.get("step_id") == "device"
+    baby_3 = Baby(uid="baby_3", name="Den", camera_uid="cam_3", speaker_uid="spk_3")
+    entry.runtime_data.hub = SimpleNamespace(
+        babies=[_BABY_WITH_SPEAKER, baby_3],
+        speaker_uid_map={"baby_1": "spk_1", "baby_3": "spk_3"},
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"device": "baby_2"}
+    )
+
+    assert result.get("type") is FlowResultType.ABORT
+    assert result.get("reason") == "no_speakers"
+    assert entry.options == {}
+
+
+async def test_options_flow_speaker_ip_must_be_an_ip_address(hass: HomeAssistant) -> None:
+    hass = await _resolve_hass(hass)
+    entry = MockConfigEntry(domain=DOMAIN, options={})
+    entry.runtime_data = SimpleNamespace(
+        hub=SimpleNamespace(babies=[_BABY_WITH_SPEAKER], speaker_uid_map={"baby_1": "spk_1"})
+    )
+    entry.add_to_hass(hass)
+
+    result = await _open_device_options(hass, entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_SPEAKER_IP: "nursery.local"}
+    )
+
+    assert result.get("type") is FlowResultType.FORM
+    assert result.get("step_id") == "camera_ip"
+    assert _as_dict(result.get("errors")) == {CONF_SPEAKER_IP: "invalid_ip"}
+    assert entry.options == {}
+
+
 def test_config_flow_minor_version_matches_the_latest_migration() -> None:
     """HA only runs async_migrate_entry when this differs from the entry's minor."""
     assert nanit_config_flow.NanitConfigFlow.MINOR_VERSION == 3

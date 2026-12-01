@@ -475,6 +475,29 @@ async def test_options_step_saves_local_stream_settings(hass: HomeAssistant) -> 
     }
 
 
+async def test_options_step_saves_the_local_stream_address(hass: HomeAssistant) -> None:
+    entry = _entry(hass, {CONF_LOCAL_STREAM_HOST: "192.168.1.5"})
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "local_stream"}
+    )
+    with patch.object(hass.config_entries, "async_reload"):
+        done = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                CONF_LOCAL_STREAM: True,
+                CONF_LOCAL_STREAM_PORT: 1936,
+                CONF_LOCAL_STREAM_HOST: " 192.168.1.20 ",
+            },
+        )
+    assert done["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {
+        CONF_LOCAL_STREAM: True,
+        CONF_LOCAL_STREAM_PORT: 1936,
+        CONF_LOCAL_STREAM_HOST: "192.168.1.20",
+    }
+
+
 # ----------------------------------------------------------------------
 # Repairs
 # ----------------------------------------------------------------------

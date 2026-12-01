@@ -62,6 +62,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🫁 Breathing rate, breathing and breathing alert with Nanit Breathing Wear, read only and disabled by default (see [Breathing monitoring](#breathing-monitoring))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
+- ℹ️ Firmware and hardware version on the camera's device page
 
 **Sound & Light Machine** (works standalone or paired with a camera):
 - Power, sound, and light switches

@@ -6,7 +6,16 @@ import re
 
 import pytest
 
-from custom_components.nanit.sanitize import display_name, markdown_text, sanitize_name
+from custom_components.nanit.sanitize import (
+    device_string,
+    display_name,
+    markdown_text,
+    sanitize_name,
+)
+
+pytestmark = [
+    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
+]
 
 
 def test_plain_name_unchanged() -> None:
@@ -134,3 +143,19 @@ def test_markdown_text_escapes_every_ascii_punctuation() -> None:
     punctuation = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
     assert markdown_text(punctuation) == "".join("\\" + c for c in punctuation)
     assert markdown_text("Bébé 🍼") == "Bébé 🍼"
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("4.1.0", "4.1.0"),
+        ("v" * 100, "v" * 64),
+        ("", None),
+        ("   ", None),
+        ("4.1\x00", None),
+        (None, None),
+        (41, None),
+    ],
+)
+def test_device_string(value: object, expected: str | None) -> None:
+    assert device_string(value) == expected

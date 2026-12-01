@@ -62,3 +62,12 @@ def speaker_display_name(value: str | None, uid: str) -> str:
     """Return a sanitized speaker name with a UID-based fallback for unnamed machines."""
     name = sanitize_name(value)
     return name if name else f"Sound & Light {uid[:8]}"
+
+
+def device_string(value: object, max_len: int = 64) -> str | None:
+    """Clamp a device-reported string such as a firmware version, None if unusable."""
+    # Mirrors aionanit_sl.transport._clean_device_string, which stays self-contained.
+    if not isinstance(value, str):
+        return None
+    value = value[:max_len]
+    return value if value.isprintable() and value.strip() else None

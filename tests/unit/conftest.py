@@ -242,6 +242,36 @@ def mock_nanit_client():
         yield client
 
 
+def _baby_coordinator(args: tuple, *, data: object) -> MagicMock:
+    baby = next(a for a in args if isinstance(a, Baby))
+    return MagicMock(
+        async_config_entry_first_refresh=AsyncMock(),
+        data=data,
+        baby=baby,
+        last_update_success=True,
+    )
+
+
+@pytest.fixture
+def platform_client(mock_nanit_client):
+    """mock_nanit_client for a setup that runs the real entity platforms.
+
+    The cloud and network coordinators belong to their baby and hold what a
+    fetch with nothing in it publishes, so their entities can be added.
+    """
+    with (
+        patch(
+            "custom_components.nanit.hub.NanitCloudCoordinator",
+            side_effect=lambda *a, **_k: _baby_coordinator(a, data=[]),
+        ),
+        patch(
+            "custom_components.nanit.hub.NanitNetworkCoordinator",
+            side_effect=lambda *a, **_k: _baby_coordinator(a, data=None),
+        ),
+    ):
+        yield mock_nanit_client
+
+
 @pytest.fixture
 def mock_config_flow_client():
     """Patch NanitClient for config flow tests (different import path)."""

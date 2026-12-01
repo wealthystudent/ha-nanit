@@ -20,8 +20,7 @@ from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers import config_validation as cv
-from homeassistant.helpers.entity_platform import AddEntitiesCallback, async_get_current_platform
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 from homeassistant.util.system_info import is_official_image
@@ -51,11 +50,7 @@ from .local_stream import (
 from .log_redaction import async_attach_to_camera_stream
 
 if TYPE_CHECKING:
-    import probatio as vol
     from homeassistant.components.stream import Stream
-else:
-    # Home Assistant aliases voluptuous to probatio, see config_flow.py.
-    import voluptuous as vol
 
 PARALLEL_UPDATES = 0
 
@@ -157,16 +152,6 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit camera entities for all cameras on the account."""
-    try:
-        platform = async_get_current_platform()
-    except RuntimeError:
-        platform = None
-    if platform is not None:
-        platform.async_register_entity_service(
-            "reset_stream",
-            {vol.Optional("skip_if_recent", default=False): cv.boolean},
-            "async_reset_stream",
-        )
     read_only = is_read_only(entry)
     local_stream = entry.runtime_data.local_stream
     if local_stream is not None:

@@ -175,7 +175,11 @@ def test_webrtc_stall_is_judged_on_decoded_frames() -> None:
     assert "getVideoPlaybackQuality().totalVideoFrames" in card
     assert "if (framesMoved || frames > 0) this._frameCountMoves = true;" in card
     assert "return this._frameCountMoves ? framesMoved : timeMoved;" in card
-    hidden_branch = card.split("if (document.hidden) {", 1)[1].split("return timeMoved;", 1)[0]
+    hidden_branch, visible = card.split("if (document.hidden) {", 1)[1].split(
+        "return timeMoved;", 1
+    )
+    # The visible verdict reads its own count, not the hidden branch's.
+    assert "const frames = video.getVideoPlaybackQuality().totalVideoFrames;" in visible
     assert (
         "this._lastFrameCount = video.getVideoPlaybackQuality().totalVideoFrames;" in hidden_branch
     )

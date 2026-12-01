@@ -804,7 +804,7 @@ class NanitSoundLight:
         self._fire_event(SoundLightEventKind.STATE_UPDATE)
 
     async def _on_push(self, _speaker_uid: str) -> None:
-        """Handle a real-time push (external change) from the transport."""
+        """Handle a push (external change) or a diagnostics reply from the transport."""
         self._ingest_device_state()
 
     def _on_connection_change(self, _speaker_uid: str) -> None:

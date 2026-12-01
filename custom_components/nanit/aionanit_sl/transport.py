@@ -1616,9 +1616,13 @@ class SoundLightTransport:
                 # device, so it's attached (sticky, see the backend branch).
                 self._mark_attached(speaker_uid)
                 self._resolve_pending_response(speaker_uid, response)
+                # Nothing waits on diagnostics replies, so publish them as
+                # they land, like a push.
+                diagnostics = False
 
                 # Handle status response for sensors (use APK field names)
                 if response.HasField("status"):
+                    diagnostics = True
                     status = response.status
                     _LOGGER.debug("Found Status field in response")
                     _LOGGER.debug(
@@ -1643,10 +1647,12 @@ class SoundLightTransport:
 
                 # WiFi readback (from Network{getStatus}).
                 if response.HasField("networkStatus"):
+                    diagnostics = True
                     self._parse_network(device_state, response.networkStatus)
 
                 # Firmware version readback (from Firmware{info}).
                 if response.HasField("firmware") and response.firmware.HasField("version"):
+                    diagnostics = True
                     device_state["firmware_version"] = _clean_device_string(
                         response.firmware.version
                     )
@@ -1704,6 +1710,9 @@ class SoundLightTransport:
                         "yes" if humidity_received else "no",
                     )
 
+                if diagnostics:
+                    await self._notify_state_change(speaker_uid)
+
                 return  # Successfully parsed as Message response
 
             # Handle request messages (external changes from device/app)
@@ -1741,15 +1750,8 @@ class SoundLightTransport:
                     self._parse_settings_fields(device_state, request.settings, "external")
 
                     # Trigger callback for external changes
-                    if self._state_change_callback:
-                        _LOGGER.debug("Triggering callback for external change")
-                        try:
-                            await self._state_change_callback(speaker_uid)
-                        except Exception as callback_error:
-                            _LOGGER.debug(
-                                "External change callback failed: %s",
-                                callback_error,
-                            )
+                    _LOGGER.debug("Triggering callback for external change")
+                    await self._notify_state_change(speaker_uid)
 
                 return  # Successfully parsed as Message request
 
@@ -1794,6 +1796,15 @@ class SoundLightTransport:
     def set_state_change_callback(self, callback: Callable[[str], Awaitable[None]]) -> None:
         """Set callback function to be called when device state changes via WebSocket."""
         self._state_change_callback = callback
+
+    async def _notify_state_change(self, speaker_uid: str) -> None:
+        """Tell the caller new state was parsed (a push or a diagnostics reply)."""
+        if self._state_change_callback is None:
+            return
+        try:
+            await self._state_change_callback(speaker_uid)
+        except Exception as callback_error:
+            _LOGGER.debug("State change callback failed: %s", callback_error)
 
     def set_local_host_resolver(
         self, resolver: Callable[[str], Awaitable[str | None]] | None

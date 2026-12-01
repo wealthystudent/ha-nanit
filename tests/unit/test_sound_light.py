@@ -11,13 +11,17 @@ suites against in-process fake servers.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+import websockets
 
 from aionanit.exceptions import NanitAuthError
 from custom_components.nanit.aionanit_sl import sound_light as sound_light_mod
+from custom_components.nanit.aionanit_sl import sound_light_pb2 as pb2
+from custom_components.nanit.aionanit_sl import transport as transport_mod
 from custom_components.nanit.aionanit_sl.exceptions import NanitTransportError
 from custom_components.nanit.aionanit_sl.models import (
     SoundLightEvent,
@@ -27,6 +31,8 @@ from custom_components.nanit.aionanit_sl.models import (
 from custom_components.nanit.aionanit_sl.sound_light import NanitSoundLight
 from custom_components.nanit.aionanit_sl.sound_light_pb2 import Message
 from custom_components.nanit.aionanit_sl.transport import TRANSPORT_REMOTE
+
+from .test_sl_transport_reconnect import _FakeNanit, _wait_until
 
 
 def _make_sound_light(
@@ -516,10 +522,6 @@ class TestEndToEndWithRealTransport:
 
     @pytest.mark.usefixtures("socket_enabled")
     async def test_start_command_and_stop_against_fake_relay(self, monkeypatch) -> None:
-        from custom_components.nanit.aionanit_sl import transport as transport_mod
-
-        from .test_sl_transport_reconnect import _FakeNanit, _wait_until
-
         server = _FakeNanit()
         await server.start()
         monkeypatch.setattr(
@@ -548,8 +550,6 @@ class TestEndToEndWithRealTransport:
 
         def got_power_on() -> bool:
             from google.protobuf.message import DecodeError
-
-            from custom_components.nanit.aionanit_sl import sound_light_pb2 as pb2
 
             for raw in server.received:
                 msg = pb2.Message()
@@ -966,6 +966,182 @@ class TestDiagnostics:
 
         assert api.send_status_request.await_count >= 1
         assert api.send_network_request.await_count >= 1
+
+
+class _SlowDiagnosticsRelay(_FakeNanit):
+    """Fake relay that answers GetSettings at once but holds the diagnostics.
+
+    The GetStatus / Network / Firmware replies wait for `release` (a slow
+    relay), so the first Settings reply always lands before them.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.soc = pb2.SoC75
+        self.rssi = -52
+        self.requests: list[tuple[int, pb2.Request]] = []
+        self._replies: set[asyncio.Task[None]] = set()
+
+    async def _maybe_ack(self, ws, raw: bytes) -> None:
+        msg = pb2.Message()
+        msg.ParseFromString(raw)
+        if not msg.HasField("request"):
+            return
+        request = msg.request
+        self.requests.append((self.connections.index(ws), request))
+        response = pb2.Response(requestId=request.id, statusCode=200)
+        if request.HasField("getSettings"):
+            response.settings.CopyFrom(pb2.Settings(isOn=True, volume=0.5, brightness=0.25))
+            await ws.send(pb2.Message(response=response).SerializeToString())
+            return
+        if request.HasField("getStatus"):
+            response.status.battery.soc = self.soc
+        elif request.HasField("network"):
+            ap = response.networkStatus.currentAp
+            ap.ssid, ap.rssi = "HomeWifi", self.rssi
+        elif request.HasField("firmware"):
+            response.firmware.version = "1.3.1"
+        task = asyncio.get_running_loop().create_task(self._reply_late(ws, response))
+        self._replies.add(task)
+        task.add_done_callback(self._replies.discard)
+
+    async def _reply_late(self, ws, response: pb2.Response) -> None:
+        await self.release.wait()
+        with contextlib.suppress(websockets.ConnectionClosed):
+            await ws.send(pb2.Message(response=response).SerializeToString())
+
+    def kinds(self, connection: int) -> list[str]:
+        """The request bodies the speaker got on one connection, sorted."""
+        return sorted(
+            field.name
+            for index, request in self.requests
+            if index == connection
+            for field, _ in request.ListFields()
+            if field.name not in ("id", "sessionId")
+        )
+
+
+class TestLateDiagnostics:
+    """Battery, Wi-Fi and firmware replies that land after the first Settings.
+
+    Setup stops waiting once any Settings field is known, so diagnostics from
+    a slow relay arrive after it. They must still show at once, not at the
+    next 30 s poll, without any extra request to the speaker.
+    """
+
+    @pytest.mark.usefixtures("socket_enabled")
+    async def test_late_diagnostics_publish_without_waiting_for_the_poll(self, monkeypatch) -> None:
+        relay = _SlowDiagnosticsRelay()
+        await relay.start()
+        monkeypatch.setattr(
+            transport_mod, "SOUND_LIGHT_WS_BASE_URL", f"ws://127.0.0.1:{relay.port}"
+        )
+        monkeypatch.setattr(sound_light_mod, "_INITIAL_STATE_INTERVAL", 0.01)
+
+        async def no_local(_uid: str) -> None:
+            return None
+
+        sl = _make_sound_light()
+        sl._api.set_local_host_resolver(no_local)
+        try:
+            # Setup returns on the first Settings, without waiting on diagnostics.
+            await asyncio.wait_for(sl.async_start(), 2.0)
+            assert sl.state.volume == 0.5
+            assert sl.state.firmware_version is None
+
+            relay.release.set()
+            await _wait_until(lambda: sl.state.firmware_version == "1.3.1")
+            await _wait_until(lambda: sl.state.battery_percent == 75)
+            await _wait_until(lambda: sl.state.wifi_rssi == -52)
+            assert sl.state.wifi_ssid == "HomeWifi"
+            await asyncio.sleep(0.1)
+            assert relay.kinds(0) == [
+                "firmware",
+                "getSettings",
+                "getSettings",
+                "getStatus",
+                "network",
+            ]
+
+            # After a socket drop the next poll's replies show at once too.
+            relay.soc, relay.rssi = pb2.SoC25, -70
+            await relay.connections[0].close()
+            await _wait_until(lambda: len(relay.connections) == 2 and sl.connected)
+            await sl._send_diagnostics_queries()
+            await _wait_until(lambda: sl.state.battery_percent == 25)
+            await _wait_until(lambda: sl.state.wifi_rssi == -70)
+            await asyncio.sleep(0.1)
+            assert relay.kinds(0) == [
+                "firmware",
+                "getSettings",
+                "getSettings",
+                "getStatus",
+                "network",
+            ]
+            assert relay.kinds(1) == ["getStatus", "network"]
+        finally:
+            await sl.async_stop()
+            await relay.stop()
+
+
+class _HoldSettingsAck(_SlowDiagnosticsRelay):
+    """Also holds the ack of a Settings write, and reports an older volume."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ack_release = asyncio.Event()
+
+    async def _maybe_ack(self, ws, raw: bytes) -> None:
+        msg = pb2.Message()
+        msg.ParseFromString(raw)
+        if msg.HasField("request") and msg.request.HasField("settings"):
+            self.requests.append((self.connections.index(ws), msg.request))
+            response = pb2.Response(requestId=msg.request.id, statusCode=200)
+            task = asyncio.get_running_loop().create_task(self._ack_late(ws, response))
+            self._replies.add(task)
+            task.add_done_callback(self._replies.discard)
+            return
+        await super()._maybe_ack(ws, raw)
+
+    async def _ack_late(self, ws, response: pb2.Response) -> None:
+        await self.ack_release.wait()
+        with contextlib.suppress(websockets.ConnectionClosed):
+            await ws.send(pb2.Message(response=response).SerializeToString())
+
+
+@pytest.mark.usefixtures("socket_enabled")
+async def test_diagnostics_during_a_write_keep_the_optimistic_volume(monkeypatch) -> None:
+    """Diagnostics landing while a write waits for its ack don't undo the write."""
+    relay = _HoldSettingsAck()
+    await relay.start()
+    monkeypatch.setattr(transport_mod, "SOUND_LIGHT_WS_BASE_URL", f"ws://127.0.0.1:{relay.port}")
+    monkeypatch.setattr(sound_light_mod, "_INITIAL_STATE_INTERVAL", 0.01)
+
+    async def no_local(_uid: str) -> None:
+        return None
+
+    sl = _make_sound_light()
+    sl._api.set_local_host_resolver(no_local)
+    try:
+        await asyncio.wait_for(sl.async_start(), 2.0)
+        await sl.async_set_volume(0.8)
+        assert sl.state.volume == 0.8
+        await _wait_until(lambda: any(r.HasField("settings") for _, r in relay.requests))
+        # The diagnostics land while the write waits for its ack. Publishing
+        # them ingests the stored state, which still has the old volume.
+        relay.release.set()
+        await _wait_until(lambda: sl.state.firmware_version == "1.3.1")
+        await asyncio.sleep(0.1)
+        assert sl.state.volume == 0.8
+        assert sl.state.battery_percent == 75
+        relay.ack_release.set()
+        await asyncio.sleep(0.1)
+        assert sl.state.volume == 0.8
+        assert len([r for _, r in relay.requests if r.HasField("settings")]) == 1
+    finally:
+        await sl.async_stop()
+        await relay.stop()
 
 
 class TestClock:

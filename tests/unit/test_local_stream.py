@@ -20,6 +20,7 @@ import pytest
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
 from homeassistant.components.camera import Camera, StreamType
+from homeassistant.components.camera.webrtc import CameraWebRTCProvider
 from homeassistant.components.stream import Stream
 from homeassistant.components.stream.worker import StreamWorkerError
 from homeassistant.core import HomeAssistant
@@ -28,7 +29,6 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from aionanit.camera import STREAM_LIMIT_STATUS
 from aionanit.exceptions import (
@@ -52,6 +52,7 @@ from custom_components.nanit.log_redaction import redact_stream_token
 from custom_components.nanit.repairs import LocalStreamRepairFlow, async_create_fix_flow
 
 from .conftest import MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry, async_fire_time_changed
 from .test_entities import _camera_state, _push_coordinator
 
 FLV_URL = "http://127.0.0.1:40000/nanit/cam_1.flv?k=secret"
@@ -479,6 +480,15 @@ async def test_options_step_saves_local_stream_settings(hass: HomeAssistant) -> 
 # ----------------------------------------------------------------------
 
 
+def _set_issue_id(flow: LocalStreamRepairFlow, issue_id: str) -> None:
+    """Give the flow its issue id as HA's repairs manager does."""
+    if isinstance(getattr(type(flow), "issue_id", None), property):
+        # Newer HA reads it from the context, and reports setting it from 2026.12.
+        flow.context = {"issue_id": issue_id}
+    else:
+        flow.issue_id = issue_id
+
+
 async def test_repair_retry_clears_the_pause_without_reload(hass: HomeAssistant) -> None:
     entry = _entry(hass)
     owner = _local_entry(hass, entry)
@@ -493,7 +503,7 @@ async def test_repair_retry_clears_the_pause_without_reload(hass: HomeAssistant)
     )
     assert isinstance(flow, LocalStreamRepairFlow)
     flow.hass = hass
-    flow.issue_id = f"{ls.ISSUE_UNREACHABLE}_{entry.entry_id}"  # set by HA's manager
+    _set_issue_id(flow, f"{ls.ISSUE_UNREACHABLE}_{entry.entry_id}")
     menu = await flow.async_step_init()
     assert menu["type"] is FlowResultType.MENU
     with patch.object(hass.config_entries, "async_reload") as reload:
@@ -1606,7 +1616,7 @@ async def test_repair_menu_shows_the_address(hass: HomeAssistant) -> None:
     issue_id = f"{ls.ISSUE_UNREACHABLE}_{entry.entry_id}"
     flow = await async_create_fix_flow(hass, issue_id, {"entry_id": entry.entry_id})
     flow.hass = hass
-    flow.issue_id = issue_id
+    _set_issue_id(flow, issue_id)
     menu = await flow.async_step_init()
     assert menu["description_placeholders"]["address"] == f"{HOST}:1935"
 
@@ -2635,6 +2645,13 @@ async def test_a_removed_entity_is_not_written_on_a_pause(hass: HomeAssistant) -
 # ----------------------------------------------------------------------
 
 
+# Core tells a provider which cameras it serves from HA 2026.8.
+needs_register_hook = pytest.mark.skipif(
+    not hasattr(CameraWebRTCProvider, "async_register_camera"),
+    reason="no provider register hook before HA 2026.8",
+)
+
+
 class _FakeGo2rtc:
     """A WebRTC provider whose register and unregister wait like go2rtc's REST calls."""
 
@@ -2744,6 +2761,20 @@ async def test_flip_to_cloud_detaches_the_provider_before_its_unregister(
     assert entity.extra_state_attributes == {"stream_route": "cloud"}
 
 
+async def test_capabilities_drop_webrtc_on_cloud(hass: HomeAssistant) -> None:
+    # Needs no register hook, so it also runs on Home Assistant before 2026.8.
+    entity, _local = _routed_entity(hass)
+    provider = _FakeGo2rtc()
+    entity._webrtc_provider = provider
+    with _offers(provider), patch.object(NanitCameraEntity, "async_write_ha_state"):
+        assert StreamType.WEB_RTC in entity.camera_capabilities.frontend_stream_types
+        entity._fall_back_to_cloud("test")
+        assert entity.camera_capabilities.frontend_stream_types == {StreamType.HLS}
+        await hass.async_block_till_done()
+    assert entity.camera_capabilities.frontend_stream_types == {StreamType.HLS}
+
+
+@needs_register_hook
 async def test_capabilities_drop_webrtc_on_cloud_and_regain_it_on_local(
     hass: HomeAssistant,
 ) -> None:
@@ -2787,6 +2818,7 @@ async def test_a_trial_takes_webrtc_off_before_the_route_goes_back_to_cloud(
     assert entity.extra_state_attributes == {"stream_route": "cloud"}
 
 
+@needs_register_hook
 async def test_a_trial_registers_the_provider_before_it_publishes_local(
     hass: HomeAssistant, source_ip: Any
 ) -> None:
@@ -2850,6 +2882,7 @@ async def test_a_missed_trial_registers_no_provider(hass: HomeAssistant, source_
     assert write.called
 
 
+@needs_register_hook
 async def test_preload_register_reads_source_after_a_flip_to_cloud(
     hass: HomeAssistant, source_ip: Any
 ) -> None:
@@ -2881,6 +2914,7 @@ async def test_preload_register_reads_source_after_a_flip_to_cloud(
     assert entity._webrtc_provider is None
 
 
+@needs_register_hook
 async def test_a_register_on_the_local_route_is_handed_the_local_url(
     hass: HomeAssistant, source_ip: Any
 ) -> None:
@@ -2949,6 +2983,7 @@ async def test_route_flip_during_a_refresh_refreshes_again(hass: HomeAssistant) 
     assert entity._published_route == entity._settled_route == "local"
 
 
+@needs_register_hook
 async def test_flip_to_cloud_during_a_register_drops_the_new_provider(
     hass: HomeAssistant,
 ) -> None:
@@ -2984,6 +3019,7 @@ async def test_flip_to_cloud_during_a_register_drops_the_new_provider(
     assert entity.extra_state_attributes == {"stream_route": "cloud"}
 
 
+@needs_register_hook
 async def test_removal_unregisters_a_provider_registered_during_it(
     hass: HomeAssistant,
 ) -> None:
@@ -3006,6 +3042,7 @@ async def test_removal_unregisters_a_provider_registered_during_it(
     assert entity._webrtc_provider is None
 
 
+@needs_register_hook
 async def test_provider_detached_in_a_core_refresh_is_still_unregistered(
     hass: HomeAssistant,
 ) -> None:

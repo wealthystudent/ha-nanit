@@ -11,7 +11,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.util.color import brightness_to_value, value_to_brightness
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from .harness import MockConfigEntry, device_info_dict
 
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
@@ -21,6 +22,7 @@ from custom_components.nanit import switch as switch_platform
 from custom_components.nanit.aionanit_sl.exceptions import NanitTransportError
 from custom_components.nanit.aionanit_sl.models import SoundLightFullState
 from custom_components.nanit.const import DEFAULT_SOUND_MACHINE_SOUNDS, DOMAIN
+from custom_components.nanit.device_links import HAS_DEVICE_ID_LINKS
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nanit.light import (
     _BRIGHTNESS_SCALE,
@@ -1075,15 +1077,16 @@ def test_sl_entity_device_info_legacy_ha_links_by_identifier() -> None:
     coordinator = _sl_coordinator(SoundLightFullState())
     entity = NanitSoundLightLight(coordinator)
     with patch("custom_components.nanit.entity.HAS_DEVICE_ID_LINKS", False):
-        info = entity.device_info
+        info = device_info_dict(entity.device_info)
 
     assert ("nanit", "speaker_1") in info["identifiers"]
     assert info["name"] == "Nursery Sound & Light"
     assert info["manufacturer"] == "Nanit"
-    assert info["via_device"] == ("nanit", "cam_1")  # type: ignore[typeddict-item]
+    assert info["via_device"] == ("nanit", "cam_1")
     assert "via_device_id" not in info
 
 
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="device id links, HA 2026.8+")
 async def test_sl_entity_device_info_links_camera_by_registry_id(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1098,7 +1101,7 @@ async def test_sl_entity_device_info_links_camera_by_registry_id(
     entity = NanitSoundLightLight(coordinator)
     entity.hass = hass
 
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert info["via_device_id"] == camera.id
     assert "via_device" not in info
@@ -1109,6 +1112,7 @@ async def test_sl_entity_device_info_links_camera_by_registry_id(
     assert "deprecated" not in caplog.text
 
 
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="device id links, HA 2026.8+")
 async def test_sl_entity_device_info_skips_link_when_camera_not_registered(
     hass: HomeAssistant,
 ) -> None:
@@ -1119,7 +1123,7 @@ async def test_sl_entity_device_info_skips_link_when_camera_not_registered(
     entity = NanitSoundLightLight(coordinator)
     entity.hass = hass
 
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     # A dangling via_device_id would make HA reject the entity outright.
     assert "via_device_id" not in info
@@ -1130,7 +1134,7 @@ def test_sl_entity_device_info_standalone_has_no_via_device() -> None:
     coordinator = _sl_coordinator(SoundLightFullState())
     coordinator.via_camera_uid = None
     entity = NanitSoundLightLight(coordinator)
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert ("nanit", "speaker_1") in info["identifiers"]
     assert "via_device" not in info
@@ -1148,7 +1152,7 @@ def test_nanit_entity_device_info() -> None:
     desc = next(d for d in SENSORS if d.key == "temperature")
     coordinator = _push_coordinator(_camera_state())
     entity = NanitSensor(coordinator, desc)
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert ("nanit", "cam_1") in info["identifiers"]
     assert info["name"] == "Nursery"
@@ -1173,7 +1177,7 @@ def test_nanit_cloud_entity_device_info() -> None:
     coordinator.data = []
     coordinator.baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     entity = NanitCloudBinarySensor(coordinator, desc)
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert ("nanit", "cam_1") in info["identifiers"]
     assert info["name"] == "Nursery"
@@ -1782,7 +1786,7 @@ def test_unpaired_speaker_device_is_named_after_the_machine(name: str, expected:
     coordinator.baby = Baby(uid="", name=name, camera_uid="")
     coordinator.via_camera_uid = None
 
-    info = NanitSoundLightLight(coordinator).device_info
+    info = device_info_dict(NanitSoundLightLight(coordinator).device_info)
 
     assert info["name"] == expected
     assert ("nanit", "speaker_1") in info["identifiers"]

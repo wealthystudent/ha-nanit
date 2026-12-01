@@ -103,7 +103,8 @@ them.
 
 | Check | What | Required |
 |-------|------|----------|
-| `CI OK` | lint, types, both test suites, card and protobuf drift, workflow lint, hassfest | yes |
+| `CI OK` | lint, types, both test suites, the integration tests on Home Assistant 2025.12 as well, card and protobuf drift, workflow lint, hassfest | yes |
+| `Integration Tests (HA beta)` | the integration tests on the newest Home Assistant beta, a warning of what the next release breaks | no |
 | `PR Metadata` | conventional title, `## Changelog`, `## How I tested this` with a filled-in live test and a receipt that passed, `## AI use`, every commit verified by GitHub, no AI co-author trailers | yes |
 
 PRs from bots (Dependabot) skip the testing and AI use sections, and so do

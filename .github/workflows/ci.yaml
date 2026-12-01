@@ -98,6 +98,98 @@ jobs:
       - name: Run integration tests with coverage
         run: uv run --locked pytest tests/unit/ --tb=short --cov=custom_components/nanit --cov-fail-under=80
 
+  test-integration-min:
+    # The oldest Home Assistant that hacs.json and the README promise. Home
+    # Assistant's own pytest-homeassistant starts at 2026.11, so this leg runs
+    # the pytest-homeassistant-custom-component release for 2025.12.0, apart
+    # from uv.lock, from tests/requirements-ha-2025.12.txt: every package as
+    # PyPI had it on 2025-12-06, pinned by hash. UV_EXCLUDE_NEWER also holds
+    # the build tools for the few sdists (lru-dict, pyric, mock-open) to
+    # that date, as nothing pins them.
+    name: Integration Tests (HA 2025.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      UV_EXCLUDE_NEWER: "2025-12-06T00:00:00Z"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # No cache: this installs outside uv.lock, and the default cache key is
+      # the one the locked jobs and the release build restore.
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.12.14" # at or above required-version in pyproject.toml
+          enable-cache: false
+
+      - name: Install Home Assistant 2025.12.0
+        # Python 3.13, as Home Assistant 2025.12 ships. aionanit comes from
+        # the checkout through PYTHONPATH below. Only a release gate (a ref)
+        # skips it, on a tag from before this leg that has no harness.py: its
+        # tests only run on the Home Assistant in its lock. A PR or push
+        # without harness.py fails here instead.
+        if: inputs.ref == '' || hashFiles('tests/unit/harness.py') != ''
+        run: |
+          uv venv --no-project --python 3.13 "$RUNNER_TEMP/ha-min"
+          uv pip install --python "$RUNNER_TEMP/ha-min" \
+            --require-hashes -r tests/requirements-ha-2025.12.txt
+
+      - name: Run integration tests
+        if: inputs.ref == '' || hashFiles('tests/unit/harness.py') != ''
+        env:
+          PYTHONPATH: packages/aionanit
+        run: |
+          "$RUNNER_TEMP/ha-min/bin/python" -m pytest tests/unit/ --tb=short
+
+  test-integration-beta:
+    # Informational, not part of CI OK, like HACS validation: the newest Home
+    # Assistant beta (the newest release between betas) shows what the next
+    # release breaks, and must not block a PR or a release. It resolves fresh
+    # on each run, so nothing here is pinned, and it runs on PRs only: never
+    # on main or in a release gate.
+    name: Integration Tests (HA beta)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      # No cache, as in the 2025.12 leg: unpinned code must never write to
+      # the cache the locked jobs and the release build restore.
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.12.14" # at or above required-version in pyproject.toml
+          enable-cache: false
+
+      - name: Install the newest Home Assistant
+        # Betas are allowed for pytest-homeassistant alone: the compile finds
+        # its newest version for the venv's Python, which pins the matching
+        # Home Assistant. The check refuses anything but a core release, such
+        # as the unrelated 0.1.x sdists from 2020 under the same name.
+        run: |
+          uv venv --no-project --python 3.14 "$RUNNER_TEMP/ha-beta"
+          pin=$(echo pytest-homeassistant | uv pip compile --python "$RUNNER_TEMP/ha-beta" \
+            --quiet --prerelease allow --no-deps --no-header --no-annotate -)
+          if [[ ! "$pin" =~ ^pytest-homeassistant==20[0-9]{2}\.[0-9]+\.[0-9]+(b[0-9]+)?$ ]]; then
+            echo "::error::Unexpected pytest-homeassistant pin: ${pin}"
+            exit 1
+          fi
+          echo "Testing against ${pin}"
+          uv pip install --python "$RUNNER_TEMP/ha-beta" \
+            "${pin}" av ha-ffmpeg numpy "protobuf>=6,<8" websockets rich
+
+      - name: Run integration tests
+        env:
+          PYTHONPATH: packages/aionanit
+        run: |
+          "$RUNNER_TEMP/ha-beta/bin/python" -m pytest tests/unit/ --tb=short
+
   test-aionanit:
     name: aionanit Library Tests
     runs-on: ubuntu-latest
@@ -267,6 +359,7 @@ jobs:
       - lint
       - typecheck
       - test-integration
+      - test-integration-min
       - test-aionanit
       - protobuf-drift
       - frontend-drift

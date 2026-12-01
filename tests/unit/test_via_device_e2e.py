@@ -16,7 +16,6 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from aionanit.exceptions import NanitConnectionError
 from aionanit.models import (
@@ -30,8 +29,10 @@ from aionanit.models import (
 )
 from custom_components.nanit.aionanit_sl.models import SoundLightFullState
 from custom_components.nanit.const import DOMAIN
+from custom_components.nanit.device_links import HAS_DEVICE_ID_LINKS, async_get_device
 
 from .conftest import MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
@@ -122,8 +123,8 @@ def _entry(hass: HomeAssistant) -> MockConfigEntry:
 
 def _devices(hass: HomeAssistant, entry: MockConfigEntry):
     dev_reg = dr.async_get(hass)
-    cam = dev_reg.async_get_device_by_identifier((DOMAIN, "cam_4"), entry.entry_id)
-    spk = dev_reg.async_get_device_by_identifier((DOMAIN, "spk_4"), entry.entry_id)
+    cam = async_get_device(dev_reg, (DOMAIN, "cam_4"), entry.entry_id)
+    spk = async_get_device(dev_reg, (DOMAIN, "spk_4"), entry.entry_id)
     return cam, spk
 
 
@@ -202,6 +203,7 @@ async def test_camera_failure_speaker_loads_unlinked(
     await hass.async_block_till_done()
 
 
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="the upgrade to device id links, HA 2026.8+")
 @pytest.mark.parametrize("old_link", ["linked", "dangling_none"])
 async def test_upgrade_from_via_device_identifier_form(
     hass: HomeAssistant, nanit_env, caplog: pytest.LogCaptureFixture, old_link: str

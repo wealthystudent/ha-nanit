@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit.aionanit_sl.models import (
     SoundLightEvent,
@@ -17,6 +16,7 @@ from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.coordinator import NanitSoundLightCoordinator, _clamp_restored_value
 
 from .conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 
 def _make_entry(hass: HomeAssistant) -> MockConfigEntry:

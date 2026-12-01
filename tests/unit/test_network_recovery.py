@@ -7,12 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.hub import NanitHub
 
 from .conftest import MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 Baby = importlib.import_module("aionanit.models").Baby
 

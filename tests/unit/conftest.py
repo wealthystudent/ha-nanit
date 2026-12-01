@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_EMAIL, CONF_PASSWORD
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.syrupy import HomeAssistantSnapshotExtension
 from syrupy.assertion import SnapshotAssertion
 
 from aionanit.models import BabiesFetch, Baby
@@ -22,6 +22,8 @@ from custom_components.nanit.const import (
     CONF_STORE_CREDENTIALS,
 )
 from custom_components.nanit.coordinator import CareLogData, CareLogRequestCoverage
+
+from .harness import HomeAssistantSnapshotExtension
 
 MOCK_EMAIL = "test@example.com"
 MOCK_PASSWORD = "secret123"
@@ -71,6 +73,16 @@ def mock_entry_data_v1() -> dict:
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
     yield
+
+
+@pytest.fixture
+def hass_config_dir(tmp_path: Path) -> str:
+    """Give each test's Home Assistant its own config dir.
+
+    The local stream keeps a TLS key there, and pytest-homeassistant would
+    otherwise put it in tests/testing_config in the checkout.
+    """
+    return str(tmp_path)
 
 
 @pytest.fixture(autouse=True)
@@ -136,8 +148,8 @@ def snapshot(snapshot: SnapshotAssertion) -> SnapshotAssertion:
     """Return snapshot assertion fixture with the Home Assistant extension.
 
     Explicitly override to ensure consistent snapshot directory (``snapshots/``)
-    regardless of plugin load order between syrupy and
-    pytest-homeassistant-custom-component.
+    regardless of plugin load order between syrupy and Home Assistant's
+    test plugin.
     """
     return snapshot.use_extension(HomeAssistantSnapshotExtension)
 

@@ -79,6 +79,8 @@ from custom_components.nanit import (
 from custom_components.nanit.aionanit_sl.models import SoundLightFullState
 from custom_components.nanit.coordinator import CareLogData
 
+from .harness import device_info_dict
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -119,7 +121,7 @@ def _serialize_entities(entities: list[Any]) -> list[dict[str, Any]]:
 
         device_info = entity.device_info
         if device_info:
-            identifiers = device_info.get("identifiers", set())
+            identifiers = device_info_dict(device_info).get("identifiers", set())
             info["device_identifiers"] = sorted(tuple(i) for i in identifiers)
 
         result.append(info)

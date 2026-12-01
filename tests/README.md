@@ -22,6 +22,22 @@ just test lib -k transport   # Extra args go to pytest
 
 First time setup: `just setup`
 
+The integration tests run on the Home Assistant in `uv.lock`, through Home
+Assistant's own `pytest-homeassistant`. CI also runs them on 2025.12.0, the
+oldest version we support, with `pytest-homeassistant-custom-component`
+(see `test-integration-min` in `.github/workflows/ci.yaml`), and on the
+newest beta without blocking. Import the plugin's helpers from
+`tests/unit/harness.py`, which works with either plugin.
+
+A checkout set up before the move keeps the old plugin's directory after
+`uv sync`: `.venv/lib/python3.14/site-packages/pytest_homeassistant_custom_component/`.
+It holds a stale test TLS key and keeps the old import name working, so
+delete it or run `uv sync --reinstall`.
+
+The 2025.12 leg installs from `tests/requirements-ha-2025.12.txt`, pinned by
+hash. To change it, edit `tests/requirements-ha-2025.12.in` and run the
+command at the top of the `.txt`.
+
 ## Dev HA instance (Docker)
 
 ```bash

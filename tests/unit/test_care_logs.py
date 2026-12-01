@@ -23,7 +23,6 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from aionanit.exceptions import (
     NanitAuthError,
@@ -51,6 +50,7 @@ from custom_components.nanit.sensor import (
 )
 
 from .conftest import MOCK_BABY_1, MOCK_BABY_2, MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry, async_fire_time_changed
 
 # The five daily totals ("today" sensors).
 TODAY = (

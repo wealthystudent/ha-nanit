@@ -22,7 +22,6 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit import async_setup_entry, async_unload_entry
 from custom_components.nanit.binary_sensor import NanitCameraPowerSensor
@@ -40,13 +39,10 @@ from custom_components.nanit.entity import camera_power_on
 from custom_components.nanit.switch import SWITCHES
 
 from .conftest import MOCK_BABY_1, MOCK_EMAIL, MOCK_PASSWORD, mock_entry_data_v2
+from .harness import MockConfigEntry
 from .test_via_device_e2e import camera_fails, nanit_env  # noqa: F401  (shared fixtures)
 
 Baby = importlib.import_module("aionanit.models").Baby
-
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
 
 
 def _entry(*, read_only: bool) -> MockConfigEntry:

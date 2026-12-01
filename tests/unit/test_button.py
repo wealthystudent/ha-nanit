@@ -15,7 +15,6 @@ from homeassistant.const import EntityCategory, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockEntityPlatform
 
 from aionanit.exceptions import (
     NanitCameraUnavailable,
@@ -26,6 +25,8 @@ from aionanit.models import Baby
 from custom_components.nanit import button as button_module
 from custom_components.nanit.button import RESTART_COOLDOWN, NanitRestartButton
 from custom_components.nanit.const import PLATFORMS, READ_ONLY_PLATFORMS
+
+from .harness import MockEntityPlatform
 
 MONOTONIC = "custom_components.nanit.button.time.monotonic"
 NANIT = Path(__file__).resolve().parents[2] / "custom_components" / "nanit"

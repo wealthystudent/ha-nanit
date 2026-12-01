@@ -14,7 +14,8 @@ import av
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from .harness import MockConfigEntry
 
 # camera.py imports turbojpeg, which the test environment does not install.
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))

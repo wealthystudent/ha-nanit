@@ -20,7 +20,6 @@ _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from aionanit.models import Baby, ConnectionState
 from custom_components.nanit import camera as camera_module
@@ -35,12 +34,9 @@ from custom_components.nanit.const import (
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nanit.hub import StreamStillInfo
 
+from .harness import MockConfigEntry
 from .test_entities import _camera_state, _disable_state_writes, _push_coordinator
 from .test_local_stream import FLV_URL, _entry, _local_entry
-
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
 
 GRAB = "custom_components.nanit.camera.ffmpeg_get_image"
 URL = "rtmps://media-secured.nanit.com/nanit/baby_1.token"

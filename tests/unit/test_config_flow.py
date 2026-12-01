@@ -16,7 +16,6 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from aionanit.models import Baby
 from custom_components.nanit import config_flow as nanit_config_flow
@@ -32,6 +31,8 @@ from custom_components.nanit.const import (
     CONF_STORE_CREDENTIALS,
     DOMAIN,
 )
+
+from .harness import MockConfigEntry
 
 
 def _as_dict(result: Any) -> dict[str, Any]:
@@ -56,7 +57,6 @@ from .conftest import (
 
 pytestmark = [
     pytest.mark.asyncio,
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
 ]
 
 

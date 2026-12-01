@@ -28,7 +28,8 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+
+from .harness import MockConfigEntry, async_fire_time_changed
 
 # Camera imports pull in turbojpeg; stub it like test_read_only.py does.
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
@@ -72,10 +73,6 @@ from .test_via_device_e2e import camera_fails, nanit_env  # noqa: F401  (shared 
 
 # config_flow is imported above before any test patches NanitClient: a setup
 # or reload here could otherwise be the first to import it, keeping the mock.
-
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
 
 # Planted markers. None of them may leak where the tests say it must not.
 NOTE_MARKER = "zqnotemarker7731"

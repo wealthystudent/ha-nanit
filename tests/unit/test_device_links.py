@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+from homeassistant.const import MAJOR_VERSION, MINOR_VERSION
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit import device_links
 from custom_components.nanit.const import DOMAIN
+
+from .harness import MockConfigEntry
 
 
 def _entries(hass: HomeAssistant) -> tuple[MockConfigEntry, MockConfigEntry]:
@@ -43,6 +45,5 @@ async def test_legacy_lookup_finds_own_device_and_ignores_other_entries(
         assert device_links.async_get_device(dev_reg, (DOMAIN, "b"), ours.entry_id) is None
 
 
-def test_running_ha_has_device_id_links() -> None:
-    # The dev environment pins HA 2026.8 or later; this guards the detection.
-    assert device_links.HAS_DEVICE_ID_LINKS
+def test_detects_device_id_links_by_version() -> None:
+    assert ((MAJOR_VERSION, MINOR_VERSION) >= (2026, 8)) == device_links.HAS_DEVICE_ID_LINKS

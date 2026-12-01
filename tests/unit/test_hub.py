@@ -14,7 +14,6 @@ from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from aionanit.models import Baby, CareLogFetch, NetworkInfo
 from aionanit.rest import NanitRestClient
@@ -29,6 +28,7 @@ from .conftest import (
     MOCK_EMAIL,
     mock_entry_data_v2,
 )
+from .harness import MockConfigEntry, async_fire_time_changed
 
 # A full entry setup imports the camera platform, which pulls in turbojpeg:
 # stub it like test_read_only.py does.

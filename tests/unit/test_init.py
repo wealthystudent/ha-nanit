@@ -8,7 +8,6 @@ import pytest
 from homeassistant.const import CONF_ACCESS_TOKEN, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit import async_migrate_entry, async_setup_entry, async_unload_entry
 from custom_components.nanit.const import (
@@ -20,8 +19,10 @@ from custom_components.nanit.const import (
     CONF_SPEAKER_IPS,
     DOMAIN,
 )
+from custom_components.nanit.device_links import async_get_device
 
 from .conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v1, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 aionanit = importlib.import_module("aionanit")
 NanitAuthError = aionanit.NanitAuthError
@@ -284,8 +285,7 @@ async def test_camera_devices_registered_before_platforms(
 
     async def _forward(*_args: object) -> bool:
         seen_at_forward.append(
-            dev_reg.async_get_device_by_identifier((DOMAIN, MOCK_BABY_1.camera_uid), entry.entry_id)
-            is not None
+            async_get_device(dev_reg, (DOMAIN, MOCK_BABY_1.camera_uid), entry.entry_id) is not None
         )
         return True
 

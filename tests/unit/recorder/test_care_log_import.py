@@ -29,10 +29,6 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.components.recorder.util import get_instance
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
-from pytest_homeassistant_custom_component.components.recorder.common import (
-    async_wait_recording_done,
-)
 
 from aionanit.exceptions import NanitConnectionError, NanitRateLimited
 from aionanit.models import Baby, CareLog, CareLogFetch
@@ -45,6 +41,11 @@ from custom_components.nanit.const import CONF_CARE_LOG_STATISTICS, DOMAIN
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 
 from ..conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v2
+from ..harness import (
+    MockConfigEntry,
+    async_fire_time_changed,
+    async_wait_recording_done,
+)
 
 S = CareLogSeries
 H = 3600

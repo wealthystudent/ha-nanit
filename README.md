@@ -65,7 +65,7 @@ A Sound & Light Machine that isn't paired to any baby in the Nanit app is picked
 
 If a machine still isn't found, add it by hand under **Settings → Devices & Services → Nanit → Configure → Add Sound & Light Machine by ID**. The ID is the part after `Nanit-` in the machine's network name (for example `L151ABC1234567`, shown in your router's client list), and the IP address is optional. To remove it again, delete its device on the device page. A machine you added by hand that is later found automatically stays one device.
 
-Devices are found when the integration starts. If you add a camera or Sound & Light Machine to your Nanit account later, reload the integration to pick it up. A camera that couldn't be reached at startup is checked with Nanit every 5 minutes, and the integration reloads once by itself when Nanit reports it online.
+A camera, a baby or a Sound & Light Machine paired to a baby that you add to the Nanit account later shows up within about 5 minutes, without a reload. A machine paired to no baby shows up within about an hour, or at once if you reload. A baby that gets a camera later keeps its care log sensors and calendar apart from the camera until the next reload or restart, and a machine you pair to a baby later stays where it was until then too.
 
 ## What you get
 
@@ -410,6 +410,7 @@ How each piece of data reaches Home Assistant:
 - **Breathing** (with Breathing Wear) arrives as push updates over the camera's WebSocket, every 4 to 5 seconds while a session runs.
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
 - **Light level and the camera's sound machine** aren't pushed by the camera, so they are asked for over the same WebSocket: light level every 2 minutes, the sound machine every 30 seconds.
+- **New devices** come from the same list of babies the network diagnostics poll fetches. Without that poll (an account with no camera set up, or its WiFi sensors disabled), the integration fetches the list itself every 5 minutes. Sound & Light Machines paired to no baby are in no baby's row, so the integration also asks Nanit for the account's machines once an hour. With polling turned off for the entry, it does neither.
 - **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours. A poll looks back 7 days again after more than 24 hours without a successful one. The care log calendar fetches the range it is asked for, in pieces of up to 90 days, and keeps the answer for up to 5 minutes.
 - **Sound & Light state** (power, sound, light, volume) arrives as push updates over the speaker's WebSocket, local or relay. A light 30 second poll reconciles state and refreshes battery and WiFi diagnostics. The firmware version is requested with the poll until known, then left alone.
 - **Video** streams on demand when a viewer opens the camera: straight from the camera over your network with [local streaming](#local-streaming), or through the Nanit cloud over RTMPS.

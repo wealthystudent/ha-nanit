@@ -221,6 +221,7 @@ def mock_nanit_client():
             now = dt_util.utcnow()
             return MagicMock(
                 async_config_entry_first_refresh=AsyncMock(),
+                async_refresh=AsyncMock(),
                 async_shutdown=AsyncMock(),
                 async_request=through_the_hold,
                 refusals=0,

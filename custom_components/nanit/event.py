@@ -23,6 +23,7 @@ from . import NanitConfigEntry
 from .const import CLOUD_EVENT_WINDOW
 from .coordinator import NanitCloudCoordinator
 from .entity import NanitCloudEntity
+from .hub import async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -75,10 +76,15 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit notification events for all cameras on the account."""
-    async_add_entities(
-        NanitNotificationEvent(cam_data.cloud_coordinator)
-        for cam_data in entry.runtime_data.cameras.values()
-        if cam_data.cloud_coordinator is not None
+    async_add_device_entities(
+        hass,
+        entry,
+        async_add_entities,
+        lambda devices: [
+            NanitNotificationEvent(cam_data.cloud_coordinator)
+            for cam_data in devices.cameras
+            if cam_data.cloud_coordinator is not None
+        ],
     )
 
 

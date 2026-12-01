@@ -83,10 +83,14 @@ rules:
   docs-troubleshooting: done
   docs-use-cases: done
   dynamic-devices:
-    status: todo
+    status: done
     comment: >-
-      Devices are discovered per baby at setup only; hardware added to the
-      account mid-run needs an integration reload to appear.
+      Cameras, babies and Sound & Light Machines paired to a baby are added
+      within about 5 minutes from the list of babies the hub already polls.
+      A machine paired to no baby (set up only in the Nanit Sound + Light
+      app) is in no baby's row, so the hub looks those up with GET /speakers
+      once an hour and adds them within about an hour. Both stop with polling
+      turned off for the entry, where a reload adds them.
   entity-category: done
   entity-device-class: done
   entity-disabled-by-default: done

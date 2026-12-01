@@ -79,6 +79,7 @@ def _side_coordinator(args: tuple, *, data: object) -> MagicMock:
     baby = next(a for a in args if isinstance(a, Baby))
     return MagicMock(
         async_config_entry_first_refresh=AsyncMock(),
+        async_refresh=AsyncMock(),
         data=data,
         baby=baby,
         last_update_success=True,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time as time_mod
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -28,6 +29,7 @@ from .entity import (
     NanitSoundLightEntity,
     camera_power_on,
 )
+from .hub import NanitDevices, async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -87,10 +89,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit binary sensors for all devices on the account."""
+    async_add_device_entities(hass, entry, async_add_entities, partial(_entities, entry))
+
+
+def _entities(entry: NanitConfigEntry, devices: NanitDevices) -> list[BinarySensorEntity]:
     entities: list[BinarySensorEntity] = []
 
     read_only = is_read_only(entry)
-    for cam_data in entry.runtime_data.cameras.values():
+    for cam_data in devices.cameras:
         for push_desc in BINARY_SENSORS:
             entities.append(NanitBinarySensor(cam_data.push_coordinator, push_desc))
         entities.append(NanitBreathingAlertSensor(cam_data.push_coordinator))
@@ -104,11 +110,11 @@ async def async_setup_entry(
                 entities.append(NanitCloudBinarySensor(cam_data.cloud_coordinator, cloud_desc))
 
     # Sound & Light sensors
-    for speaker_data in entry.runtime_data.speakers.values():
+    for speaker_data in devices.speakers:
         entities.append(NanitSLConnectivitySensor(speaker_data.coordinator))
         entities.append(NanitSLChargingSensor(speaker_data.coordinator))
 
-    async_add_entities(entities)
+    return entities
 
 
 class NanitBinarySensor(NanitEntity, BinarySensorEntity):

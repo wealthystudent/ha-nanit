@@ -23,6 +23,7 @@ from . import NanitConfigEntry
 from .const import DOMAIN
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity
+from .hub import async_add_device_entities
 
 # Presses are serialized per camera by the entity's own lock, so one camera's
 # restart doesn't wait for another's.
@@ -41,9 +42,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up a restart button for each camera."""
-    async_add_entities(
-        NanitRestartButton(cam_data.push_coordinator, cam_data.camera)
-        for cam_data in entry.runtime_data.cameras.values()
+    async_add_device_entities(
+        hass,
+        entry,
+        async_add_entities,
+        lambda devices: [
+            NanitRestartButton(cam_data.push_coordinator, cam_data.camera)
+            for cam_data in devices.cameras
+        ],
     )
 
 

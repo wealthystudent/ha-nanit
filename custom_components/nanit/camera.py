@@ -39,7 +39,7 @@ from . import NanitConfigEntry
 from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_read_only, is_stream_stills
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity, camera_command_error
-from .hub import StreamStillInfo
+from .hub import NanitDevices, StreamStillInfo, async_add_device_entities
 from .local_stream import (
     ACK_TIMEOUT,
     BUSY_PUBLISH_WAIT,
@@ -168,18 +168,27 @@ async def async_setup_entry(
             hass.config_entries.async_update_entry(
                 entry, data={**entry.data, ENTRY_CLOUD_PUSH: cloud_pushes}
             )
-    async_add_entities(
-        NanitCameraEntity(
-            cam_data.push_coordinator,
-            cam_data.camera,
-            read_only=read_only,
-            local=(local_stream.camera(cam_data.camera.uid) if local_stream is not None else None),
-            stream_stills=stream_stills,
-            still_info=cam_data.stream_still,
-            cloud_push=cloud_pushes.get(cam_data.camera.uid),
-        )
-        for cam_data in entry.runtime_data.cameras.values()
-    )
+
+    def _entities(devices: NanitDevices) -> list[NanitCameraEntity]:
+        # Read again for a camera added later: the entry's data may have changed.
+        stored = entry.data.get(ENTRY_CLOUD_PUSH)
+        cloud_pushes = stored if isinstance(stored, Mapping) else {}
+        return [
+            NanitCameraEntity(
+                cam_data.push_coordinator,
+                cam_data.camera,
+                read_only=read_only,
+                local=(
+                    local_stream.camera(cam_data.camera.uid) if local_stream is not None else None
+                ),
+                stream_stills=stream_stills,
+                still_info=cam_data.stream_still,
+                cloud_push=cloud_pushes.get(cam_data.camera.uid),
+            )
+            for cam_data in devices.cameras
+        ]
+
+    async_add_device_entities(hass, entry, async_add_entities, _entities)
 
 
 class NanitCameraEntity(NanitEntity, Camera):

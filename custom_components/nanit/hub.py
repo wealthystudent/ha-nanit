@@ -12,17 +12,24 @@ import asyncio
 import contextlib
 import logging
 import re
-from collections.abc import Callable, Coroutine
+import time
+from collections.abc import Callable, Coroutine, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
+from homeassistant.helpers.entity import Entity
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from aionanit.exceptions import (
     NanitAuthError,
@@ -70,8 +77,20 @@ _CAMERA_SETUP_TIMEOUT: float = 60.0
 _OFFLINE_CAMERA_SETUP_TIMEOUT: float = 10.0
 
 # How often the hub checks Nanit's device list for a camera that failed
-# setup coming back online.
+# setup coming back online, and for devices added to the account.
 _FAILED_CAMERA_CHECK_INTERVAL = timedelta(minutes=5)
+
+# The check skips its own fetch while a camera's network poll (every 5
+# minutes) has handed the hub the device list this recently.
+_RECENT_DEVICE_LIST = _FAILED_CAMERA_CHECK_INTERVAL.total_seconds() + 60
+
+# A Sound & Light Machine paired to no baby is in no /babies row, so the
+# device check also asks GET /speakers, at a slower pace: every account
+# pays for it, few have such a machine, and a reload finds one at once.
+_UNPAIRED_SPEAKER_CHECK_INTERVAL = timedelta(minutes=60)
+_UNPAIRED_SPEAKER_CHECK_EVERY = int(
+    _UNPAIRED_SPEAKER_CHECK_INTERVAL / _FAILED_CAMERA_CHECK_INTERVAL
+)
 
 # Same idea for a Sound & Light Machine. Its async_start returns once the
 # transports are launched (connects continue in the background), so this
@@ -124,6 +143,80 @@ class SpeakerData:
     coordinator: NanitSoundLightCoordinator
 
 
+@dataclass
+class NanitDevices:
+    """Devices a platform adds entities for: all of them at setup, or the new ones."""
+
+    cameras: list[CameraData] = field(default_factory=list)
+    speakers: list[SpeakerData] = field(default_factory=list)
+    care_logs: list[NanitCareLogCoordinator] = field(default_factory=list)
+
+    def __bool__(self) -> bool:
+        """Return True when there is anything to add."""
+        return bool(self.cameras or self.speakers or self.care_logs)
+
+
+def new_devices_signal(entry_id: str) -> str:
+    """Return the dispatcher signal the hub sends with devices added after setup."""
+    return f"{DOMAIN}_new_devices_{entry_id}"
+
+
+@callback
+def async_add_device_entities(
+    hass: HomeAssistant,
+    entry: NanitConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+    build: Callable[[NanitDevices], Iterable[Entity]],
+) -> None:
+    """Add a platform's entities for every device now, and for each one added later."""
+    data = entry.runtime_data
+    async_add_entities(
+        list(
+            build(
+                NanitDevices(
+                    cameras=list(data.cameras.values()),
+                    speakers=list(data.speakers.values()),
+                    care_logs=list(data.hub.care_log_coordinators.values()),
+                )
+            )
+        )
+    )
+
+    @callback
+    def _add_new(devices: NanitDevices) -> None:
+        # A platform that started unloading must not take entities it can't remove.
+        if entry.state is not ConfigEntryState.LOADED:
+            return
+        if entities := list(build(devices)):
+            async_add_entities(entities)
+
+    entry.async_on_unload(
+        async_dispatcher_connect(hass, new_devices_signal(entry.entry_id), _add_new)
+    )
+
+
+@callback
+def async_register_camera_device(
+    hass: HomeAssistant, entry: NanitConfigEntry, camera_data: CameraData
+) -> None:
+    """Register a camera's device before any platform adds entities.
+
+    A Sound & Light links to its camera by registry id (via_device_id), which
+    HA rejects unless the camera device already exists. The platforms add
+    entities concurrently, so without this a speaker could be added before
+    its camera. The fields match the camera entities' own DeviceInfo. The
+    versions the camera reported while it started are added here, as the
+    device did not exist yet on a first setup.
+    """
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, camera_data.camera.uid)},
+        name=display_name(camera_data.baby.name, camera_data.baby.uid),
+        manufacturer="Nanit",
+    )
+    camera_data.push_coordinator.async_update_device_versions()
+
+
 class NanitHub:
     """Manages the NanitClient, token persistence, and all device instances.
 
@@ -161,7 +254,23 @@ class NanitHub:
         self._sound_lights: dict[str, NanitSoundLight] = {}
         self._care_log_coordinators: dict[str, NanitCareLogCoordinator] = {}
         self._unsubscribe_tokens: Callable[[], None] | None = None
-        self._unsubscribe_failed_check: Callable[[], None] | None = None
+        self._unsubscribe_device_check: Callable[[], None] | None = None
+        # Devices are added after setup only once the platforms are set up.
+        self._watching = False
+        self._closed = False
+        self._reload_pending = False
+        self._add_task: asyncio.Task[None] | None = None
+        self._device_list_seen_at: float | None = None
+        # Every camera and speaker uid (speakers upper-cased) setup or a later
+        # check tried, so a device is tried once per run, failed or not.
+        self._known_camera_uids: set[str] = set()
+        self._known_speaker_uids: set[str] = set()
+        # Cameras that failed when added after setup. They are retried in
+        # place, once per run, instead of reloading the entry.
+        self._add_failed_camera_uids: set[str] = set()
+        self._add_retried_camera_uids: set[str] = set()
+        # Device checks since GET /speakers was last asked for unpaired machines.
+        self._checks_since_speakers = 0
 
     @property
     def client(self) -> NanitClient:
@@ -308,6 +417,16 @@ class NanitHub:
         self._unpaired_speakers = await self._async_resolve_unpaired_speakers(
             babies, speaker_uid_map
         )
+        self._known_camera_uids = {baby.camera_uid for baby in babies if baby.camera_uid}
+        self._known_speaker_uids = {
+            uid.upper()
+            for uid in [
+                *speaker_uid_map.values(),
+                *self._unpaired_speakers,
+                *self._manual_speakers,
+                *self._live_speaker_uids,
+            ]
+        }
 
         if not babies and not self._unpaired_speakers and not self._manual_speakers:
             if self._unpaired_lookup_failed:
@@ -402,36 +521,7 @@ class NanitHub:
                 raise result
             if kind == "camera":
                 if isinstance(result, NanitConnectionError | NanitCameraUnavailable | TimeoutError):
-                    cloud_connected = baby.camera_connected
-                    cloud_status = (
-                        "cloud reports connected=True (transient failure?)"
-                        if cloud_connected is True
-                        else "cloud reports connected=False (camera offline)"
-                        if cloud_connected is False
-                        else "cloud connected status unknown"
-                    )
-                    _LOGGER.warning(
-                        "Camera %s (%s) failed to connect: %s — %s",
-                        baby.name,
-                        baby.camera_uid,
-                        result,
-                        cloud_status,
-                    )
-                    failed_cameras.append(display_name(baby.name, baby.uid))
-                    self._failed_camera_uids.add(baby.camera_uid)
-                    ir.async_create_issue(
-                        self._hass,
-                        DOMAIN,
-                        f"camera_connection_failed_{baby.camera_uid}",
-                        is_fixable=False,
-                        is_persistent=False,
-                        severity=ir.IssueSeverity.WARNING,
-                        translation_key="camera_connection_failed",
-                        translation_placeholders={
-                            "camera_name": markdown_text(display_name(baby.name, baby.uid)),
-                            "error": str(result),
-                        },
-                    )
+                    failed_cameras.append(self._async_camera_failed(baby, result))
                 elif isinstance(result, BaseException):
                     raise result
             elif isinstance(result, Exception):
@@ -480,20 +570,77 @@ class NanitHub:
             )
             # Poll Nanit's device list for a failed camera coming back, unless
             # every failed camera has already had its one reload this run.
-            if self._failed_camera_uids - self._reload_attempted_uids():
-                self._unsubscribe_failed_check = async_track_time_interval(
-                    self._hass,
-                    self._async_check_failed_cameras,
-                    _FAILED_CAMERA_CHECK_INTERVAL,
-                )
-                # Also on unload, in case setup fails after the hub is up.
-                self._entry.async_on_unload(self._cancel_failed_check)
+            if self._pending_camera_retries():
+                self._async_start_device_check()
 
     @callback
-    def _cancel_failed_check(self) -> None:
-        if self._unsubscribe_failed_check is not None:
-            self._unsubscribe_failed_check()
-            self._unsubscribe_failed_check = None
+    def _async_camera_failed(self, baby: Baby, err: BaseException) -> str:
+        """Record a camera that failed to set up, for the recovery check; return its name."""
+        cloud_connected = baby.camera_connected
+        cloud_status = (
+            "cloud reports connected=True (transient failure?)"
+            if cloud_connected is True
+            else "cloud reports connected=False (camera offline)"
+            if cloud_connected is False
+            else "cloud connected status unknown"
+        )
+        _LOGGER.warning(
+            "Camera %s (%s) failed to connect: %s — %s",
+            baby.name,
+            baby.camera_uid,
+            err,
+            cloud_status,
+        )
+        name = display_name(baby.name, baby.uid)
+        self._failed_camera_uids.add(baby.camera_uid)
+        ir.async_create_issue(
+            self._hass,
+            DOMAIN,
+            f"camera_connection_failed_{baby.camera_uid}",
+            is_fixable=False,
+            is_persistent=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="camera_connection_failed",
+            translation_placeholders={
+                "camera_name": markdown_text(name),
+                "error": str(err),
+            },
+        )
+        return name
+
+    @callback
+    def _async_start_device_check(self) -> None:
+        if self._unsubscribe_device_check is not None or self._closed:
+            return
+        self._unsubscribe_device_check = async_track_time_interval(
+            self._hass,
+            self._async_check_devices,
+            _FAILED_CAMERA_CHECK_INTERVAL,
+        )
+        # Also on unload, in case setup fails after the hub is up.
+        self._entry.async_on_unload(self._cancel_device_check)
+
+    @callback
+    def async_watch_devices(self) -> None:
+        """Start adding devices that join the account, once the platforms are set up.
+
+        New devices are found in the device list each camera's network poll
+        fetches anyway. The hub's own check fetches it only when no such poll
+        has run lately, such as on an account without a working camera, and
+        not at all with polling turned off for the entry. Machines paired to
+        no baby are looked up every hour, starting an hour after setup, which
+        has just looked them up.
+        """
+        self._watching = True
+        self._checks_since_speakers = 0
+        if not self._entry.pref_disable_polling:
+            self._async_start_device_check()
+
+    @callback
+    def _cancel_device_check(self) -> None:
+        if self._unsubscribe_device_check is not None:
+            self._unsubscribe_device_check()
+            self._unsubscribe_device_check = None
 
     def _reload_attempted_uids(self) -> set[str]:
         # Tracked in hass.data so the marker survives the reload itself.
@@ -502,36 +649,316 @@ class NanitHub:
         )
         return attempted
 
-    async def _async_check_failed_cameras(self, _now: datetime) -> None:
-        """Fetch the device list and reload if a failed camera is back."""
+    def _pending_camera_retries(self) -> set[str]:
+        """Return failed cameras that still get a retry this run.
+
+        A camera that failed at setup gets one entry reload, one that failed
+        when added after setup one retry in place.
+        """
+        at_setup = self._failed_camera_uids - self._add_failed_camera_uids
+        return (at_setup - self._reload_attempted_uids()) | (
+            self._add_failed_camera_uids - self._add_retried_camera_uids
+        )
+
+    async def _async_check_devices(self, _now: datetime) -> None:
+        """Fetch the device list for a failed camera that is back, or a new device.
+
+        Skipped while a camera's network poll hands the hub the list. Every
+        hour it also looks up machines paired to no baby.
+        """
+        watch = self._watching and not self._entry.pref_disable_polling
+        if watch:
+            self._checks_since_speakers += 1
+            if self._checks_since_speakers >= _UNPAIRED_SPEAKER_CHECK_EVERY:
+                await self._async_check_unpaired_speakers()
+                if self._unsubscribe_device_check is None:
+                    return  # the hub closed during the lookup
+        seen_at = self._device_list_seen_at
+        if seen_at is not None and time.monotonic() - seen_at < _RECENT_DEVICE_LIST:
+            return
+        if not watch and not self._pending_camera_retries():
+            return
         try:
             babies = await self.async_get_babies_tolerant()
         except NanitAuthError as err:
-            if self._unsubscribe_failed_check is None:
+            if self._unsubscribe_device_check is None:
                 return  # the hub closed during the fetch
             # Nothing else on an entry without a working camera polls the
             # cloud, so this is where an expired login has to surface.
-            _LOGGER.warning("Nanit login expired while checking failed cameras: %s", err)
-            self._cancel_failed_check()
+            _LOGGER.warning("Nanit login expired while checking the device list: %s", err)
+            self._cancel_device_check()
             self._entry.async_start_reauth(self._hass)
             return
         except NanitError as err:
-            _LOGGER.debug("Could not check failed cameras: %s", err)
+            _LOGGER.debug("Could not check the device list: %s", err)
             return
-        if self._unsubscribe_failed_check is None:
+        if self._unsubscribe_device_check is None:
             return  # the hub closed during the fetch
-        self._async_reload_recovered_cameras(babies)
+        self._async_handle_device_list(babies)
 
     @callback
-    def _async_reload_recovered_cameras(self, babies: list[Baby]) -> None:
+    def async_device_list_seen(self, babies: list[Baby]) -> None:
+        """Take the device list a camera's network poll fetched."""
+        # Also during setup: the list was fetched either way.
+        self._device_list_seen_at = time.monotonic()
+        if not self._watching or self._closed:
+            return
+        self._async_handle_device_list(babies)
+
+    @callback
+    def _async_handle_device_list(self, babies: list[Baby]) -> None:
+        self._async_release_recovered_new_cameras(babies)
+        if self._async_reload_recovered_cameras(babies):
+            # The reload sets up every device, the new ones included.
+            self._reload_pending = True
+        if (
+            not self._watching
+            or self._closed
+            or self._reload_pending
+            or self._add_task is not None
+            or not any(self._new_devices_of(baby) != (None, None, False) for baby in babies)
+        ):
+            return
+        # Not eagerly: a run that never suspends would clear _add_task before
+        # it is set here, and the guard above would then hold for good.
+        self._add_task = self._entry.async_create_background_task(
+            self._hass,
+            self._async_add_new_devices(babies),
+            "nanit add new devices",
+            eager_start=False,
+        )
+
+    async def _async_check_unpaired_speakers(self) -> None:
+        """Look up machines paired to no baby, and add one this run hasn't tried.
+
+        A failed lookup is logged at debug and tried again at the next hourly
+        check. One that lands while devices are being added waits for the
+        next device check.
+        """
+        if self._closed or self._reload_pending or self._add_task is not None:
+            return
+        self._checks_since_speakers = 0
+        found = await self._async_lookup_account_speakers()
+        if found is None or self._unsubscribe_device_check is None:
+            return
+        new = self._async_merge_unpaired_speakers(found)
+        if not new or self._closed or self._reload_pending:
+            return
+        if self._add_task is not None:
+            self._checks_since_speakers = _UNPAIRED_SPEAKER_CHECK_EVERY - 1
+            return
+        self._add_task = self._entry.async_create_background_task(
+            self._hass,
+            self._async_add_new_devices([], new),
+            "nanit add new devices",
+            eager_start=False,
+        )
+
+    @callback
+    def _async_merge_unpaired_speakers(self, found: dict[str, str]) -> dict[str, str]:
+        """Save the unpaired machines GET /speakers reports, as setup does; return the new ones.
+
+        Merged into the saved list, never replacing it, minus any machine a
+        baby is paired with. A machine this run already set up, paired or
+        not, is not new: one that was unpaired and is paired now stays the
+        device it is until the next reload sorts it under its baby.
+        """
+        self._live_unpaired_uids = set(found)
+        paired = {uid.upper() for uid in self._speaker_uid_map.values()}
+        merged = {**self._stored_unpaired_speakers(), **found}
+        self._unpaired_speakers = {
+            uid: name for uid, name in merged.items() if uid.upper() not in paired
+        }
+        if self._unpaired_speakers != self._entry.data.get(CONF_UNPAIRED_SPEAKERS, {}):
+            self._hass.config_entries.async_update_entry(
+                self._entry,
+                data={**self._entry.data, CONF_UNPAIRED_SPEAKERS: self._unpaired_speakers},
+            )
+        return {
+            uid: name
+            for uid, name in self._unpaired_speakers.items()
+            if uid in found and uid.upper() not in self._known_speaker_uids
+        }
+
+    def _stored_unpaired_speakers(self) -> dict[str, str]:
+        """Return the unpaired machines saved in entry.data, speaker_uid → name."""
+        stored_raw = self._entry.data.get(CONF_UNPAIRED_SPEAKERS, {})
+        if not isinstance(stored_raw, dict):
+            return {}
+        return {
+            uid: name
+            for uid, name in stored_raw.items()
+            if _clean_uid(uid) and isinstance(name, str)
+        }
+
+    @callback
+    def _async_release_recovered_new_cameras(self, babies: list[Baby]) -> None:
+        """Let the add path retry, once per run, a camera that failed in it and is back.
+
+        It stays out of the entry reload, which would reconnect every other device.
+        """
+        if not self._watching or self._closed:
+            return
+        for baby in babies:
+            uid = baby.camera_uid
+            if (
+                uid in self._add_failed_camera_uids
+                and uid not in self._add_retried_camera_uids
+                and baby.camera_connected is True
+            ):
+                _LOGGER.info("New camera %s is now connected per Nanit cloud, trying it again", uid)
+                self._add_retried_camera_uids.add(uid)
+                self._add_failed_camera_uids.discard(uid)
+                self._failed_camera_uids.discard(uid)
+                self._known_camera_uids.discard(uid)
+
+    def _new_devices_of(self, baby: Baby) -> tuple[str | None, str | None, bool]:
+        """Return a baby's camera and speaker this run hasn't tried, and if its Care Logs are new."""
+        if _clean_uid(baby.uid) is None:
+            # Its uid keys a care log reader and the pairing saved in entry.data.
+            return None, None, False
+        camera_uid = _clean_uid(baby.camera_uid) if baby.camera_uid else None
+        if camera_uid in self._known_camera_uids:
+            camera_uid = None
+        speaker_uid = _clean_uid(baby.speaker_uid)
+        if speaker_uid and speaker_uid.upper() in self._known_speaker_uids:
+            speaker_uid = None
+        care_log = baby.uid not in self._care_log_coordinators
+        return camera_uid, speaker_uid, care_log
+
+    async def _async_add_new_devices(
+        self, babies: list[Baby], unpaired: dict[str, str] | None = None
+    ) -> None:
+        """Set up the devices that joined the account, then hand them to the platforms."""
+        added = NanitDevices()
+        try:
+            for baby in babies:
+                camera_uid, speaker_uid, care_log = self._new_devices_of(baby)
+                if camera_uid is None and speaker_uid is None and not care_log:
+                    continue
+                self._babies = [b for b in self._babies if b.uid != baby.uid] + [baby]
+                try:
+                    await self._async_add_baby_devices(
+                        baby, camera_uid, speaker_uid, care_log, added
+                    )
+                except NanitAuthError:
+                    raise
+                except Exception:
+                    # Its uids are marked tried, so the next poll doesn't
+                    # repeat it; the other babies' devices still go ahead.
+                    _LOGGER.exception(
+                        "Could not add the new devices of baby %s", baby_code(baby.uid)
+                    )
+            # A machine paired to no baby hangs off a placeholder baby without
+            # a uid, as at setup.
+            for speaker_uid, name in (unpaired or {}).items():
+                placeholder = Baby(uid="", name=name, camera_uid="", speaker_uid=speaker_uid)
+                await self._async_add_speaker(placeholder, speaker_uid, added)
+        except NanitAuthError as err:
+            _LOGGER.warning("Nanit login expired while adding new devices: %s", err)
+            self._entry.async_start_reauth(self._hass)
+        finally:
+            self._add_task = None
+        if added and not self._closed:
+            async_dispatcher_send(self._hass, new_devices_signal(self._entry.entry_id), added)
+
+    async def _async_add_baby_devices(
+        self,
+        baby: Baby,
+        camera_uid: str | None,
+        speaker_uid: str | None,
+        care_log: bool,
+        added: NanitDevices,
+    ) -> None:
+        """Set up one baby's new devices the way setup does."""
+        if camera_uid is not None:
+            self._known_camera_uids.add(camera_uid)
+            _LOGGER.info("New camera %s found on the Nanit account, adding it", camera_uid)
+            offline = baby.camera_connected is False
+            try:
+                await asyncio.wait_for(
+                    self._setup_camera(baby),
+                    timeout=_OFFLINE_CAMERA_SETUP_TIMEOUT if offline else _CAMERA_SETUP_TIMEOUT,
+                )
+            except (NanitConnectionError, NanitCameraUnavailable, TimeoutError) as err:
+                # Retried in place once Nanit reports it online, not with a
+                # reload like a camera that failed at setup.
+                self._async_camera_failed(baby, err)
+                self._add_failed_camera_uids.add(camera_uid)
+            else:
+                async_register_camera_device(self._hass, self._entry, self._camera_data[camera_uid])
+                added.cameras.append(self._camera_data[camera_uid])
+
+        if care_log:
+            coordinator = NanitCareLogCoordinator(self._hass, self._entry, self, baby)
+            self._care_log_coordinators[baby.uid] = coordinator
+            # A failed fetch is logged by the coordinator, and an expired
+            # login starts reauth there; the reader is kept, as at setup.
+            await coordinator.async_refresh()
+            added.care_logs.append(coordinator)
+        if camera_uid in self._camera_data:
+            self._camera_data[camera_uid].care_log_coordinator = self._care_log_coordinators.get(
+                baby.uid
+            )
+
+        if speaker_uid is not None:
+            self._live_speaker_uids.add(speaker_uid)
+            self._async_save_speaker_pairing(baby.uid, speaker_uid)
+            await self._async_add_speaker(baby, speaker_uid, added)
+
+    async def _async_add_speaker(self, baby: Baby, speaker_uid: str, added: NanitDevices) -> None:
+        """Set up a new Sound & Light Machine the way setup does, once per run."""
+        if speaker_uid.upper() in self._known_speaker_uids:
+            return
+        self._known_speaker_uids.add(speaker_uid.upper())
+        _LOGGER.info("New Sound & Light Machine %s found on the Nanit account", speaker_uid)
+        speaker_ips: dict[str, str] = self._entry.options.get(CONF_SPEAKER_IPS, {})
+        try:
+            await asyncio.wait_for(
+                self._setup_speaker(baby, speaker_uid, speaker_ips.get(speaker_uid)),
+                timeout=_SPEAKER_SETUP_TIMEOUT,
+            )
+        except NanitAuthError:
+            raise
+        except Exception as err:
+            _LOGGER.warning(
+                "Sound & Light Machine for %s failed to start; it is tried again on reload: %s",
+                display_name(baby.name, baby.uid)
+                if baby.uid
+                else speaker_display_name(baby.name, speaker_uid),
+                err,
+            )
+        else:
+            speaker_data = self._speaker_data[speaker_uid]
+            coordinator_sl = speaker_data.coordinator
+            if coordinator_sl.via_camera_uid not in self._camera_data:
+                coordinator_sl.via_camera_uid = None
+            added.speakers.append(speaker_data)
+
+    @callback
+    def _async_save_speaker_pairing(self, baby_uid: str, speaker_uid: str) -> None:
+        """Remember a new pairing, so a later setup still finds a speaker a fetch misses."""
+        self._speaker_uid_map[baby_uid] = speaker_uid
+        stored = self._entry.data.get("speaker_uid_map", {})
+        stored = dict(stored) if isinstance(stored, dict) else {}
+        if stored.get(baby_uid) != speaker_uid:
+            self._hass.config_entries.async_update_entry(
+                self._entry,
+                data={**self._entry.data, "speaker_uid_map": {**stored, baby_uid: speaker_uid}},
+            )
+
+    @callback
+    def _async_reload_recovered_cameras(self, babies: list[Baby]) -> bool:
         """Reload the entry if Nanit reports a camera that failed setup online.
 
+        A camera that failed when added after setup is retried in place instead.
         camera_connected is the Nanit cloud's own "connected" field, so no
         extra probe is needed.
+        Returns True when it scheduled the reload.
         """
-        failed = self._failed_camera_uids
+        failed = self._failed_camera_uids - self._add_failed_camera_uids
         if not failed:
-            return
+            return False
         # One reload attempt per camera per HA run: if setup still fails
         # after the reload, the camera lands back in failed_camera_uids
         # and retrying every poll would bounce the entry (and every
@@ -545,7 +972,7 @@ class NanitHub:
             and b.camera_connected is True
         ]
         if not recovered:
-            return
+            return False
         attempted.update(b.camera_uid for b in recovered)
         _LOGGER.info(
             "Previously offline camera(s) now connected per Nanit cloud: %s. "
@@ -553,6 +980,7 @@ class NanitHub:
             ", ".join(display_name(b.name, b.uid) for b in recovered),
         )
         self._hass.config_entries.async_schedule_reload(self._entry.entry_id)
+        return True
 
     async def async_get_babies_tolerant(self) -> list[Baby]:
         """Fetch babies, tolerating rows without a camera.
@@ -653,16 +1081,7 @@ class NanitHub:
         available was unpaired in the app, so it moves over here.
         Returns speaker_uid → name, minus anything a baby still claims.
         """
-        stored_raw = self._entry.data.get(CONF_UNPAIRED_SPEAKERS, {})
-        stored = (
-            {
-                uid: name
-                for uid, name in stored_raw.items()
-                if _clean_uid(uid) and isinstance(name, str)
-            }
-            if isinstance(stored_raw, dict)
-            else {}
-        )
+        stored = self._stored_unpaired_speakers()
         self._live_unpaired_uids = set()
         self._unpaired_from_map = set()
         found: dict[str, str] | None = None
@@ -764,7 +1183,7 @@ class NanitHub:
         cloud_coordinator: NanitCloudCoordinator | None = None
         try:
             cloud_coordinator = NanitCloudCoordinator(self._hass, self._entry, self, baby)
-            await cloud_coordinator.async_config_entry_first_refresh()
+            await self._async_first_refresh(cloud_coordinator)
         except ConfigEntryAuthFailed:
             raise
         except ConfigEntryNotReady as err:
@@ -785,7 +1204,7 @@ class NanitHub:
         network_coordinator: NanitNetworkCoordinator | None = None
         try:
             network_coordinator = NanitNetworkCoordinator(self._hass, self._entry, self, baby)
-            await network_coordinator.async_config_entry_first_refresh()
+            await self._async_first_refresh(network_coordinator)
         except ConfigEntryAuthFailed:
             raise
         except ConfigEntryNotReady as err:
@@ -803,6 +1222,20 @@ class NanitHub:
             cloud_coordinator=cloud_coordinator,
             network_coordinator=network_coordinator,
         )
+
+    async def _async_first_refresh[T](self, coordinator: DataUpdateCoordinator[T]) -> None:
+        """Run a coordinator's first refresh, raising ConfigEntryNotReady if it fails.
+
+        HA allows async_config_entry_first_refresh only during entry setup. A
+        device added later uses a plain refresh, which starts reauth itself on
+        an expired login.
+        """
+        if not self._watching:
+            await coordinator.async_config_entry_first_refresh()
+            return
+        await coordinator.async_refresh()
+        if not coordinator.last_update_success:
+            raise ConfigEntryNotReady(str(coordinator.last_exception))
 
     async def _async_setup_care_logs(self) -> None:
         """Start one Care Log reader per baby, and hand each camera its baby's.
@@ -928,9 +1361,23 @@ class NanitHub:
         self._sound_lights[speaker_uid] = sl
         return sl
 
+    async def async_stop_adding(self) -> None:
+        """Stop adding devices, and end an add under way.
+
+        Called before the platforms unload, so no new entity reaches a
+        platform that is going away. The devices an add set up so far are in
+        the hub's lists, and a half-started camera is stopped by its setup.
+        """
+        self._closed = True
+        self._cancel_device_check()
+        if (task := self._add_task) is not None:
+            task.cancel()
+            await asyncio.wait({task})
+
     async def async_close(self) -> None:
         """Stop all devices and clean up."""
-        self._cancel_failed_check()
+        # Before anything stops, also when setup fails after the hub is up.
+        await self.async_stop_adding()
         # The readers also shut down with the entry's unload callbacks; doing
         # it here as well covers a setup that fails after they were created.
         for coordinator in list(self._care_log_coordinators.values()):

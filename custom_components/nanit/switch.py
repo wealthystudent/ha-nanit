@@ -24,6 +24,7 @@ from .aionanit_sl.exceptions import NanitTransportError
 from .const import DOMAIN
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
 from .entity import NanitEntity, NanitSoundLightEntity, camera_command_error, camera_power_on
+from .hub import NanitDevices, async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -63,18 +64,22 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit switches for all devices on the account."""
+    async_add_device_entities(hass, entry, async_add_entities, _entities)
+
+
+def _entities(devices: NanitDevices) -> list[SwitchEntity]:
     entities: list[SwitchEntity] = []
-    for cam_data in entry.runtime_data.cameras.values():
+    for cam_data in devices.cameras:
         for description in SWITCHES:
             entities.append(NanitSwitch(cam_data.push_coordinator, cam_data.camera, description))
 
     # Sound & Light Machine switches
-    for speaker_data in entry.runtime_data.speakers.values():
+    for speaker_data in devices.speakers:
         entities.append(NanitSLPowerSwitch(speaker_data.coordinator))
         entities.append(NanitSLSoundSwitch(speaker_data.coordinator))
         entities.append(NanitSLClockDisplaySwitch(speaker_data.coordinator))
 
-    async_add_entities(entities)
+    return entities
 
 
 class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):

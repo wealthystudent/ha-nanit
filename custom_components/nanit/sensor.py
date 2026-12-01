@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -49,6 +50,7 @@ from .entity import (
     NanitNetworkEntity,
     NanitSoundLightEntity,
 )
+from .hub import NanitDevices, async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -369,8 +371,12 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit sensors for all devices on the account."""
+    async_add_device_entities(hass, entry, async_add_entities, partial(_entities, entry))
+
+
+def _entities(entry: NanitConfigEntry, devices: NanitDevices) -> list[SensorEntity]:
     entities: list[SensorEntity] = []
-    for cam_data in entry.runtime_data.cameras.values():
+    for cam_data in devices.cameras:
         for description in SENSORS:
             entities.append(NanitSensor(cam_data.push_coordinator, description))
         for description in BREATHING_SENSORS:
@@ -386,7 +392,7 @@ async def async_setup_entry(
     # On the camera's device only when that camera was set up; a baby
     # without one, or whose camera failed, gets sensors of their own.
     cameras = entry.runtime_data.cameras
-    for care_coordinator in entry.runtime_data.hub.care_log_coordinators.values():
+    for care_coordinator in devices.care_logs:
         camera_uid = care_coordinator.baby.camera_uid
         for care_description in CARE_LOG_SENSORS:
             entities.append(
@@ -399,13 +405,13 @@ async def async_setup_entry(
             )
 
     # Sound & Light Machine sensors
-    for speaker_data in entry.runtime_data.speakers.values():
+    for speaker_data in devices.speakers:
         for sl_description in SL_SENSORS:
             entities.append(NanitSLSensor(speaker_data.coordinator, sl_description))
         entities.append(NanitSLConnectionModeSensor(speaker_data.coordinator))
         entities.append(NanitSLWifiSensor(speaker_data.coordinator))
 
-    async_add_entities(entities)
+    return entities
 
 
 class NanitSensor(NanitEntity, SensorEntity):

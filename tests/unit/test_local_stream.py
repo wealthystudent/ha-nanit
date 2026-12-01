@@ -1261,7 +1261,12 @@ async def test_camera_platform_prunes_departed_keys(
     entry = _entry(hass)
     owner = _local_entry(hass, entry)
     owner.camera("gone")
-    entry.runtime_data = SimpleNamespace(local_stream=owner, cameras={})
+    entry.runtime_data = SimpleNamespace(
+        local_stream=owner,
+        cameras={},
+        speakers={},
+        hub=SimpleNamespace(care_log_coordinators={}),
+    )
     await camera_setup(hass, entry, lambda entities: None)
     assert "gone" not in entry.data[ls.ENTRY_DATA_KEY]["keys"]
 

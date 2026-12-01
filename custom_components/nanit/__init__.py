@@ -44,10 +44,15 @@ from .const import (
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
 from .device_links import async_get_device, async_remove_device
 from .frontend import async_register_card
-from .hub import CameraData, NanitHub, SpeakerData, _clean_uid
+from .hub import (
+    CameraData,
+    NanitHub,
+    SpeakerData,
+    _clean_uid,
+    async_register_camera_device,
+)
 from .local_stream import LocalStreamEntry, async_setup_local_stream, async_unload_local_stream
 from .log_redaction import async_install_stream_token_filter, async_remove_stream_token_filter
-from .sanitize import display_name
 from .services import async_setup_services
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -207,6 +212,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
         importer.async_start()
         entry.async_on_unload(importer.async_stop)
 
+    # Only now that every platform listens for them.
+    hub.async_watch_devices()
+
     return True
 
 
@@ -215,6 +223,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> bo
     # Tells the next setup in this run that it's a reload, which ends a local
     # streaming pause (#206). A restart keeps the pause.
     hass.data.setdefault(DOMAIN, {})[unloaded_marker(entry.entry_id)] = True
+    # Before the platforms go: a device added now would leave entities behind.
+    await entry.runtime_data.hub.async_stop_adding()
     unload_ok = await hass.config_entries.async_unload_platforms(
         entry, entry.runtime_data.platforms
     )
@@ -312,24 +322,9 @@ _SL_UNIQUE_ID_SUFFIXES: tuple[str, ...] = (
 def _async_register_camera_devices(
     hass: HomeAssistant, entry: NanitConfigEntry, hub: NanitHub
 ) -> None:
-    """Register each camera's device before any platform adds entities.
-
-    A Sound & Light links to its camera by registry id (via_device_id), which
-    HA rejects unless the camera device already exists. The platforms set up
-    concurrently, so without this a speaker could be added before its camera.
-    The fields match the camera entities' own DeviceInfo. The versions the
-    camera reported while it started are added here, as the device did not
-    exist yet on a first setup.
-    """
-    dev_reg = dr.async_get(hass)
+    """Register each camera's device before any platform adds entities."""
     for camera_data in hub.camera_data.values():
-        dev_reg.async_get_or_create(
-            config_entry_id=entry.entry_id,
-            identifiers={(DOMAIN, camera_data.camera.uid)},
-            name=display_name(camera_data.baby.name, camera_data.baby.uid),
-            manufacturer="Nanit",
-        )
-        camera_data.push_coordinator.async_update_device_versions()
+        async_register_camera_device(hass, entry, camera_data)
 
 
 async def _async_migrate_sl_identities(

@@ -22,6 +22,7 @@ from aionanit.exceptions import NanitError
 from . import NanitConfigEntry
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity, camera_command_error
+from .hub import async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -37,10 +38,15 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit media player entities for all cameras on the account."""
-    entities: list[MediaPlayerEntity] = []
-    for cam_data in entry.runtime_data.cameras.values():
-        entities.append(NanitMediaPlayer(cam_data.push_coordinator, cam_data.camera))
-    async_add_entities(entities)
+    async_add_device_entities(
+        hass,
+        entry,
+        async_add_entities,
+        lambda devices: [
+            NanitMediaPlayer(cam_data.push_coordinator, cam_data.camera)
+            for cam_data in devices.cameras
+        ],
+    )
 
 
 class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):

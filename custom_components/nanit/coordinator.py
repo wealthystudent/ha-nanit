@@ -371,6 +371,8 @@ class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):
                 translation_placeholders={"error": str(err)},
             ) from err
 
+        # The same list tells the hub about devices added to the account.
+        self._hub.async_device_list_seen(babies)
         for baby in babies:
             if baby.camera_uid == self.baby.camera_uid:
                 return baby.network

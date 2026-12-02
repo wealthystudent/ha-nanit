@@ -51,6 +51,9 @@ class FakeCamera:
         self.ack_untyped = False
         # Another app's answer with our id, sent before the camera's own.
         self.foreign_first: int | None = None
+        # True delivers the answers before the send returns, as live, where
+        # the receive loop runs while the send awaits.
+        self.during_send = False
         self.drop = False
         self.cam._transport = MagicMock()
         self.cam._transport.connected = True
@@ -89,7 +92,10 @@ class FakeCamera:
             if self.drop:
                 self.cam._pending.cancel_all(NanitTransportError("Connection lost"))
 
-        asyncio.get_running_loop().call_soon(deliver)
+        if self.during_send:
+            deliver()
+        else:
+            asyncio.get_running_loop().call_soon(deliver)
 
     @property
     def sent(self) -> list[Request]:
@@ -231,6 +237,21 @@ async def test_refusal_after_another_apps_answer_still_raises() -> None:
     assert fake.cam._pending.pending_count == 0
 
 
+async def test_refusal_behind_another_apps_answer_during_the_send_still_raises() -> None:
+    """Answers can arrive before the send returns, so the restart's id is watched first."""
+    fake = FakeCamera(TransportKind.CLOUD)
+    fake.foreign_first = RequestType.PUT_STREAMING
+    fake.ack = 403
+    fake.during_send = True
+
+    with pytest.raises(NanitRebootRefused):
+        await fake.cam.async_reboot()
+
+    assert len(fake.sent) == 1
+    assert fake.cam._pending.pending_count == 0
+    assert fake.cam._reboot_ids == set()
+
+
 async def test_drop_after_another_apps_answer_is_not_resent() -> None:
     fake = FakeCamera(TransportKind.CLOUD)
     fake.foreign_first = RequestType.PUT_STREAMING
@@ -290,6 +311,7 @@ async def test_failed_send_raises_and_is_not_retried() -> None:
     assert fake.cam._transport.async_send.await_count == 1
     fake.cam._async_reconnect.assert_not_awaited()
     assert fake.cam._pending.pending_count == 0
+    assert fake.cam._reboot_ids == set()
 
 
 async def test_relay_connection_sends_it_too() -> None:

@@ -73,11 +73,14 @@ A run, per baby:
    out would be cleared. Each chunk of stored rows is read again just before
    its write, and when it is no longer what the decision saw (a late write
    landed), the run stops there, so nothing is lowered that a second read
-   has not confirmed.
+   has not confirmed, unless a write is still queued then (below).
 
 Writes are not read back. A write that is lost, or lands after a newer one,
 is repaired by the next full run that reads the stored rows after it has
-landed. An entry moved from outside a short run's 25 hours into them counts
+landed. So is a lowering written after one read: when a reload comes while
+a database backup still holds back the last run's write, the full run after
+it decides on rows without that write, and can lower it once it lands. An
+entry moved from outside a short run's 25 hours into them counts
 twice until the next full run sees both hours (stated in the README).
 
 Privacy: log lines hold no uid, baby code or name, and diagnostics say
@@ -95,13 +98,14 @@ from datetime import UTC, datetime, time, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.components.recorder.db_schema import Statistics
 from homeassistant.components.recorder.models import StatisticData
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     statistic_during_period,
     statistics_during_period,
 )
-from homeassistant.components.recorder.util import get_instance
+from homeassistant.components.recorder.util import get_instance, session_scope
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_utc_time_change
@@ -109,6 +113,7 @@ from homeassistant.helpers.recorder import DATA_INSTANCE
 from homeassistant.helpers.start import async_at_started
 from homeassistant.util import dt as dt_util
 from homeassistant.util.hass_dict import HassKey
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from aionanit.exceptions import NanitError
@@ -332,12 +337,30 @@ def _read_stored_from(hass: HomeAssistant, sids: set[str], hour: int) -> bool:
 
 
 def _read_first_stored(hass: HomeAssistant, sids: set[str]) -> int | None:
-    """Return an hour at or before the first stored row of any of some statistics, None without rows.
+    """Return the hour of the first stored row of any of some statistics, None without rows.
 
-    By month, so a few rows per year: the first month's start, to the hour.
+    Rows before ``HISTORY_EARLIEST`` are left out, as a full run reads no
+    earlier. One row per statistic, from the recorder's index on its id and
+    start: asking for months would load every hourly row to build them.
     """
-    found = statistics_during_period(hass, HISTORY_EARLIEST, None, sids, "month", None, {"state"})
-    starts = [row["start"] for rows in found.values() for row in rows]
+    with session_scope(hass=hass, read_only=True) as session:
+        metadata = get_instance(hass).statistics_meta_manager.get_many(session, statistic_ids=sids)
+        starts = [
+            start
+            for metadata_id, _meta in metadata.values()
+            if (
+                start := session.scalar(
+                    select(Statistics.start_ts)
+                    .where(
+                        Statistics.metadata_id == metadata_id,
+                        Statistics.start_ts >= HISTORY_EARLIEST.timestamp(),
+                    )
+                    .order_by(Statistics.start_ts)
+                    .limit(1)
+                )
+            )
+            is not None
+        ]
     return hour_start(min(starts)) if starts else None
 
 

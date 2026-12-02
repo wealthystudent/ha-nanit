@@ -13,6 +13,7 @@ import dataclasses
 import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -641,7 +642,7 @@ async def test_with_the_clock_behind_the_stored_hours_nothing_is_read_or_written
 async def test_a_full_run_reads_back_to_the_first_stored_row(
     recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
 ) -> None:
-    """History starting at 06:37 would be read from 07:00; a row at 06:00 is there, so from its month.
+    """History starting at 06:37 would be read from 07:00; a row at 06:00 is there, so from it.
 
     So no stored hour is left unchecked: the 06:00 row is made to match
     Nanit (the entry at 06:15), with its sum.
@@ -659,10 +660,40 @@ async def test_a_full_run_reads_back_to_the_first_stored_row(
     await _start(hass, signs, nanit, baby)
 
     # Read twice: 06:00 goes from 2 to 1, which a second read must confirm.
-    assert nanit.requests == [(int(datetime(2026, 11, 1, tzinfo=UTC).timestamp()), END)] * 2
+    assert nanit.requests == [(_h(MON, 6), END)] * 2
     assert await _rows(hass, S.DIAPER_CHANGES) == _dense(
         {_h(MON, 6): 1.0, _h(MON, 7): 1.0}, _h(MON, 6)
     )
+
+
+async def test_the_first_stored_row_is_the_earliest_of_the_baby_s_series_only(
+    recorder_mock: Recorder, hass: HomeAssistant
+) -> None:
+    """The earliest row since HISTORY_EARLIEST, in a series between others, one without rows."""
+    other = baby_code("another_baby")
+    for code, series, when in (
+        (CODE, S.DIAPER_CHANGES, _at(TUE, 3)),
+        (CODE, S.BOTTLE_VOLUME, _at(MON, 9)),
+        (CODE, S.NURSING_TIME, _at(TUE, 5)),
+        (CODE, S.PUMPING_TIME, datetime(2013, 12, 30, 23, tzinfo=UTC)),
+        (other, S.BOTTLE_VOLUME, _at(MON, 2)),
+    ):
+        async_add_external_statistics(
+            hass,
+            statistic_metadata(code, series, "Nursery"),
+            [
+                StatisticData(start=when, state=1.0, sum=1.0),
+                StatisticData(start=when + timedelta(days=1), state=1.0, sum=2.0),
+            ],
+        )
+    # Metadata without rows.
+    async_add_external_statistics(hass, statistic_metadata(CODE, S.PUMPED_VOLUME, "Nursery"), [])
+    await async_wait_recording_done(hass)
+    read = partial(care_log_import._read_first_stored, hass)
+    sids = {statistic_id(CODE, series) for series in CareLogSeries}
+
+    assert await get_instance(hass).async_add_executor_job(read, sids) == _h(MON, 9)
+    assert await get_instance(hass).async_add_executor_job(read, {"nanit:none_x"}) is None
 
 
 async def test_a_short_run_after_a_gap_of_more_than_a_day_reads_the_whole_history(

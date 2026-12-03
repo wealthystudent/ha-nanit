@@ -672,8 +672,8 @@ async def test_the_first_stored_row_is_the_earliest_of_the_baby_s_series_only(
     """The earliest row since HISTORY_EARLIEST, in a series between others, one without rows."""
     other = baby_code("another_baby")
     for code, series, when in (
-        (CODE, S.DIAPER_CHANGES, _at(TUE, 3)),
-        (CODE, S.BOTTLE_VOLUME, _at(MON, 9)),
+        (CODE, S.BOTTLE_VOLUME, _at(TUE, 3)),
+        (CODE, S.DIAPER_CHANGES, _at(MON, 9)),
         (CODE, S.NURSING_TIME, _at(TUE, 5)),
         (CODE, S.PUMPING_TIME, datetime(2013, 12, 30, 23, tzinfo=UTC)),
         (other, S.BOTTLE_VOLUME, _at(MON, 2)),

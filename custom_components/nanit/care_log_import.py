@@ -27,7 +27,8 @@ first stored row when that is earlier, in pieces of at most 90 days. A full run 
 day, and in place of a short run that would not join up with the hours
 already covered (kept in memory, so after a restart the first run is a full
 one). A full run that failed, or whose two reads disagreed, is tried again
-``FULL_RETRY`` later, not at every tick. An importer runs one run at a time,
+``FULL_RETRY`` later, not at every tick; the ticks before then run short
+runs, so new entries arrive with the next one that ends well. An importer runs one run at a time,
 babies one after another, at least a second between its requests, each
 through the baby's care log reader and its hold. Ticks that come due
 meanwhile are merged into one, and a full run that is due replaces a short
@@ -566,14 +567,14 @@ class CareLogImporter:
         due = state.last_full is None or (
             loop.time() - state.last_full >= FULL_RUN_EVERY.total_seconds()
         )
-        full = full or due or not covered
-        if (
-            full
-            and state.full_attempt is not None
-            and (loop.time() - state.full_attempt < FULL_RETRY.total_seconds())
+        # A full run that failed stays due until one ends well: short runs
+        # meanwhile cover only the last 25 hours.
+        full = full or due or not covered or state.full_attempt is not None
+        if state.full_attempt is not None and (
+            loop.time() - state.full_attempt < FULL_RETRY.total_seconds()
         ):
-            if not covered:
-                return "waiting_to_retry"
+            # A short run meanwhile, also when it does not join up with the
+            # hours covered: the full run that ends well fills the gap.
             full = False
         code = baby_code(baby.uid)
         sids = {statistic_id(code, series) for series in CareLogSeries}
@@ -588,7 +589,8 @@ class CareLogImporter:
         else:
             start = short_start
         if start >= end:
-            return "nothing_to_read"
+            # Nanit was not asked: no attempt for short runs to follow.
+            raise _StopRunError("nothing_to_read")
 
         coordinator = self.hub.care_log_coordinators[baby.uid]
         first = await self._async_read(coordinator, start, end)

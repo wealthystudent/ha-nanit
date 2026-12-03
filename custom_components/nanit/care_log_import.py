@@ -9,15 +9,19 @@ code, which is the same whichever account sees the baby, so two sign-ins
 that see one baby share its series and only one of them writes. Of the
 sign-ins whose importer is running, that have polling on and that list the
 baby, it is the one that has read the baby's care logs at least once and
-was added to Home Assistant first (the entry's creation time, then its id).
-While none has read them yet, the first added of them reads, so a failed
-first read is tried again. Nothing about this is stored: it is worked out at
-every run, under a lock per baby that all sign-ins share and that is held
-for the whole run, the wait for a second read included. When the writer
-goes, the next one carries on the same series: its next run updates the
-recent hours, and its next full run makes the hours it covers match what it
-reads. A refusal or "slow down" from Nanit is no handover: the writer keeps
-its turn and waits its hold out.
+was added to Home Assistant first (the entry's creation time, then its id),
+leaving aside one that Nanit has kept refusing for three hours
+(``refused_for_long`` of its care log reader): that one comes after the
+others that have read, and before those that have not. While none has read
+them yet, the first added of them reads, so a failed first read is tried
+again. Nothing about this is stored: it is worked out at every run, under a
+lock per baby that all sign-ins share and that is held for the whole run,
+the wait for a second read included. When the writer goes, the next one
+carries on the same series: its next run updates the recent hours, and its
+next full run makes the hours it covers match what it reads. That holds
+when a refused writer is let in again and takes its turn back, also when
+its first run back is a short one. A shorter refusal or a "slow down" from
+Nanit is no handover: the writer keeps its turn and waits its hold out.
 
 When it reads. A short run, about five minutes after each hour, reads the
 25 whole UTC hours before the current one. A full run reads the history:
@@ -512,7 +516,7 @@ class CareLogImporter:
 
     def is_writer(self, baby_uid: str) -> bool:
         """Return whether this sign-in writes a baby's statistics now (see the module docstring)."""
-        best: tuple[tuple[bool, datetime, str], CareLogImporter] | None = None
+        best: tuple[tuple[bool, bool, datetime, str], CareLogImporter] | None = None
         for importer in _shared(self.hass).importers.values():
             entry = importer.entry
             if importer._stopping or entry.pref_disable_polling:
@@ -522,7 +526,8 @@ class CareLogImporter:
                 continue
             state = importer._babies.get(baby_uid)
             has_read = coordinator.data is not None or (state is not None and state.has_read)
-            key = (not has_read, entry.created_at, entry.entry_id)
+            refused = has_read and coordinator.refused_for_long
+            key = (not has_read, refused, entry.created_at, entry.entry_id)
             if best is None or key < best[0]:
                 best = (key, importer)
         return best is not None and best[1] is self

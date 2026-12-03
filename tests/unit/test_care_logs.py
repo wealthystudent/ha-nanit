@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 from collections import Counter
@@ -1356,6 +1357,117 @@ async def test_an_older_success_leaves_a_newer_throttling_in_place(hass: HomeAss
         await coordinator.async_request(throttled)
     gate.set()
     assert await older == "ok"
+    assert coordinator.requests_held
+
+
+_REFUSALS_START = datetime(2026, 11, 20, 18, tzinfo=UTC)
+
+
+async def _ask(
+    coordinator: NanitCareLogCoordinator,
+    freezer: FrozenDateTimeFactory,
+    hours: float,
+    answer: Exception | None,
+) -> bool:
+    """Send one request ``hours`` after the first refusal; return whether it reached Nanit.
+
+    ``answer`` is what Nanit answers: an error, or None for a success.
+    """
+    freezer.move_to(_REFUSALS_START + timedelta(hours=hours))
+    sent = False
+
+    async def request() -> None:
+        nonlocal sent
+        sent = True
+        if answer is not None:
+            raise answer
+
+    with contextlib.suppress(NanitRequestRefused):
+        await coordinator.async_request(request)
+    return sent
+
+
+async def test_only_refusals_three_hours_apart_count_as_refused_for_long(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """What the statistics import hands its writing over on.
+
+    A refusal starts it and one three hours or more later confirms it. A
+    throttling, or a request answered from the hold without asking Nanit,
+    does neither; a request that gets through ends it.
+    """
+    coordinator = _coordinator(hass, _calendar([]))
+    refused = NanitRequestRefused("Calendar fetch", 403)
+
+    async def ask(hours: float, answer: Exception | None) -> bool:
+        return await _ask(coordinator, freezer, hours, answer)
+
+    assert await ask(0, refused)
+    assert await ask(1.5, refused)
+    # From the hold: not asked, and it counts for nothing.
+    assert not await ask(2, refused)
+    assert await ask(3 - 1 / 3600, refused)
+    assert coordinator.refused_for_long is False
+    assert await ask(4, None)
+    assert await ask(5, refused)
+    assert await ask(8, refused)
+    assert coordinator.refused_for_long is True
+    assert await ask(9.5, None)
+    assert coordinator.refused_for_long is False
+
+    # A throttling three hours after a refusal confirms nothing, and its wait
+    # puts off the refusal that does.
+    assert await ask(10, refused)
+    assert await ask(13, NanitRateLimited("Calendar fetch", 3 * 3600))
+    assert coordinator.refused_for_long is False
+    assert not await ask(15, refused)
+    assert coordinator.refused_for_long is False
+    assert await ask(16.5, refused)
+    assert coordinator.refused_for_long is True
+
+
+@pytest.mark.parametrize(
+    ("arrives", "answer_kept"),
+    [
+        (NanitRequestRefused("Calendar fetch", 403), False),
+        (NanitRateLimited("Calendar fetch", 3600), True),
+    ],
+    ids=["refusal", "throttling"],
+)
+async def test_a_request_on_its_way_ends_the_refusals_only_when_its_answer_is_kept(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    arrives: NanitRequestRefused,
+    answer_kept: bool,
+) -> None:
+    """Refusals three hours apart, then a request is on its way when another answer arrives.
+
+    After a refusal its answer is dropped and the refusals go on. After a
+    throttling its answer is kept: the refusals end, and the throttling's
+    hold stays.
+    """
+    coordinator = _coordinator(hass, _calendar([]))
+    refused = NanitRequestRefused("Calendar fetch", 403)
+    assert await _ask(coordinator, freezer, 0, refused)
+    assert await _ask(coordinator, freezer, 3, refused)
+    assert coordinator.refused_for_long is True
+    freezer.move_to(_REFUSALS_START + timedelta(hours=4.5))
+    gate = asyncio.Event()
+
+    async def slow() -> str:
+        await gate.wait()
+        return "ok"
+
+    on_its_way = hass.async_create_task(coordinator.async_request(slow))
+    await asyncio.sleep(0)
+    assert await _ask(coordinator, freezer, 4.5, arrives)
+    gate.set()
+    if answer_kept:
+        assert await on_its_way == "ok"
+    else:
+        with pytest.raises(NanitRequestRefused):
+            await on_its_way
+    assert coordinator.refused_for_long is not answer_kept
     assert coordinator.requests_held
 
 

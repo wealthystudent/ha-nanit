@@ -35,7 +35,7 @@ from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
-from aionanit.exceptions import NanitConnectionError, NanitRateLimited
+from aionanit.exceptions import NanitConnectionError, NanitRateLimited, NanitRequestRefused
 from aionanit.models import Baby, CareLog, CareLogFetch
 from custom_components.nanit import care_log_import
 from custom_components.nanit.baby_code import baby_code
@@ -43,7 +43,9 @@ from custom_components.nanit.care_log_hours import CareLogSeries
 from custom_components.nanit.care_log_import import CareLogImporter, _shared
 from custom_components.nanit.care_log_statistics import statistic_id, statistic_metadata
 from custom_components.nanit.const import CONF_CARE_LOG_STATISTICS, DOMAIN
+from custom_components.nanit.coordinator import NanitCareLogCoordinator
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
+from custom_components.nanit.hub import NanitHub
 
 from ..conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v2
 
@@ -123,6 +125,7 @@ class FakeReader:
         self.baby = baby
         self.data: object | None = object() if has_data else None
         self.held = False
+        self.refused_for_long = False
 
     async def async_request(self, request: Callable[[], Any]) -> Any:
         if self.held:
@@ -146,8 +149,8 @@ class Sign:
         Sign.made += 1
         object.__setattr__(self.entry, "created_at", NOW + timedelta(minutes=Sign.made))
         self.entry.add_to_hass(hass)
-        self.hub = type("Hub", (), {"client": nanit, "care_log_coordinators": self.readers})()
-        self.importer = CareLogImporter(hass, self.entry, self.hub)  # type: ignore[arg-type]
+        self.hub = MagicMock(spec=NanitHub, client=nanit, care_log_coordinators=self.readers)
+        self.importer = CareLogImporter(hass, self.entry, self.hub)
 
     @property
     def reader(self) -> FakeReader:
@@ -618,7 +621,7 @@ async def test_with_the_clock_behind_the_stored_hours_nothing_is_read_or_written
     await sign.importer.async_stop()
     hass.data.pop(care_log_import._SHARED)
     freezer.move_to(NOW - timedelta(hours=1))
-    sign.importer = CareLogImporter(hass, sign.entry, sign.hub)  # type: ignore[arg-type]
+    sign.importer = CareLogImporter(hass, sign.entry, sign.hub)
     sign.importer.async_start()
     await _settle(hass)
 
@@ -904,7 +907,7 @@ async def _restart(hass: HomeAssistant, sign: Sign) -> None:
     """Home Assistant restarts: what the importers kept in memory is gone."""
     await sign.importer.async_stop()
     hass.data.pop(care_log_import._SHARED)
-    sign.importer = CareLogImporter(hass, sign.entry, sign.hub)  # type: ignore[arg-type]
+    sign.importer = CareLogImporter(hass, sign.entry, sign.hub)
     sign.importer.async_start()
     await _settle(hass)
 
@@ -1212,7 +1215,7 @@ async def test_after_a_handover_the_series_follow_the_new_writers_answers(
 
     # The first sign-in's entry is set up again (a new importer, as after a
     # reload), and it was added first: it writes again, from its own view.
-    back = CareLogImporter(hass, first.entry, first.hub)  # type: ignore[arg-type]
+    back = CareLogImporter(hass, first.entry, first.hub)
     first.importer = back
     back.async_start()
     await _settle(hass)
@@ -1257,6 +1260,106 @@ async def test_a_slow_down_for_the_writer_is_no_handover(
     assert second.nanit.requests == []
 
 
+async def _real_reader(hass: HomeAssistant, sign: Sign) -> NanitCareLogCoordinator:
+    """Give a sign-in the integration's own care log reader, with a first poll done."""
+    reader = NanitCareLogCoordinator(hass, sign.entry, sign.hub, BABY)
+    await reader.async_refresh()
+    assert reader.data is not None
+    sign.hub.care_log_coordinators = {BABY.uid: reader}
+    return reader
+
+
+async def test_a_writer_that_nanit_keeps_refusing_hands_over_after_three_hours(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The first-added sign-in loses access to the baby (a co-parent's account): Nanit answers 403.
+
+    Its reader keeps its last data after each failed poll, as every Home
+    Assistant coordinator does, so it still counts as having read. Its
+    hourly recheck is refused at one, two and three hours: from then on the
+    other sign-in, which reads fine, writes, and a bottle logged meanwhile
+    reaches the statistics.
+    """
+    first = Sign(hass, FakeNanit(BASE))
+    second = Sign(hass, FakeNanit(BASE))
+    readers = []
+    for sign in (first, second):
+        signs.append(sign)
+        readers.append(await _real_reader(hass, sign))
+        _shared(hass).importers[sign.entry.entry_id] = sign.importer
+    assert await _run(hass, first, full=True) == "ok"
+    first.nanit.error = NanitRequestRefused("Calendar fetch", 403)
+    new = _bottle("b9", _at(THU, 10, 30), 60.0)
+    first.nanit.logs.append(new)
+    second.nanit.logs.append(new)
+
+    results = []
+    for _hour in range(6):
+        freezer.tick(timedelta(hours=1))
+        for reader in readers:
+            await reader.async_refresh()
+        results.append(await _run(hass, second))
+
+    assert readers[0].data is not None
+    assert readers[0].last_update_success is False
+    assert results == ["not_writer"] * 3 + ["ok"] * 3
+    assert (END, 60.0, 150.0) in await _rows(hass, S.BOTTLE_VOLUME)
+
+
+async def test_a_writer_refused_for_long_hands_over_and_takes_its_turn_back(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """Two accounts that see the baby differently; Nanit keeps refusing the first, then lets it in.
+
+    The second writes from a full run, so the series follow its answers. The
+    first is let in again while the second's run holds the lock: it waits
+    for that run to end, then writes again, first with a short run (it
+    remembers what it covered), and its next full run puts the older hours
+    back to its own answers.
+    """
+    first = await _start(hass, signs, FakeNanit(BASE))
+    second = await _start(hass, signs, FakeNanit([D1, N1, D2]))
+    first.reader.refused_for_long = True
+    assert await _run(hass, first) == "not_writer"
+
+    lock = _shared(hass).locks[CODE]
+    running = hass.async_create_task(second.importer.async_run_baby(BABY, full=False))
+    while not lock.locked():
+        assert not running.done(), running.result()
+        await asyncio.sleep(0)
+    first.reader.refused_for_long = False
+    asked = len(first.nanit.requests)
+    back = hass.async_create_task(first.importer.async_run_baby(BABY, full=False))
+
+    assert await running == "ok"
+    assert second.nanit.requests == [(HISTORY, END)] * 2
+    assert await back == "ok"
+    assert first.nanit.requests[asked:] == [(END - 25 * H, END)]
+    await async_wait_recording_done(hass)
+    assert await _rows(hass, S.BOTTLE_FEEDS) == _dense({}, _h(MON, 9))
+    assert await _run(hass, first, full=True) == "ok"
+    assert await _rows(hass, S.BOTTLE_FEEDS) == _dense({_h(MON, 9): 1.0}, _h(MON, 9))
+
+
+async def test_a_writer_refused_for_long_keeps_its_turn_while_no_other_has_read(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """It hands over only to a sign-in known to read the baby, once that one's first poll gets through."""
+    first = await _start(hass, signs, FakeNanit(BASE))
+    second = Sign(hass, FakeNanit(BASE))
+    second.reader.data = None
+    signs.append(second)
+    _shared(hass).importers[second.entry.entry_id] = second.importer
+    first.reader.refused_for_long = True
+
+    assert first.importer.is_writer(BABY.uid) is True
+    second.reader.data = object()
+    assert second.importer.is_writer(BABY.uid) is True
+
+
 async def test_a_sign_in_that_has_read_comes_before_an_older_one_that_has_not(
     recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
 ) -> None:
@@ -1271,7 +1374,9 @@ async def test_a_sign_in_that_has_read_comes_before_an_older_one_that_has_not(
 
     assert newer.importer.is_writer(BABY.uid) is True
     newer.reader.data = None
-    # Neither has read: the older one reads, and its failure leaves the turn open.
+    # Neither has read: the older one reads, refused for long or not, and its
+    # failure leaves the turn open.
+    older.reader.refused_for_long = True
     assert older.importer.is_writer(BABY.uid) is True
     with pytest.raises(NanitConnectionError):
         await older.importer.async_run_baby(BABY, full=True)

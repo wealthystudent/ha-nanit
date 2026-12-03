@@ -331,6 +331,10 @@ _CARE_LOG_LOOKBACK = timedelta(hours=24)
 # poll, and a permission given back still shows within the hour (at once
 # on a reload).
 CARE_LOG_REFUSED_RECHECK = timedelta(hours=1)
+# How long Nanit has to keep refusing before the statistics import hands its
+# writing to another sign-in that reads the baby: three hourly rechecks, so
+# an outage of an hour or two changes nothing.
+CARE_LOG_REFUSED_HANDOVER = timedelta(hours=3)
 
 # After Nanit throttles a request (HTTP 429): the wait it asks for, and never
 # less than the normal poll interval. With no wait given,
@@ -533,6 +537,10 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         # Every refusal or throttling the hold saw, and every refusal (403).
         self._holds = 0
         self._refusals = 0
+        # When the first and the newest refusal since the last request that
+        # got through arrived, on the loop's monotonic clock.
+        self._refused_first: float | None = None
+        self._refused_last: float | None = None
         # Whether the reader's own poll is under way.
         self._polling = False
 
@@ -554,6 +562,24 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         """
         return self._refusals
 
+    @property
+    def refused_for_long(self) -> bool:
+        """Return whether Nanit has kept refusing this sign-in this baby's Care Logs.
+
+        True once a refusal (HTTP 403) arrives ``CARE_LOG_REFUSED_HANDOVER``
+        or more after the first one since a request last got through. Only
+        refusals Nanit sends count: a throttling, a connection error or a
+        request answered from the hold neither starts nor confirms it. The
+        statistics import then lets another sign-in write the baby's
+        statistics.
+        """
+        return (
+            self._refused_first is not None
+            and self._refused_last is not None
+            and self._refused_last - self._refused_first
+            >= CARE_LOG_REFUSED_HANDOVER.total_seconds()
+        )
+
     async def async_request[T](self, request: Callable[[], Awaitable[T]]) -> T:
         """Send one Care Log request of this sign-in for this baby, unless requests are held.
 
@@ -565,7 +591,8 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         no refusal or throttling arrived while it was on its way: an older
         request finishing late leaves a newer hold in place. One that a
         refusal (not a throttling) arrived during raises that refusal
-        instead of returning its answer.
+        instead of returning its answer. One that gets through ends a run of
+        refusals (``refused_for_long``).
         """
         if self.requests_held and self._held_status is not None:
             if self._held_status == 429:
@@ -583,6 +610,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             # its answer reaches nobody, as if it had been refused too.
             del result
             raise NanitRequestRefused("Calendar fetch", 403)
+        self._refused_first = self._refused_last = None
         if self._holds == holds:
             self._held_until = None
             self._held_status = None
@@ -590,7 +618,8 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
 
     def _hold(self, err: NanitRequestRefused) -> None:
         """Hold every request after a refusal or throttling, for as long as it asks."""
-        until = self.hass.loop.time() + care_log_hold(err).total_seconds()
+        now = self.hass.loop.time()
+        until = now + care_log_hold(err).total_seconds()
         if self._held_until is None or until > self._held_until:
             self._held_until = until
         self._held_status = err.status
@@ -598,6 +627,9 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         self._holds += 1
         if not isinstance(err, NanitRateLimited):
             self._refusals += 1
+            if self._refused_first is None:
+                self._refused_first = now
+            self._refused_last = now
             if not self._polling:
                 # Another caller was refused: the care sensors say so now,
                 # not at the next poll (a poll under way reports it itself).

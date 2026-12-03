@@ -492,110 +492,101 @@ async def test_a_deletion_is_confirmed_although_every_answer_holds_an_earlier_sl
     assert await _rows(hass, S.BOTTLE_FEEDS) == _dense({}, _h(MON, 9))
 
 
-async def test_an_unusable_amount_keeps_the_stored_hour(
+UNUSABLE = frozenset({"feed_amount_ml"})
+STAYS = Baby(uid="baby_stays", name="Stays", camera_uid="cam_stays", birth_date=BIRTH)
+MOVES = Baby(uid="baby_moves", name="Moves", camera_uid="cam_moves", birth_date=BIRTH)
+
+
+async def test_an_amount_that_can_no_longer_be_used_adds_nothing_whether_or_not_it_moved(
     recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
 ) -> None:
-    nanit = FakeNanit(BASE)
-    sign = await _start(hass, signs, nanit)
-    nanit.logs[1] = _log(
-        "b1", "bottle_feed", _at(MON, 9, 20), invalid_fields=frozenset({"feed_amount_ml"})
-    )
+    """90 mL on Monday at 9:20, then its amount can't be used; for one baby it also moved.
 
-    assert await _run(hass, sign, full=True) == "ok"
+    Both end the same, as on the sensors: no volume in either hour once a
+    second read agrees, and the feed in the hour it is in now. A usable
+    amount sent later is added once.
+    """
+    stays = await _start(hass, signs, FakeNanit(BASE), STAYS)
+    moves = await _start(hass, signs, FakeNanit(BASE), MOVES)
+    stays.nanit.logs[1] = _log("b1", "bottle_feed", _at(MON, 9, 20), invalid_fields=UNUSABLE)
+    moves.nanit.logs[1] = _log("b1", "bottle_feed", _at(THU, 8, 20), invalid_fields=UNUSABLE)
+    asked = len(stays.nanit.requests)
 
-    assert await _rows(hass, S.BOTTLE_VOLUME) == _dense({_h(MON, 9): 90.0}, _h(MON, 9))
-    assert await _rows(hass, S.BOTTLE_FEEDS) == _dense({_h(MON, 9): 1.0}, _h(MON, 9))
+    assert await _run(hass, stays, full=True, baby=STAYS) == "ok"
+    assert await _run(hass, moves, full=True, baby=MOVES) == "ok"
+
+    assert len(stays.nanit.requests) == asked + 2
+    stays_code, moves_code = baby_code(STAYS.uid), baby_code(MOVES.uid)
+    for code in (stays_code, moves_code):
+        assert await _rows(hass, S.BOTTLE_VOLUME, code) == _dense({}, _h(MON, 9))
+    assert await _rows(hass, S.BOTTLE_FEEDS, stays_code) == _dense({_h(MON, 9): 1.0}, _h(MON, 9))
+    assert await _rows(hass, S.BOTTLE_FEEDS, moves_code) == _dense({_h(THU, 8): 1.0}, _h(MON, 9))
+
+    stays.nanit.logs[1] = _bottle("b1", _at(MON, 9, 20), 90.0)
+    moves.nanit.logs[1] = _bottle("b1", _at(THU, 8, 20), 90.0)
+    assert await _run(hass, stays, full=True, baby=STAYS) == "ok"
+    assert await _run(hass, moves, full=True, baby=MOVES) == "ok"
+    assert await _run(hass, moves, baby=MOVES) == "ok"
+
+    assert await _rows(hass, S.BOTTLE_VOLUME, stays_code) == _dense({_h(MON, 9): 90.0}, _h(MON, 9))
+    assert await _rows(hass, S.BOTTLE_VOLUME, moves_code) == _dense({_h(THU, 8): 90.0}, _h(MON, 9))
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
 async def test_a_moved_bottle_beside_an_unusable_amount_does_not_count_twice(
-    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign], unreadable: bool
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
 ) -> None:
     """60 and 30 mL on Monday at 9:00; the 60 moves to Thursday 8:00 and the 30's amount can't be used.
 
-    Keeping 9:00 at 90 mL and adding 60 at 8:00 would make 150: the volume
-    is held as it is until Nanit sends a usable amount, also by the short
-    runs after it, which see Thursday but not Monday. The feeds go on. With an
-    unreadable row the full run writes nothing at all, and the hold holds still.
+    Keeping 9:00 at 90 mL and adding the 60 at 8:00 would make 150. Monday
+    goes to 0 once the second read agrees, Thursday gets the 60, and a short
+    run after it, which sees Thursday but not Monday, changes nothing.
     """
-    second = _bottle("b2", _at(MON, 9, 40), 30.0)
-    nanit = FakeNanit([D1, _bottle("b1", _at(MON, 9, 20), 60.0), second, N1, D2])
+    nanit = FakeNanit(
+        [D1, _bottle("b1", _at(MON, 9, 20), 60.0), _bottle("b2", _at(MON, 9, 40), 30.0), N1, D2]
+    )
     sign = await _start(hass, signs, nanit)
-    volume = await _rows(hass, S.BOTTLE_VOLUME)
-    assert volume[-1][2] == 90.0
     nanit.logs = [
         D1,
         _bottle("b1", _at(THU, 8, 20), 60.0),
-        _log("b2", "bottle_feed", _at(MON, 9, 40), invalid_fields=frozenset({"feed_amount_ml"})),
+        _log("b2", "bottle_feed", _at(MON, 9, 40), invalid_fields=UNUSABLE),
         N1,
         D2,
     ]
 
-    nanit.dropped = 1 if unreadable else 0
-
-    assert await _run(hass, sign, full=True) == ("deferred" if unreadable else "ok")
-    assert await _rows(hass, S.BOTTLE_VOLUME) == volume
+    assert await _run(hass, sign, full=True) == "ok"
     assert await _run(hass, sign) == "ok"
 
-    assert await _rows(hass, S.BOTTLE_VOLUME) == volume
-    if not unreadable:
-        assert await _rows(hass, S.BOTTLE_FEEDS) == _dense(
-            {_h(MON, 9): 1.0, _h(THU, 8): 1.0}, _h(MON, 9)
-        )
+    assert await _rows(hass, S.BOTTLE_VOLUME) == _dense({_h(THU, 8): 60.0}, _h(MON, 9))
+    assert await _rows(hass, S.BOTTLE_FEEDS) == _dense(
+        {_h(MON, 9): 1.0, _h(THU, 8): 1.0}, _h(MON, 9)
+    )
 
 
-async def test_a_hold_outlives_a_history_that_no_longer_reaches_its_hour(
+async def test_a_deleted_bottle_beside_an_unusable_amount_is_taken_out_and_new_ones_arrive(
     recorder_mock: Recorder,
     hass: HomeAssistant,
     signs: list[Sign],
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """No birth or added date: the fallback history moves on past Monday.
+    """Monday 9:00 has a 60 mL bottle and one whose amount could never be used; the 60 is deleted.
 
-    A full run that did not read Monday 9:00 would let the hold go, carry
-    Monday's stored 90 mL on and add Thursday's 60; after a restart there is
-    no hold in memory at all. Reading back to the first stored row keeps both
-    right.
+    The hour's volume goes to 0 once the second read agrees, and a bottle
+    logged later reaches the volume too: nothing keeps the series as it was.
     """
-    baby = Baby(uid=BABY.uid, name="Nursery", camera_uid="cam")
-    before = [
-        D1,
-        _bottle("b1", _at(MON, 9, 20), 60.0),
-        _bottle("b2", _at(MON, 9, 40), 30.0),
-        N1,
-        D2,
-    ]
-    with patch.object(care_log_import, "HISTORY_FALLBACK", timedelta(days=4)):
-        nanit = FakeNanit(before)
-        sign = await _start(hass, signs, nanit, baby)
-        volume = await _rows(hass, S.BOTTLE_VOLUME)
-        nanit.logs = [
-            D1,
-            _bottle("b1", _at(THU, 8, 20), 60.0),
-            _log(
-                "b2", "bottle_feed", _at(MON, 9, 40), invalid_fields=frozenset({"feed_amount_ml"})
-            ),
-            N1,
-            D2,
-        ]
-        assert await _run(hass, sign, full=True, baby=baby) == "ok"
-        # A day later the history alone would start on Monday at 11:00; the
-        # read still reaches the first stored row.
-        freezer.tick(timedelta(days=1))
-        asked = len(nanit.requests)
-        assert await _run(hass, sign, full=True, baby=baby) == "ok"
-        assert nanit.requests[asked][0] <= _h(MON, 7)
-        assert await _rows(hass, S.BOTTLE_VOLUME) == volume
-        # Home Assistant restarts: the holds in memory are gone, and the
-        # first run finds them again.
-        await sign.importer.async_stop()
-        hass.data.pop(care_log_import._SHARED)
-        sign.importer = CareLogImporter(hass, sign.entry, sign.hub)  # type: ignore[arg-type]
-        sign.importer.async_start()
-        await _settle(hass)
+    sixty = _bottle("b1", _at(MON, 9, 20), 60.0)
+    unusable = _log("b2", "bottle_feed", _at(MON, 9, 40), invalid_fields=UNUSABLE)
+    nanit = FakeNanit([D1, sixty, unusable, N1, D2])
+    sign = await _start(hass, signs, nanit)
+    assert (await _rows(hass, S.BOTTLE_VOLUME))[0] == (_h(MON, 9), 60.0, 60.0)
+    nanit.logs.remove(sixty)
+    assert await _run(hass, sign, full=True) == "ok"
 
-    assert sign.importer.diagnostics()["babies"][0]["last_result"] == "ok"
-    assert await _rows(hass, S.BOTTLE_VOLUME) == volume
+    freezer.tick(timedelta(hours=1))
+    nanit.logs.append(_bottle("b3", _at(THU, 10, 30), 120.0))
+    assert await _run(hass, sign) == "ok"
+
+    assert await _rows(hass, S.BOTTLE_VOLUME) == _dense({_h(THU, 10): 120.0}, _h(MON, 9), END + H)
+    assert (await _rows(hass, S.BOTTLE_FEEDS))[-1] == (END, 1.0, 2.0)
 
 
 async def test_an_entry_in_the_last_second_of_the_last_hour_counts(
@@ -1062,42 +1053,6 @@ async def test_after_a_handover_the_series_follow_the_new_writers_answers(
 
     assert await _rows(hass, S.BOTTLE_FEEDS) == _dense({_h(MON, 9): 1.0}, _h(MON, 9))
     assert second.importer.is_writer(BABY.uid) is False
-
-
-async def test_a_hold_found_by_one_sign_in_holds_for_the_other(
-    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
-) -> None:
-    """The later-added sign-in wrote first and has recent coverage; the other found the hold."""
-    moved = [
-        D1,
-        _bottle("b1", _at(THU, 8, 20), 60.0),
-        _log("b2", "bottle_feed", _at(MON, 9, 40), invalid_fields=frozenset({"feed_amount_ml"})),
-        N1,
-        D2,
-    ]
-    before = [
-        D1,
-        _bottle("b1", _at(MON, 9, 20), 60.0),
-        _bottle("b2", _at(MON, 9, 40), 30.0),
-        N1,
-        D2,
-    ]
-    first = Sign(hass, FakeNanit(moved))
-    signs.append(first)
-    second = await _start(hass, signs, FakeNanit(before))
-    volume = await _rows(hass, S.BOTTLE_VOLUME)
-    # The first-added sign-in starts, writes, and finds the hold.
-    object.__setattr__(first.entry, "created_at", second.entry.created_at - timedelta(days=1))
-    first.importer.async_start()
-    await _settle(hass)
-    assert await _rows(hass, S.BOTTLE_VOLUME) == volume
-    await first.importer.async_stop()
-    second.nanit.logs = list(moved)
-
-    # The other carries on with a short run: it cannot see Monday, yet holds.
-    assert await _run(hass, second) == "ok"
-    assert second.nanit.requests[-1] == (END - 25 * H, END)
-    assert await _rows(hass, S.BOTTLE_VOLUME) == volume
 
 
 async def test_a_sign_in_that_starts_while_another_waits_for_the_lock_takes_over(

@@ -13,11 +13,9 @@ The rules:
   only when the type is pee, poo, mixed or dry. A pee or mixed diaper also
   counts as wet, and a poo or mixed one as dirty, as doctors count them: a
   mixed diaper is in four series.
-- An amount or duration that is absent adds nothing. One the library
-  rejected (listed in ``invalid_fields``) adds nothing either, and its
-  series is reported for that hour in ``HourlyAmounts.invalid``, so a
-  caller can tell that hour's amount is incomplete. Counts are not affected
-  by an invalid amount.
+- An amount or duration that is absent adds nothing, and so does one the
+  library rejected (listed in ``invalid_fields``), as on the sensors. The
+  entry still counts.
 - Sleep and unknown kinds are ignored. Entries are de-duplicated by uid
   first.
 - Which hours count is the caller's choice: the import reads finished ones
@@ -141,13 +139,10 @@ class HourlyAmounts:
 
     ``amounts`` maps an hour's start (Unix seconds) to the series an entry
     added to in that hour; a series that is not there gained nothing. Counts
-    are entries, volumes mL and times minutes. ``invalid`` maps an hour to
-    the series for which an entry in it carried a rejected value: that
-    hour's amount for them is incomplete, and should not lower a stored one.
+    are entries, volumes mL and times minutes.
     """
 
     amounts: Mapping[int, Mapping[CareLogSeries, float]]
-    invalid: Mapping[int, frozenset[CareLogSeries]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,14 +150,11 @@ class EntryContribution:
     """What one entry adds, all of it in the hour it is dated.
 
     ``raw`` holds, sorted by series, the amount the entry adds to each series
-    it adds to, in Nanit's units (1 for a count, mL, seconds). ``invalid``
-    holds the series for which one of its measurements was rejected; such a
-    measurement adds nothing to ``raw``.
+    it adds to, in Nanit's units (1 for a count, mL, seconds).
     """
 
     hour: int
     raw: tuple[tuple[CareLogSeries, float], ...]
-    invalid: frozenset[CareLogSeries]
 
 
 def hour_start(timestamp: float) -> int:
@@ -180,21 +172,17 @@ def latest_by_uid(logs: Iterable[CareLog]) -> list[CareLog]:
     return list(unique.values())
 
 
-def _measurement(log: CareLog, name: str) -> tuple[float | None, bool]:
-    """Return a measurement and whether it was rejected.
+def _measurement(log: CareLog, name: str) -> float | None:
+    """Return a measurement, or None when it is absent or was rejected.
 
     The library already turns a rejected value into None and lists it in
     ``invalid_fields``; a value that is somehow not a finite, non-negative
     number is treated the same way.
     """
-    if name in log.invalid_fields:
-        return None, True
-    value = getattr(log, name)
-    if value is None:
-        return None, False
+    value = None if name in log.invalid_fields else getattr(log, name)
     if not isinstance(value, int | float) or not math.isfinite(value) or value < 0:
-        return None, True
-    return float(value), False
+        return None
+    return float(value)
 
 
 def entry_contribution(log: CareLog) -> EntryContribution | None:
@@ -206,16 +194,13 @@ def entry_contribution(log: CareLog) -> EntryContribution | None:
     if count_series is None or not math.isfinite(log.timestamp):
         return None
     parts: defaultdict[CareLogSeries, list[float]] = defaultdict(list)
-    invalid: set[CareLogSeries] = set()
     parts[count_series].append(1.0)
     if log.log_type == DIAPER:
         for type_series in _DIAPER_TYPES.get(log.change_type or "", ()):
             parts[type_series].append(1.0)
     for name, targets in _MEASUREMENTS.get(log.log_type, ()):
-        value, rejected = _measurement(log, name)
-        if rejected:
-            invalid.update(targets)
-        elif value is not None:
+        value = _measurement(log, name)
+        if value is not None:
             for series in targets:
                 parts[series].append(value)
     raw = tuple(
@@ -224,7 +209,7 @@ def entry_contribution(log: CareLog) -> EntryContribution | None:
             key=lambda item: item[0].value,
         )
     )
-    return EntryContribution(hour=hour_start(log.timestamp), raw=raw, invalid=frozenset(invalid))
+    return EntryContribution(hour=hour_start(log.timestamp), raw=raw)
 
 
 def to_series_units(series: CareLogSeries, raw_total: float) -> float:
@@ -249,18 +234,13 @@ def sum_contributions(contributions: Iterable[EntryContribution]) -> HourlyAmoun
     raw: defaultdict[int, defaultdict[CareLogSeries, list[float]]] = defaultdict(
         lambda: defaultdict(list)
     )
-    invalid: defaultdict[int, set[CareLogSeries]] = defaultdict(set)
     for contribution in contributions:
         hour_raw = raw[contribution.hour]
         for series, amount in contribution.raw:
             hour_raw[series].append(amount)
-        if contribution.invalid:
-            invalid[contribution.hour].update(contribution.invalid)
-    amounts = {
-        hour: {series: series_total(series, values) for series, values in hour_raw.items()}
-        for hour, hour_raw in sorted(raw.items())
-    }
     return HourlyAmounts(
-        amounts=amounts,
-        invalid={hour: frozenset(series) for hour, series in sorted(invalid.items())},
+        amounts={
+            hour: {series: series_total(series, values) for series, values in hour_raw.items()}
+            for hour, hour_raw in sorted(raw.items())
+        }
     )

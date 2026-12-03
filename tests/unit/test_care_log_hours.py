@@ -158,7 +158,6 @@ def test_every_kind_lands_in_the_hour_it_is_dated() -> None:
             S.PUMPING_TIME: 15.0,
         },
     }
-    assert result.invalid == {}
 
 
 def test_amounts_in_one_hour_add_up() -> None:
@@ -239,7 +238,6 @@ def test_sleep_and_unknown_kinds_are_ignored() -> None:
     ]
     result = hourly_amounts(logs, now=NOW)
     assert result.amounts == {}
-    assert result.invalid == {}
 
 
 # ---------------------------------------------------------------------------
@@ -247,7 +245,7 @@ def test_sleep_and_unknown_kinds_are_ignored() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_an_absent_amount_adds_nothing_and_is_not_reported() -> None:
+def test_an_absent_amount_adds_nothing() -> None:
     logs = [
         _log("b1", "bottle_feed", AT_9),
         _log("n1", "nursing", AT_9, left_duration_s=300.0),
@@ -263,10 +261,9 @@ def test_an_absent_amount_adds_nothing_and_is_not_reported() -> None:
             S.PUMPING_SESSIONS: 1,
         }
     }
-    assert result.invalid == {}
 
 
-def test_an_invalid_amount_adds_nothing_and_is_reported_for_its_hour() -> None:
+def test_an_invalid_amount_adds_nothing_and_the_entry_still_counts() -> None:
     logs = [
         _log("b1", "bottle_feed", AT_9, invalid_fields=frozenset({"feed_amount_ml"})),
         _log("b2", "bottle_feed", AT_9, feed_amount_ml=30.0),
@@ -298,33 +295,19 @@ def test_an_invalid_amount_adds_nothing_and_is_reported_for_its_hour() -> None:
             S.PUMPED_VOLUME_LEFT: 20.0,
         },
     }
-    assert result.invalid == {
-        _hour(AT_9): frozenset({S.BOTTLE_VOLUME}),
-        _hour(AT_10): frozenset(
-            {
-                S.NURSING_TIME,
-                S.NURSING_TIME_LEFT,
-                S.PUMPED_VOLUME,
-                S.PUMPED_VOLUME_RIGHT,
-                S.PUMPING_TIME,
-            }
-        ),
-    }
 
 
-def test_an_invalid_amount_alone_still_reports_its_hour() -> None:
+def test_an_invalid_amount_alone_still_counts_its_entry() -> None:
     logs = [_log("b1", "bottle_feed", AT_9, invalid_fields=frozenset({"feed_amount_ml"}))]
     result = hourly_amounts(logs, now=NOW)
     assert result.amounts == {_hour(AT_9): {S.BOTTLE_FEEDS: 1}}
-    assert result.invalid == {_hour(AT_9): frozenset({S.BOTTLE_VOLUME})}
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -1.0])
-def test_an_unusable_number_the_library_let_through_counts_as_invalid(value: float) -> None:
+def test_an_unusable_number_the_library_let_through_adds_nothing(value: float) -> None:
     logs = [_log("b1", "bottle_feed", AT_9, feed_amount_ml=value)]
     result = hourly_amounts(logs, now=NOW)
     assert result.amounts == {_hour(AT_9): {S.BOTTLE_FEEDS: 1}}
-    assert result.invalid == {_hour(AT_9): frozenset({S.BOTTLE_VOLUME})}
 
 
 def test_an_entry_without_a_usable_time_is_left_out() -> None:
@@ -339,7 +322,6 @@ def test_a_zero_amount_is_a_recorded_amount() -> None:
     logs = [_log("b1", "bottle_feed", AT_9, feed_amount_ml=0.0)]
     result = hourly_amounts(logs, now=NOW)
     assert result.amounts == {_hour(AT_9): {S.BOTTLE_FEEDS: 1, S.BOTTLE_VOLUME: 0.0}}
-    assert result.invalid == {}
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +397,6 @@ def test_the_hour_in_progress_and_later_hours_are_left_out() -> None:
     assert result.amounts == {
         int(datetime(2026, 3, 10, 11, tzinfo=UTC).timestamp()): {S.DIAPER_CHANGES: 1}
     }
-    assert result.invalid == {}
 
 
 def test_an_hour_is_finished_the_moment_it_ends() -> None:
@@ -580,13 +561,11 @@ def test_an_entry_contribution_holds_its_hour_and_raw_amounts() -> None:
             (S.NURSING_TIME_LEFT, 600.0),
             (S.NURSING_TIME_RIGHT, 300.0),
         ),
-        invalid=frozenset(),
     )
     diaper = _log("d1", "diaper_change", AT_9, change_type="poo")
     assert entry_contribution(diaper) == EntryContribution(
         hour=_hour(AT_9),
         raw=((S.DIAPER_CHANGES, 1.0), (S.DIAPER_DIRTY, 1.0), (S.DIAPER_POO, 1.0)),
-        invalid=frozenset(),
     )
 
 
@@ -600,7 +579,7 @@ def test_an_entry_contribution_is_sorted_by_series() -> None:
     assert names == sorted(names)
 
 
-def test_an_entry_contribution_flags_a_rejected_amount_and_adds_nothing_for_it() -> None:
+def test_an_entry_contribution_adds_nothing_for_a_rejected_amount() -> None:
     log = _log(
         "n1",
         "nursing",
@@ -615,7 +594,6 @@ def test_an_entry_contribution_flags_a_rejected_amount_and_adds_nothing_for_it()
             (S.NURSING_TIME, 300.0),
             (S.NURSING_TIME_RIGHT, 300.0),
         ),
-        invalid=frozenset({S.NURSING_TIME, S.NURSING_TIME_LEFT}),
     )
 
 

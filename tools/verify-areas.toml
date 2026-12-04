@@ -109,9 +109,9 @@ live = "Download diagnostics and a debug log from a dev Home Assistant and confi
 [[area]]
 name = "protobuf"
 title = "Protobuf messages"
-paths = ["*.proto", "*_pb2.py", "*_pb2.pyi"]
+paths = ["*.proto", "*_pb2.py", "*_pb2.pyi", "packages/aionanit/scripts/generate_proto.py"]
 hardware = "none"
-live = "None beyond the areas of the code that uses them. Regenerate with protoc 29.5, never by hand."
+live = "None beyond the areas of the code that uses them. Regenerate with protoc 29.5, never by hand; nanit_pb2.pyi is the exception, kept by hand to match nanit.proto."
 
 [[area]]
 name = "dependencies"

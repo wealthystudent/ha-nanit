@@ -1,12 +1,7 @@
 # https://developers.home-assistant.io/docs/core/integration-quality-scale/
 rules:
   # Bronze
-  action-setup:
-    status: exempt
-    comment: >-
-      The only registered action is the reset_stream entity service, which
-      has to be registered by the camera platform (entity services cannot
-      be registered in async_setup).
+  action-setup: done
   appropriate-polling: done
   brands:
     status: done
@@ -23,8 +18,12 @@ rules:
   docs-installation-instructions: done
   docs-removal-instructions: done
   entity-event-setup:
-    status: exempt
-    comment: This integration does not use any events.
+    status: todo
+    comment: >-
+      The camera entity attaches its local stream callbacks in __init__ as
+      well as in async_added_to_hass, and detaches them in
+      async_will_remove_from_hass. The rule wants the first attach in
+      async_added_to_hass only.
   entity-unique-id: done
   has-entity-name: done
   runtime-data: done
@@ -48,7 +47,11 @@ rules:
   reauthentication-flow: done
   test-coverage:
     status: todo
-    comment: The suite sits at ~87% with the CI gate at 80; the rule wants above 95.
+    comment: >-
+      The integration is at 96% overall (aionanit_sl is left out of the
+      measure) with the CI gate at 80, but the rule wants every module above
+      95%. Below that: coordinator.py and frontend/__init__.py, and,
+      outside the measure, aionanit_sl/transport.py.
 
   # Gold
   devices: done
@@ -80,10 +83,14 @@ rules:
   docs-troubleshooting: done
   docs-use-cases: done
   dynamic-devices:
-    status: todo
+    status: done
     comment: >-
-      Devices are discovered per baby at setup only; hardware added to the
-      account mid-run needs an integration reload to appear.
+      Cameras, babies and Sound & Light Machines paired to a baby are added
+      within about 5 minutes from the list of babies the hub already polls.
+      A machine paired to no baby (set up only in the Nanit Sound + Light
+      app) is in no baby's row, so the hub looks those up with GET /speakers
+      once an hour and adds them within about an hour. Both stop with polling
+      turned off for the entry, where a reload adds them.
   entity-category: done
   entity-device-class: done
   entity-disabled-by-default: done
@@ -92,7 +99,7 @@ rules:
   icon-translations: done
   reconfiguration-flow:
     status: exempt
-    comment: Sound & Light IPs and read-only mode are configured via the options flow. Account credentials are updated via reauth.
+    comment: All settings (Sound & Light IP and machines added by ID, read-only mode, local streaming, stills and care logs) are in the options flow. Account credentials are updated via reauth.
   repair-issues: done
   stale-devices: done
 

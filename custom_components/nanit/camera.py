@@ -20,21 +20,26 @@ from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers.entity_platform import AddEntitiesCallback, async_get_current_platform
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import dt as dt_util
 from homeassistant.util.system_info import is_official_image
 
 from aionanit import NanitCamera
 from aionanit.camera import STREAM_LIMIT_STATUS
-from aionanit.exceptions import NanitRequestTimeout, NanitTransportError
+from aionanit.exceptions import (
+    NanitCameraUnavailable,
+    NanitError,
+    NanitRequestTimeout,
+    NanitTransportError,
+)
 from aionanit.models import ConnectionState
 
 from . import NanitConfigEntry
 from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_read_only, is_stream_stills
 from .coordinator import NanitPushCoordinator
-from .entity import NanitEntity
-from .hub import StreamStillInfo
+from .entity import NanitEntity, camera_command_error
+from .hub import NanitDevices, StreamStillInfo, async_add_device_entities
 from .local_stream import (
     ACK_TIMEOUT,
     BUSY_PUBLISH_WAIT,
@@ -50,6 +55,12 @@ if TYPE_CHECKING:
 PARALLEL_UPDATES = 0
 
 _LOGGER = logging.getLogger(__name__)
+
+# A reset_stream call with skip_if_recent (the dashboard card's) is skipped
+# this soon after the last reset or the stream's start. The stream is shared
+# by every viewer, and a cold start can take this long, so several open cards
+# can't restart it together or kill each other's warmup.
+_RESET_STREAM_MIN_INTERVAL = 60.0
 
 _STREAM_START_ATTEMPTS = 3
 _STREAM_RETRY_DELAY = 2.0
@@ -141,16 +152,6 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit camera entities for all cameras on the account."""
-    try:
-        platform = async_get_current_platform()
-    except RuntimeError:
-        platform = None
-    if platform is not None:
-        platform.async_register_entity_service(
-            "reset_stream",
-            {},
-            "async_reset_stream",
-        )
     read_only = is_read_only(entry)
     local_stream = entry.runtime_data.local_stream
     if local_stream is not None:
@@ -167,18 +168,27 @@ async def async_setup_entry(
             hass.config_entries.async_update_entry(
                 entry, data={**entry.data, ENTRY_CLOUD_PUSH: cloud_pushes}
             )
-    async_add_entities(
-        NanitCameraEntity(
-            cam_data.push_coordinator,
-            cam_data.camera,
-            read_only=read_only,
-            local=(local_stream.camera(cam_data.camera.uid) if local_stream is not None else None),
-            stream_stills=stream_stills,
-            still_info=cam_data.stream_still,
-            cloud_push=cloud_pushes.get(cam_data.camera.uid),
-        )
-        for cam_data in entry.runtime_data.cameras.values()
-    )
+
+    def _entities(devices: NanitDevices) -> list[NanitCameraEntity]:
+        # Read again for a camera added later: the entry's data may have changed.
+        stored = entry.data.get(ENTRY_CLOUD_PUSH)
+        cloud_pushes = stored if isinstance(stored, Mapping) else {}
+        return [
+            NanitCameraEntity(
+                cam_data.push_coordinator,
+                cam_data.camera,
+                read_only=read_only,
+                local=(
+                    local_stream.camera(cam_data.camera.uid) if local_stream is not None else None
+                ),
+                stream_stills=stream_stills,
+                still_info=cam_data.stream_still,
+                cloud_push=cloud_pushes.get(cam_data.camera.uid),
+            )
+            for cam_data in devices.cameras
+        ]
+
+    async_add_device_entities(hass, entry, async_add_entities, _entities)
 
 
 class NanitCameraEntity(NanitEntity, Camera):
@@ -224,6 +234,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._cached_snapshot_at: float = 0.0
         self._cached_stream_source: str | None = None
         self._stream_source_started_at: float = 0.0
+        # When the current stream started (a new cloud source, a local
+        # publish) or was last reset, for skip_if_recent.
+        self._stream_started_at = float("-inf")
         self._cancel_stream_expiry_timer: CALLBACK_TYPE | None = None
         self._cancel_stream_keepalive_timer: CALLBACK_TYPE | None = None
         self._stream_refresh_task: asyncio.Task[None] | None = None
@@ -261,7 +274,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         # camera has no provider, so closes are passed on to these.
         self._session_providers: list[Any] = []
         self._push_stopped_at = float("-inf")
-        self._warned_stop_unsupported = False
+        self._local_push_stopped_at = float("-inf")
         # Stills from the live stream when the cloud snapshot fails: always
         # from a stream already running, and with this option on, also by
         # starting one.
@@ -428,10 +441,11 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Mask the access token in this camera's stream log lines."""
         await super().async_added_to_hass()
         # Home Assistant logs each camera's stream under its own logger, keyed
-        # by entity_id, and a rename re-runs this with the new id.
+        # by entity_id. HA before 2026.11 renames by removing the entity and
+        # adding it back, which re-runs this with the new id.
         async_attach_to_camera_stream(self.entity_id)
-        # A rename removes the entity and adds the same object back, and the
-        # removal detached it from the receiver.
+        # A rename that removes the entity and adds the same object back
+        # detached it from the receiver.
         self._removed = False
         self._attach_local()
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
@@ -444,6 +458,16 @@ class NanitCameraEntity(NanitEntity, Camera):
         local = self._local
         if local is not None and local.channel.publishing and not local.channel.consumer_count:
             self._arm_local_idle_stop()
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Mask the token under the new entity_id's stream logger too.
+
+        HA 2026.11 and later rename in place and call this instead of
+        removing the entity and adding it back. The old logger keeps the
+        filter: a stream started before the rename still logs under it.
+        """
+        async_attach_to_camera_stream(self.entity_id)
 
     async def async_will_remove_from_hass(self) -> None:
         """Tear down stream bookkeeping so nothing outlives the entity.
@@ -491,7 +515,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         # it would leave the push recorded and send a second stop below for a
         # push the camera is already ending, answered late.
         idle_stop = self._local_stop_task
+        idle_stop_running = False
         if idle_stop is not None and not idle_stop.done():
+            idle_stop_running = True
             await asyncio.wait((idle_stop,), timeout=ACK_TIMEOUT + 1)
             idle_stop.cancel()
         self._local_stop_task = None
@@ -504,13 +530,27 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._local is None or not self._local.channel.publishing
         ):
             self._local_push_url = None
+        local_url = self._local_push_url
+        derived = False
+        if local_url is None and not idle_stop_running and not self._local_push_just_stopped():
+            # A live push we have no record of, such as one that outlived a
+            # restart and is being read, is stopped by URL as the idle stop
+            # does, unless a local stop just went out (a cloud stop doesn't
+            # end it).
+            local_url = await self._async_derived_local_push_url()
+            derived = local_url is not None
         cloud_url = self._live_cloud_push_url()
-        urls = [url for url in (cloud_url, self._local_push_url) if url]
-        stopped = await asyncio.gather(*(self._async_stop_push(url) for url in urls))
+        urls = [url for url in (cloud_url, local_url) if url]
+        results = await asyncio.gather(*(self._async_send_stop(url) for url in urls))
+        stopped = [result[0] for result in results]
+        if derived and results[-1][1]:
+            self._derived_stop_attempts += 1
         if any(stopped):
-            # A rename adds this object back at once, and a viewer then can
-            # land in the wind-down.
+            # Before HA 2026.11 a rename adds this object back at once, and a
+            # viewer then can land in the wind-down.
             self._push_stopped_at = time.monotonic()
+        if local_url is not None and stopped[-1]:
+            self._local_push_stopped_at = self._push_stopped_at
         self._cloud_push_url = self._local_push_url = None
         if cloud_url is None or stopped[0]:
             # A cloud push the stop didn't reach stays stored, so the next
@@ -560,8 +600,18 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._cancel_stream_timers()
         self._close_local_subscribers()
 
-    async def async_reset_stream(self) -> None:
+    async def async_reset_stream(self, skip_if_recent: bool = False) -> None:
         """Reset HA's cached Nanit stream so the next viewer gets a fresh RTMPS URL."""
+        now = time.monotonic()
+        age = now - self._stream_started_at
+        if skip_if_recent and age < _RESET_STREAM_MIN_INTERVAL:
+            _LOGGER.debug(
+                "Skipping stream reset for camera %s: the stream started or was reset %.0fs ago",
+                self._camera.uid,
+                age,
+            )
+            return
+        self._stream_started_at = now
         await self._async_invalidate_stream("frontend recovery request")
 
     async def _async_invalidate_stream(self, reason: str) -> None:
@@ -728,7 +778,7 @@ class NanitCameraEntity(NanitEntity, Camera):
                 _LOGGER.warning("Failed to build RTMPS stream URL", exc_info=True)
                 return None
 
-            if not await self._async_start_streaming_safe(source):
+            if not await self._async_start_streaming_safe(source, record_cancelled=True):
                 return None
             if self._local_reclaimed_stream(after_put=True):
                 return self._local_stream_source()
@@ -744,7 +794,7 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._camera.uid,
             source_age,
         )
-        if not await self._async_start_streaming_safe(source):
+        if not await self._async_start_streaming_safe(source, record_cancelled=True):
             return None
         if self._local_reclaimed_stream(after_put=True):
             return self._local_stream_source()
@@ -756,6 +806,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Keep ``source`` as the cloud URL, with its renewal and keepalive timers."""
         self._cached_stream_source = source
         self._stream_source_started_at = time.monotonic()
+        self._stream_started_at = self._stream_source_started_at
         self._schedule_stream_expiry_timer()
         self._schedule_stream_keepalive_timer()
 
@@ -939,6 +990,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         *,
         reconnect_on_failure: bool = True,
         local: bool = False,
+        record_cancelled: bool = False,
     ) -> bool:
         """Send PUT_STREAMING with retry.  Returns True on success.
 
@@ -950,78 +1002,102 @@ class NanitCameraEntity(NanitEntity, Camera):
         (reconnect → resume PUT_STREAMING → slow ACK → reconnect …).
 
         ``local`` says ``rtmps_url`` is the receiver's, for the push record.
+
+        ``record_cancelled`` records a cloud request cut off by a cancel as one
+        that may have started a push. Only for callers cancelled from outside
+        (Home Assistant gives stream_source() 10 s, less than the retries can
+        take). The entity cancels its own background sends just before it
+        stops the push they asked for.
         """
         maybe_sent = False
-        for attempt in range(1, _STREAM_START_ATTEMPTS + 1):
-            try:
-                status = await self._async_send_put_streaming(rtmps_url, reconnect_on_failure)
-                if rtmps_url is not None:
-                    if maybe_sent and status == STREAM_LIMIT_STATUS:
-                        # An earlier attempt may have been accepted with its
-                        # answer lost, and this 403 is then the camera
-                        # declining because of that push of ours.
-                        status = None
-                    self._record_push(rtmps_url, status, local=local)
-                return True
-            except Exception as err:
-                # A request that may have reached the camera can have started
-                # a push, and in testing a push outlived the session that
-                # started it. Only a camera that was never reached (not
-                # connected) is sure to have started nothing.
-                maybe_sent = maybe_sent or isinstance(
-                    err, (NanitRequestTimeout, NanitTransportError)
-                )
-                if attempt < _STREAM_START_ATTEMPTS:
-                    _LOGGER.debug(
-                        "PUT_STREAMING attempt %d/%d failed for camera %s, retrying in %.0fs",
-                        attempt,
-                        _STREAM_START_ATTEMPTS,
-                        self._camera.uid,
-                        _STREAM_RETRY_DELAY,
+        sending = False
+        try:
+            for attempt in range(1, _STREAM_START_ATTEMPTS + 1):
+                try:
+                    sending = True
+                    status = await self._async_send_put_streaming(rtmps_url, reconnect_on_failure)
+                    if rtmps_url is not None:
+                        if maybe_sent and status == STREAM_LIMIT_STATUS:
+                            # An earlier attempt may have been accepted with its
+                            # answer lost, and this 403 is then the camera
+                            # declining because of that push of ours.
+                            status = None
+                        self._record_push(rtmps_url, status, local=local)
+                    return True
+                except Exception as err:
+                    reached = sending and getattr(self._camera, "connected", True) is True
+                    sending = False
+                    # A stopped client (Home Assistant stopping) fails what it
+                    # had in flight. That is final, and like a cancel, a request
+                    # cut off while the session was connected may have reached
+                    # the camera.
+                    stopped = (
+                        isinstance(err, NanitCameraUnavailable)
+                        and getattr(self._camera, "stopped", False) is True
                     )
-                    await asyncio.sleep(_STREAM_RETRY_DELAY)
-                else:
-                    _LOGGER.warning(
-                        "PUT_STREAMING failed after %d attempts for camera %s",
-                        _STREAM_START_ATTEMPTS,
-                        self._camera.uid,
-                        exc_info=True,
+                    # A request that may have reached the camera can have started
+                    # a push, and in testing a push outlived the session that
+                    # started it. Only a camera that was never reached (not
+                    # connected) is sure to have started nothing.
+                    maybe_sent = (
+                        maybe_sent
+                        or isinstance(err, (NanitRequestTimeout, NanitTransportError))
+                        or (stopped and reached)
                     )
+                    if stopped:
+                        _LOGGER.debug(
+                            "PUT_STREAMING for camera %s ended by the client stopping",
+                            self._camera.uid,
+                        )
+                        break
+                    if attempt < _STREAM_START_ATTEMPTS:
+                        _LOGGER.debug(
+                            "PUT_STREAMING attempt %d/%d failed for camera %s, retrying in %.0fs",
+                            attempt,
+                            _STREAM_START_ATTEMPTS,
+                            self._camera.uid,
+                            _STREAM_RETRY_DELAY,
+                        )
+                        await asyncio.sleep(_STREAM_RETRY_DELAY)
+                    else:
+                        _LOGGER.warning(
+                            "PUT_STREAMING failed after %d attempts for camera %s",
+                            _STREAM_START_ATTEMPTS,
+                            self._camera.uid,
+                            exc_info=True,
+                        )
+        except asyncio.CancelledError:
+            # As in _async_send_stop, a request cut off while the session is
+            # connected counts as one that reached the camera.
+            if (
+                record_cancelled
+                and not local
+                and (maybe_sent or (sending and getattr(self._camera, "connected", True) is True))
+            ):
+                self._record_unanswered_push(rtmps_url)
+            raise
+        if maybe_sent and not local:
+            # Cloud only. A local push the camera may have started is stopped
+            # by the receiver's URL (idle stop, removal) within the derived
+            # budget, which a record would lift.
+            self._record_unanswered_push(rtmps_url)
         return False
+
+    @callback
+    def _record_unanswered_push(self, url: str | None) -> None:
+        """Record a cloud push a request may have started, its answer unknown."""
+        if url is not None and self.is_on and not self._removed:
+            self._record_push(url, None, local=False)
 
     async def _async_send_put_streaming(
         self, rtmps_url: str | None, reconnect_on_failure: bool
     ) -> object:
-        """Send one PUT_STREAMING, degrading gracefully on older aionanit wheels.
-
-        Returns what the client returned, the camera's status on current
-        aionanit.
-        """
-        if not reconnect_on_failure:
-            try:
-                return await self._camera.async_start_streaming(
-                    rtmps_url=rtmps_url, reconnect_on_failure=False
-                )
-            except TypeError as err:
-                if "reconnect_on_failure" not in str(err):
-                    raise
-                _LOGGER.debug(
-                    "Nanit client does not support best-effort PUT_STREAMING; "
-                    "falling back to default send for camera %s",
-                    self._camera.uid,
-                )
-        try:
+        """Send one PUT_STREAMING; returns the camera's status."""
+        if reconnect_on_failure:
             return await self._camera.async_start_streaming(rtmps_url=rtmps_url)
-        except TypeError as err:
-            if "rtmps_url" not in str(err):
-                raise
-            _LOGGER.debug(
-                "Nanit client does not support explicit RTMPS URL reuse; "
-                "falling back to legacy stream start for camera %s",
-                self._camera.uid,
-            )
-            await self._camera.async_start_streaming()
-            return None
+        return await self._camera.async_start_streaming(
+            rtmps_url=rtmps_url, reconnect_on_failure=False
+        )
 
     @callback
     def _record_push(self, url: str, status: object, *, local: bool) -> None:
@@ -1087,18 +1163,6 @@ class NanitCameraEntity(NanitEntity, Camera):
         except (TimeoutError, NanitRequestTimeout):
             _LOGGER.debug("Timed out stopping a push for camera %s", self._camera.uid)
             return False, connected
-        except TypeError as err:
-            if "rtmps_url" not in str(err):
-                _LOGGER.debug("Could not stop a push for camera %s: TypeError", self._camera.uid)
-                return False, False
-            if not self._warned_stop_unsupported:
-                self._warned_stop_unsupported = True
-                _LOGGER.warning(
-                    "The installed aionanit can't stop a stream by URL, so camera %s may "
-                    "stay on the cloud stream after a fallback. Reinstall the integration",
-                    self._camera.uid,
-                )
-            return False, False
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
                 "Could not stop a push for camera %s: %s", self._camera.uid, type(err).__name__
@@ -1220,6 +1284,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Return True right after we stopped a push, cloud or local."""
         return time.monotonic() - self._push_stopped_at < _STOP_SETTLE_WINDOW
 
+    def _local_push_just_stopped(self) -> bool:
+        """Return True right after we stopped a local push."""
+        return time.monotonic() - self._local_push_stopped_at < _STOP_SETTLE_WINDOW
+
     # ------------------------------------------------------------------
     # Local streaming
     # ------------------------------------------------------------------
@@ -1329,6 +1397,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             return False
 
         if await local.channel.wait_for_publish(BUSY_PUBLISH_WAIT if busy else PUBLISH_WAIT):
+            if busy:
+                # The camera went on with its push to this URL, so it is ours
+                # to stop.
+                self._record_push(url, None, local=True)
             return True  # _handle_local_publish cleared the strikes
 
         if busy:
@@ -1663,6 +1735,7 @@ class NanitCameraEntity(NanitEntity, Camera):
     @callback
     def _handle_local_publish(self) -> None:
         """Any accepted push proves the path works, asked for or not."""
+        self._stream_started_at = time.monotonic()
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         if self._local is not None and not self._local.channel.consumer_count:
             # A push nobody asked for, such as one that outlived an HA restart.
@@ -1738,18 +1811,17 @@ class NanitCameraEntity(NanitEntity, Camera):
                     self._camera.uid,
                 )
                 return
-            try:
-                url, _host = await local.async_publish_url()
-            except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("No local URL to stop the push with: %s", err)
-                self._arm_local_idle_recheck()
+            url = await self._async_derived_local_push_url()
+            if url is None:
+                if local.channel.publishing:
+                    self._arm_local_idle_recheck()
                 return
         if local.channel.consumer_count or not local.channel.publishing:
             return  # a viewer arrived, or the push ended, while we got here
         derived = url != self._local_push_url
         stopped, reached = await self._async_send_stop(url)
         if stopped:
-            self._push_stopped_at = time.monotonic()
+            self._push_stopped_at = self._local_push_stopped_at = time.monotonic()
             if self._local_push_url == url:
                 self._local_push_url = None
         if derived and reached:
@@ -1759,6 +1831,30 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._derived_stop_attempts += 1
         # Checked again later: a stop can fail, or be answered and ignored.
         self._arm_local_idle_recheck()
+
+    async def _async_derived_local_push_url(self) -> str | None:
+        """Return the receiver's URL for a live push we have no record of.
+
+        None once the derived stops are spent, or after the receiver's port or
+        address changed in the options: the camera then pushes to the old URL,
+        and a stop naming the new one is answered late, maybe ending the next
+        setup's first push to it.
+        """
+        local = self._local
+        if (
+            local is None
+            or not local.channel.publishing
+            or self._derived_stop_attempts >= _DERIVED_STOP_ATTEMPTS
+        ):
+            return None
+        try:
+            url, _host = await local.async_publish_url()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("No local URL to stop the push with: %s", err)
+            return None
+        if not local.channel.publishing or local.owner.options_changed():
+            return None
+        return url
 
     @callback
     def _arm_local_idle_recheck(self) -> None:
@@ -2090,7 +2186,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._raise_if_read_only()
         self._cancel_stream_still()
         self._invalidate_stream()
-        await self._camera.async_set_settings(sleep_mode=False)
+        try:
+            await self._camera.async_set_settings(sleep_mode=False)
+        except NanitError as err:
+            raise camera_command_error(err) from err
 
     async def async_turn_off(self) -> None:
         """Turn the camera off (enable sleep/standby mode)."""
@@ -2103,7 +2202,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             await self._camera.async_stop_streaming()
         except Exception:
             _LOGGER.debug("Failed to stop streaming before sleep", exc_info=True)
-        await self._camera.async_set_settings(sleep_mode=True)
+        try:
+            await self._camera.async_set_settings(sleep_mode=True)
+        except NanitError as err:
+            raise camera_command_error(err) from err
 
 
 async def _async_check_ffmpeg(hass: HomeAssistant) -> bool:

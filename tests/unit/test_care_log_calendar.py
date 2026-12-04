@@ -28,7 +28,8 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import METRIC_SYSTEM, US_CUSTOMARY_SYSTEM
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+
+from .harness import MockConfigEntry, async_fire_time_changed
 
 # Camera imports pull in turbojpeg; stub it like test_read_only.py does.
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
@@ -72,10 +73,6 @@ from .test_via_device_e2e import camera_fails, nanit_env  # noqa: F401  (shared 
 
 # config_flow is imported above before any test patches NanitClient: a setup
 # or reload here could otherwise be the first to import it, keeping the mock.
-
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
 
 # Planted markers. None of them may leak where the tests say it must not.
 NOTE_MARKER = "zqnotemarker7731"
@@ -1020,6 +1017,24 @@ async def test_half_open_range_and_boundaries(
         (start - timedelta(minutes=10), start - timedelta(minutes=10) + timedelta(seconds=601)),
         (start, start + timedelta(minutes=1)),
     ]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_renamed_calendar_still_answers(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    """HA before 2027.11 renames by removing the entity and adding it back."""
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    fake.add(_log("in_range", "diaper_change", RANGE_START + timedelta(hours=1)))
+    entry, calendar = await _one_calendar(hass, client, fake)
+
+    er.async_get(hass).async_update_entity(calendar.entity_id, new_entity_id="calendar.renamed")
+    await hass.async_block_till_done()
+
+    assert calendar.entity_id == "calendar.renamed"
+    events = await _events(hass, calendar, RANGE_START, RANGE_END)
+    assert len(events) == 1
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -2828,7 +2843,7 @@ async def test_two_sign_ins_seeing_the_same_baby_get_two_calendars(
         entry=_entry(hass, notes=True, email="other@example.com"),
     )
     for entry, name in ((first, "first"), (second, "second")):
-        own = MagicMock(async_close=AsyncMock())
+        own = MagicMock(async_close=AsyncMock(), token_manager=None)
         own.async_get_calendar_result = AsyncMock(side_effect=fakes[name].result)
         own.async_get_calendar_details = AsyncMock(side_effect=fakes[name].details)
         entry.runtime_data.hub._client = own

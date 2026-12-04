@@ -11,7 +11,6 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from aionanit.exceptions import NanitAuthError, NanitConnectionError
 from custom_components.nanit.const import DOMAIN
@@ -21,6 +20,7 @@ from custom_components.nanit.coordinator import (
 )
 
 from .conftest import MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 _models = importlib.import_module("aionanit.models")
 Baby = _models.Baby

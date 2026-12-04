@@ -5,3 +5,10 @@ reset_stream:
     entity:
       domain: camera
       integration: nanit
+  fields:
+    skip_if_recent:
+      name: Skip if recent
+      description: Skip the reset when the stream started or was reset less than a minute ago. The dashboard card sets this, so several open cards can't restart the stream together.
+      default: false
+      selector:
+        boolean:

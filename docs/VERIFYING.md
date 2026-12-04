@@ -32,9 +32,10 @@ just verify areas    # what a change to each part of the repo must show
 | `types` | mypy, strict | fix the types, never `# type: ignore` |
 | `tests` | integration tests, 80% coverage floor | |
 | `library` | aionanit tests | |
-| `card` | the committed card bundle matches `frontend/src` (when the card changed) | `just card` |
-| `protobuf` | generated code matches the `.proto` (when it changed, with protoc 29.5) | regenerate |
-| `tree` | nothing uncommitted, so the receipt describes what you push | commit |
+| `e2e` | Home Assistant against a simulated Nanit (`tests/e2e/`) | |
+| `card` | the committed card bundle matches `frontend/src`, and the card tests pass on it (when the card changed) | `just card`, `just card test` |
+| `protobuf` | generated code matches the `.proto` (when it changed, with protoc 29.5); the hand maintained `nanit_pb2.pyi` isn't compared | regenerate: `packages/aionanit/scripts/generate_proto.py` for the camera |
+| `tree` | nothing uncommitted, so the receipt describes what you push | commit what belongs to the change, delete or ignore the rest; never commit local data with tokens |
 | `signed` | every commit on the branch is signed | [Signed commits](../CONTRIBUTING.md#signed-commits) |
 | `credit` | no AI co-author trailers or "generated with" lines | reword the commit |
 | `messages` | conventional commit subjects (a warning: only the PR title reaches `main`) | |
@@ -79,7 +80,7 @@ test takes: `account` is a Nanit login, `camera` a camera, `speaker` a Sound
 | Camera connection and login (`connection`) | camera | The scenarios from docs/CONNECTION_RELIABILITY.md that the change affects (network drop, Home Assistant restart, token refresh), each with the log showing the recovery. Name the camera model and firmware. |
 | Sound & Light machine (`sound-light`) | speaker | Run it against a real Sound & Light machine (name its firmware) and confirm each AGENTS.md invariant the change touches still holds. |
 | Logs, diagnostics and names (`privacy`) | account | Download diagnostics and a debug log from a dev Home Assistant and confirm no token, password, email or stream URL appears in them. |
-| Protobuf messages (`protobuf`) | none | None beyond the areas of the code that uses them. Regenerate with protoc 29.5, never by hand. |
+| Protobuf messages (`protobuf`) | none | None beyond the areas of the code that uses them. Regenerate with protoc 29.5, never by hand; nanit_pb2.pyi is the exception, kept by hand to match nanit.proto. |
 | Dependencies (`dependencies`) | none | A supply chain review of each added or bumped package, written in the PR (docs/SECURITY_AUDIT_CHECKLIST.md section 10). |
 | CI, releases and dev tools (`tooling`) | none | How the changed workflow or tool was run: a link to the run, or the command and its output. |
 | Agent rules (`agent-rules`) | none | None. The owner reviews and approves the diff itself. |
@@ -103,7 +104,8 @@ them.
 
 | Check | What | Required |
 |-------|------|----------|
-| `CI OK` | lint, types, both test suites, card and protobuf drift, workflow lint, hassfest | yes |
+| `CI OK` | lint, types, the test suites, the integration tests on Home Assistant 2025.12 as well, card and protobuf drift, workflow lint, hassfest | yes |
+| `Integration Tests (HA beta)` | the integration tests on the newest Home Assistant beta, a warning of what the next release breaks | no |
 | `PR Metadata` | conventional title, `## Changelog`, `## How I tested this` with a filled-in live test and a receipt that passed, `## AI use`, every commit verified by GitHub, no AI co-author trailers | yes |
 
 PRs from bots (Dependabot) skip the testing and AI use sections, and so do
@@ -118,7 +120,8 @@ moment they apply:
 
 - **pre-commit**: ruff fixes and formats the staged Python files.
 - **commit-msg**: a conventional subject, and no AI co-author trailer.
-- **pre-push**: every commit you push is signed.
+- **pre-push**: every commit you push is signed, and nothing goes to `main`
+  on wealthystudent/ha-nanit (a fork's own `main` is fine).
 
 Never skip them with `--no-verify`. A hook that fails tells you how to fix
 the problem. With a global `core.hooksPath`, git uses no repo hooks, so setup

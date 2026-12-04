@@ -41,15 +41,17 @@ system Python never leaks in. If `uv sync` fails to replace `.venv` with
 ```bash
 just test          # Integration tests with coverage
 just test lib      # aionanit library tests
-just test all      # Both
-just check         # Lint, format, types and both test suites
+just test e2e      # Home Assistant against a simulated Nanit
+just test all      # All three
+just check         # Lint, format, types and every test suite
 just verify        # Before a PR: all of CI, your commits and PR, and the receipt
 just fix           # Auto-fix lint and formatting
 just card          # Rebuild the Lovelace card after editing frontend/src (commit the bundle)
 just card watch    # Rebuild on every change
+just card test     # Rebuild, then run the card tests in happy-dom
 
 just dev           # Dev Home Assistant → http://localhost:8123
-just dev fix/foo   # Serve the checkout on this branch, or a worktree by folder name
+just dev fix/foo   # Serve the checkout on this branch, or a .claude/worktrees/<name> folder
 just dev restart   # Restart after code changes
 just dev logs      # Follow logs
 just dev reset     # Wipe dev state
@@ -214,8 +216,10 @@ Setup for agents:
   repo. It turns off Claude's own commit and PR credit, allows `just verify`,
   and denies the usual forms of releases, tag creation, workflow dispatch,
   `--admin` merges and `--no-verify`. A hook blocks a bare `--force` push,
-  pushes to `main` and changes to signing, while allowing the
-  `--force-with-lease` that re-signing your own branch needs. These match
+  skipped hooks and changes to signing, while allowing the
+  `--force-with-lease` that re-signing your own branch needs. Pushes to
+  `main` are stopped by the pre-push hook `just setup` installs, for every
+  tool, so the hook holds a push until that hook is there. These match
   command text, so they are accident guards, not a security boundary.
   Another hook formats edited Python with the locked ruff. The `review-prs`
   skill reviews open PRs. Personal settings go in

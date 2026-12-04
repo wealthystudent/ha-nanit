@@ -8,7 +8,6 @@ import pytest
 from homeassistant.const import CONF_ACCESS_TOKEN, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit import async_migrate_entry, async_setup_entry, async_unload_entry
 from custom_components.nanit.const import (
@@ -20,8 +19,10 @@ from custom_components.nanit.const import (
     CONF_SPEAKER_IPS,
     DOMAIN,
 )
+from custom_components.nanit.device_links import async_get_device
 
 from .conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v1, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 aionanit = importlib.import_module("aionanit")
 NanitAuthError = aionanit.NanitAuthError
@@ -284,8 +285,7 @@ async def test_camera_devices_registered_before_platforms(
 
     async def _forward(*_args: object) -> bool:
         seen_at_forward.append(
-            dev_reg.async_get_device_by_identifier((DOMAIN, MOCK_BABY_1.camera_uid), entry.entry_id)
-            is not None
+            async_get_device(dev_reg, (DOMAIN, MOCK_BABY_1.camera_uid), entry.entry_id) is not None
         )
         return True
 
@@ -329,12 +329,13 @@ async def test_stale_device_removed_when_camera_no_longer_on_account(
             "homeassistant.helpers.device_registry.async_entries_for_config_entry",
             return_value=[stale_device],
         ),
+        # test_device_links covers the HA before 2026.8 path.
+        patch("custom_components.nanit.device_links.HAS_DEVICE_ID_LINKS", True),
     ):
         assert await async_setup_entry(hass, entry)
 
-    mock_device_registry.async_update_device.assert_called_once_with(
-        "device_stale", remove_config_entry_id=entry.entry_id
-    )
+    mock_device_registry.async_remove_device.assert_called_once_with("device_stale")
+    mock_device_registry.async_update_device.assert_not_called()
 
 
 async def test_active_device_not_removed(

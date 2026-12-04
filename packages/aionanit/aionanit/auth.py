@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
+import logging
 import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from .exceptions import NanitAuthError, NanitConnectionError
+from .exceptions import NanitAuthError, NanitConnectionError, NanitError
 
 if TYPE_CHECKING:
     from .rest import NanitRestClient
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _expires_at_from_jwt(access_token: str, fallback_expires_in: float) -> float:
@@ -48,6 +52,7 @@ class TokenManager:
         self._expires_at: float = _expires_at_from_jwt(access_token, expires_in)
         self._lock: asyncio.Lock = asyncio.Lock()
         self._callbacks: list[Callable[[str, str], None]] = []
+        self._refresh_task: asyncio.Task[None] | None = None
 
     @property
     def access_token(self) -> str:
@@ -79,15 +84,20 @@ class TokenManager:
         The default buffer is five minutes so a transient refresh failure
         leaves headroom for retries (callers naturally retry on their poll
         cadence) instead of racing the token's hard expiry.
-        """
-        callbacks_to_fire: list[Callable[[str, str], None]] = []
-        async with self._lock:
-            if time.monotonic() + min_ttl >= self._expires_at:
-                await self._async_refresh()
-                callbacks_to_fire = list(self._callbacks)
 
-        for callback in callbacks_to_fire:
-            callback(self._access_token, self._refresh_token)
+        A caller that finds a refresh in flight waits for it. If that
+        refresh fails while this caller's token still covers its
+        ``min_ttl``, the caller gets its token, not the failure.
+        """
+        async with self._lock:
+            if self._refresh_in_flight():
+                try:
+                    await self._async_refresh()
+                except NanitError:
+                    if time.monotonic() + min_ttl >= self._expires_at:
+                        raise
+            elif time.monotonic() + min_ttl >= self._expires_at:
+                await self._async_refresh()
 
         return self._access_token
 
@@ -99,21 +109,72 @@ class TokenManager:
         first caller through the lock performs the refresh; the rest find
         the stored token already differs from the one that failed and skip
         their redundant rotation (without this, N concurrent 401s queue N
-        sequential rotations). Callbacks fire only for the caller that
-        actually refreshed — the skipped callers' tokens were already
-        published by the winner.
+        sequential rotations). Callbacks fire once per refresh, so the
+        skipped callers don't publish again.
 
-        Passing ``None`` refreshes unconditionally.
+        Passing ``None`` refreshes unconditionally, or joins the refresh
+        already in flight. A joined refresh that fails raises here, since
+        the caller's token was rejected.
         """
         async with self._lock:
-            if failed_token is not None and self._access_token != failed_token:
+            if (
+                failed_token is not None
+                and self._access_token != failed_token
+                and not self._refresh_in_flight()
+            ):
                 return
             await self._async_refresh()
 
-        for callback in self._callbacks:
-            callback(self._access_token, self._refresh_token)
+    async def async_wait_for_refresh(self) -> None:
+        """Wait for a refresh still running after its callers were cancelled.
+
+        Call it before unsubscribing a token callback or dropping the
+        manager, so the rotated pair still reaches the callbacks. A failure
+        is not raised here: it reached the refresh's callers or was logged.
+        """
+        task = self._refresh_task
+        if task is None or task.done():
+            return
+        with contextlib.suppress(NanitError):
+            await asyncio.shield(task)
+
+    def _refresh_in_flight(self) -> bool:
+        # A task that is done but whose done callback hasn't run yet has
+        # already stored its result, so it no longer counts.
+        task = self._refresh_task
+        return task is not None and not task.done()
 
     async def _async_refresh(self) -> None:
+        """Run the refresh in a task that a cancelled caller can't stop.
+
+        Nanit rotates the refresh token on every refresh. Cancelling the
+        caller after the server rotated, but before the new pair is stored
+        and published, would leave a dead refresh token and force reauth.
+        The task always finishes, and a caller that arrives while it still
+        runs (its first caller was cancelled and released the lock) waits
+        for the same task instead of starting a second rotation.
+        """
+        task = self._refresh_task
+        if task is None or task.done():
+            task = asyncio.get_running_loop().create_task(self._async_refresh_and_publish())
+            task.add_done_callback(self._on_refresh_done)
+            self._refresh_task = task
+        await asyncio.shield(task)
+
+    def _on_refresh_done(self, task: asyncio.Task[None]) -> None:
+        if self._refresh_task is task:
+            self._refresh_task = None
+        if task.cancelled():
+            return
+        # Every waiter sees the error. Retrieving it keeps a failure nobody
+        # awaited (all callers cancelled) from logging as unretrieved, and
+        # the debug line leaves a trace of it. The class name only, so no
+        # response text reaches the log.
+        exc = task.exception()
+        if exc is not None:
+            _LOGGER.debug("Token refresh failed: %s", type(exc).__name__)
+
+    async def _async_refresh_and_publish(self) -> None:
         try:
             tokens = await self._rest.async_refresh_token(self._access_token, self._refresh_token)
         except (NanitAuthError, NanitConnectionError):
@@ -131,6 +192,15 @@ class TokenManager:
         self._access_token = tokens["access_token"]
         self._refresh_token = tokens["refresh_token"]
         self._expires_at = _expires_at_from_jwt(self._access_token, 3600.0)
+
+        for callback in list(self._callbacks):
+            try:
+                callback(self._access_token, self._refresh_token)
+            except Exception:
+                # The refresh succeeded; one failing listener must neither
+                # hide that from the caller nor stop the others from
+                # persisting the rotated pair.
+                _LOGGER.exception("Token refresh callback failed")
 
     def on_tokens_refreshed(self, callback: Callable[[str, str], None]) -> Callable[[], None]:
         """Register a callback invoked with (access_token, refresh_token) after refresh.

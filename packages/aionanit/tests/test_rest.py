@@ -7,6 +7,7 @@ import gzip
 import json
 import threading
 import traceback
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
 from typing import Any
@@ -17,9 +18,15 @@ from aiohttp import (
     ClientConnectionError,
     ClientResponse,
     ClientResponseError,
+    ClientSession,
+    ConnectionTimeoutError,
     RequestInfo,
+    TCPConnector,
     TooManyRedirects,
+    web,
 )
+from aiohttp.connector import Connection
+from aiohttp.test_utils import TestServer
 from multidict import CIMultiDict, CIMultiDictProxy
 from yarl import URL
 
@@ -728,6 +735,51 @@ class TestGetEvents:
 
         assert events == []
 
+    async def test_get_events_keeps_the_message_id(self, client: NanitRestClient) -> None:
+        """A message row as Nanit sends it, newest first."""
+        row = {
+            "id": 812345679,
+            "baby_uid": "baby123",
+            "user_id": 4242,
+            "type": "TEMPERATURE",
+            "time": 1700000300,
+            "read_at": None,
+            "seen_at": None,
+            "dismissed_at": None,
+            "updated_at": "2023-11-14T22:18:21.000Z",
+            "created_at": "2023-11-14T22:18:21.000Z",
+            "data": {"event": {"uid": "ev-1"}},
+        }
+        older = {**row, "id": 812345678, "type": "MOTION", "time": 1700000240}
+        with mock_api() as m:
+            m.get(EVENTS_URL, payload={"messages": [row, older]})
+            events = await client.async_get_events("token123", "baby123")
+
+        assert events == [
+            CloudEvent(
+                event_type="TEMPERATURE",
+                timestamp=1700000300,
+                baby_uid="baby123",
+                message_id=812345679,
+            ),
+            CloudEvent(
+                event_type="MOTION", timestamp=1700000240, baby_uid="baby123", message_id=812345678
+            ),
+        ]
+
+    @pytest.mark.parametrize("raw_id", [None, "812345679", 8.5, True])
+    async def test_get_events_message_id_not_a_whole_number(
+        self, client: NanitRestClient, raw_id: Any
+    ) -> None:
+        with mock_api() as m:
+            m.get(
+                EVENTS_URL,
+                payload={"messages": [{"id": raw_id, "type": "SOUND", "time": 1700000000}]},
+            )
+            events = await client.async_get_events("token123", "baby123")
+
+        assert events[0].message_id is None
+
     async def test_get_events_unauthorized(self, client: NanitRestClient) -> None:
         with mock_api() as m:
             m.get(EVENTS_URL, status=401)
@@ -756,8 +808,13 @@ class TestGetEvents:
         with mock_api() as m:
             m.get(EVENTS_URL, status=200, body="<html>oops</html>", content_type="text/html")
 
-            with pytest.raises(NanitConnectionError, match="Invalid events response"):
+            with pytest.raises(NanitConnectionError) as err:
                 await client.async_get_events("token123", "baby123")
+
+        # aiohttp's own error quotes the URL, and with it the baby's uid.
+        assert str(err.value) == "Invalid events response: ContentTypeError"
+        assert err.value.__cause__ is None
+        assert err.value.__context__ is None
 
 
 def _record_responses(
@@ -1735,7 +1792,7 @@ class TestGetCalendar:
             with pytest.raises(NanitConnectionError) as err:
                 await self._fetch(client)
 
-        assert str(err.value) == "Calendar fetch failed: TimeoutError"
+        assert str(err.value) == "Calendar fetch failed: TimeoutError (host api.nanit.com)"
 
     async def test_get_calendar_client_error_never_repeats_the_url(
         self, client: NanitRestClient
@@ -1752,7 +1809,7 @@ class TestGetCalendar:
             with pytest.raises(NanitConnectionError) as err:
                 await self._fetch(client)
 
-        assert str(err.value) == "Calendar fetch failed: TooManyRedirects"
+        assert str(err.value) == "Calendar fetch failed: TooManyRedirects (host api.nanit.com)"
 
     async def test_get_calendar_non_json_is_connection_error(self, client: NanitRestClient) -> None:
         with mock_api() as m:
@@ -2095,7 +2152,7 @@ class TestGetCalendarDetails:
                     "token123", "baby123", 1700000000, 1700086400
                 )
 
-        assert str(err.value) == "Calendar fetch failed: TimeoutError"
+        assert str(err.value) == "Calendar fetch failed: TimeoutError (host api.nanit.com)"
 
     async def test_numbers_only_fetches_never_build_the_detail(
         self, client: NanitRestClient, monkeypatch: pytest.MonkeyPatch
@@ -2146,8 +2203,10 @@ class TestGetDeviceToken:
         with mock_api() as m:
             m.get(DEVICE_TOKEN_URL, payload={"user_device_token": {}})
 
-            with pytest.raises(NanitConnectionError, match="No token"):
+            with pytest.raises(NanitConnectionError) as err:
                 await client.async_get_device_token("acc123", "spk001")
+
+        assert str(err.value) == "No token in udtokens response"
 
     async def test_get_device_token_timeout_is_connection_error(
         self, client: NanitRestClient
@@ -2165,8 +2224,12 @@ class TestGetDeviceToken:
         with mock_api() as m:
             m.get(DEVICE_TOKEN_URL, status=200, body="not json", content_type="text/html")
 
-            with pytest.raises(NanitConnectionError, match="Invalid udtokens response"):
+            with pytest.raises(NanitConnectionError) as err:
                 await client.async_get_device_token("acc123", "spk001")
+
+        assert str(err.value) == "Invalid udtokens response: JSONDecodeError"
+        assert err.value.__cause__ is None
+        assert err.value.__context__ is None
 
 
 class TestHttpErrorClassification:
@@ -2221,7 +2284,9 @@ class TestHttpErrorClassification:
             with pytest.raises(NanitConnectionError, match="HTTP 404") as excinfo:
                 await client.async_get_babies("token")
 
-        assert isinstance(excinfo.value.__cause__, ClientResponseError)
+        # aiohttp's own error quotes the URL, which on other calls carries a uid.
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
 
     async def test_get_events_forbidden_is_connection_error(self, client: NanitRestClient) -> None:
         with mock_api() as m:
@@ -2301,6 +2366,17 @@ class TestGetSpeakerCandidates:
 
             with pytest.raises(NanitConnectionError):
                 await client.async_get_speaker_candidates("token123", "baby123")
+
+    async def test_non_json_response_keeps_the_uid_out(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.get(CANDIDATES_URL, body="<html>oops</html>", content_type="text/html")
+
+            with pytest.raises(NanitConnectionError) as err:
+                await client.async_get_speaker_candidates("token123", "baby123")
+
+        assert str(err.value) == "Invalid speaker candidates response: ContentTypeError"
+        assert err.value.__cause__ is None
+        assert err.value.__context__ is None
 
     async def test_unauthorized(self, client: NanitRestClient) -> None:
         with mock_api() as m:
@@ -2394,3 +2470,132 @@ class TestGetAccountSpeakers:
 
             with pytest.raises(NanitAuthError):
                 await client.async_get_account_speakers("bad_token")
+
+
+# Made up, and long enough that no other text in an error could hold it.
+_SECRET_UID = "uid7f3e9c2a51"
+
+_UID_CALLS: dict[str, tuple[str, Callable[[NanitRestClient, str], Awaitable[object]]]] = {
+    "events": ("Events fetch", lambda c, uid: c.async_get_events("token", uid)),
+    "speaker_candidates": (
+        "Speaker candidates fetch",
+        lambda c, uid: c.async_get_speaker_candidates("token", uid),
+    ),
+    "device_token": ("Device token fetch", lambda c, uid: c.async_get_device_token("token", uid)),
+    "calendar": (
+        "Calendar fetch",
+        lambda c, uid: c.async_get_calendar_result("token", uid, 1700000000, 1700086400),
+    ),
+}
+
+_MODE = web.AppKey("mode", dict[str, str])
+
+_UID_PATHS = {
+    "events": f"/babies/{_SECRET_UID}/messages",
+    "speaker_candidates": f"/babies/{_SECRET_UID}/candidates/speakers",
+    "device_token": f"/speakers/{_SECRET_UID}/udtokens",
+    "calendar": f"/babies/{_SECRET_UID}/calendar",
+}
+
+
+class _TimingOutConnector(TCPConnector):
+    """Fails every connect the way a slow one does, so aiohttp raises its own timeout."""
+
+    async def connect(self, *args: Any, **kwargs: Any) -> Connection:
+        raise TimeoutError
+
+
+def _assert_no_uid(error: BaseException) -> None:
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert _SECRET_UID not in str(error)
+    assert _SECRET_UID not in "".join(traceback.format_exception(error))
+
+
+class TestRequestErrorsKeepUidsOut:
+    """Every call with a uid in its URL, against a real server and real aiohttp errors.
+
+    aiohttp's errors for a connection timeout, a redirect loop and a non-2xx
+    answer quote the whole request URL, and with it the uid. None of that
+    may reach the error, its cause, its context or a logged traceback. The
+    host is kept, so a user can still tell what could not be reached.
+    """
+
+    @pytest.fixture
+    async def server(self, request: pytest.FixtureRequest) -> AsyncIterator[TestServer]:
+        with contextlib.suppress(pytest.FixtureLookupError):
+            request.getfixturevalue("socket_enabled")
+
+        async def answer(req: web.Request) -> web.StreamResponse:
+            if req.app[_MODE]["answer"] == "redirect_loop":
+                raise web.HTTPFound(req.path_qs)
+            return web.Response(status=404)
+
+        app = web.Application()
+        app[_MODE] = {"answer": "missing"}
+        for path in _UID_PATHS.values():
+            app.router.add_get(path, answer)
+        server = TestServer(app, host="127.0.0.1")
+        await server.start_server()
+        try:
+            yield server
+        finally:
+            await server.close()
+
+    @pytest.mark.parametrize("call", list(_UID_CALLS))
+    async def test_redirect_loop(self, server: TestServer, call: str) -> None:
+        server.app[_MODE]["answer"] = "redirect_loop"
+        what, fetch = _UID_CALLS[call]
+        async with ClientSession() as session:
+            with pytest.raises(TooManyRedirects) as raw:
+                await session.get(server.make_url(_UID_PATHS[call]))
+            assert _SECRET_UID in str(raw.value)
+
+            with pytest.raises(NanitConnectionError) as err:
+                await fetch(NanitRestClient(session, str(server.make_url(""))), _SECRET_UID)
+
+        assert str(err.value) == f"{what} failed: TooManyRedirects (host 127.0.0.1)"
+        _assert_no_uid(err.value)
+
+    @pytest.mark.parametrize("call", list(_UID_CALLS))
+    async def test_http_error_keeps_only_the_status(self, server: TestServer, call: str) -> None:
+        what, fetch = _UID_CALLS[call]
+        async with ClientSession() as session:
+            resp = await session.get(server.make_url(_UID_PATHS[call]))
+            with pytest.raises(ClientResponseError) as raw:
+                resp.raise_for_status()
+            assert _SECRET_UID in str(raw.value)
+
+            with pytest.raises(NanitConnectionError) as err:
+                await fetch(NanitRestClient(session, str(server.make_url(""))), _SECRET_UID)
+
+        assert str(err.value) == f"{what} failed with HTTP 404"
+        _assert_no_uid(err.value)
+
+    @pytest.mark.parametrize("call", list(_UID_CALLS))
+    async def test_connection_timeout(self, server: TestServer, call: str) -> None:
+        what, fetch = _UID_CALLS[call]
+        async with ClientSession(connector=_TimingOutConnector()) as session:
+            with pytest.raises(ConnectionTimeoutError) as raw:
+                await session.get(server.make_url(_UID_PATHS[call]))
+            assert _SECRET_UID in str(raw.value)
+
+            with pytest.raises(NanitConnectionError) as err:
+                await fetch(NanitRestClient(session, str(server.make_url(""))), _SECRET_UID)
+
+        assert str(err.value) == f"{what} failed: ConnectionTimeoutError (host 127.0.0.1)"
+        _assert_no_uid(err.value)
+
+    @pytest.mark.parametrize("call", list(_UID_CALLS))
+    async def test_refused_connection_names_the_host(self, server: TestServer, call: str) -> None:
+        what, fetch = _UID_CALLS[call]
+        port = server.port
+        await server.close()
+        async with ClientSession() as session:
+            with pytest.raises(NanitConnectionError) as err:
+                await fetch(NanitRestClient(session, f"http://127.0.0.1:{port}"), _SECRET_UID)
+
+        assert str(err.value).startswith(
+            f"{what} failed: ClientConnectorError: Cannot connect to host 127.0.0.1:{port}"
+        )
+        _assert_no_uid(err.value)

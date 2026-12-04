@@ -32,6 +32,7 @@ class SensorType(IntEnum):
     HUMIDITY = 3
     LIGHT = 4
     NIGHT = 5
+    CRY = 7
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,28 @@ class PlaybackState:
 
 
 @dataclass(frozen=True)
+class BreathingState:
+    """Breathing Motion Monitoring status (Nanit Breathing Wear), read only.
+
+    The camera sends one every 4-5 s while a session runs and goes quiet
+    when it ends, so ``received_at`` tells a current reading from an old
+    one. A value the camera didn't send, or sent as a number this library
+    doesn't know, is None.
+    """
+
+    # "off", "initing", "running", "paused", "resuming", "init_failed",
+    # "completed", "aborted", "stale", "completed_after_init_failed" or
+    # "completed_after_baby_not_in_bed"
+    session_state: str | None = None
+    # "lack_texture", "normal", "wiggling", "no_pattern", "no_breathing",
+    # "low_bpm", "high_bpm", "init", "pattern_found" or "baby_not_in_bed"
+    breathing: str | None = None
+    breaths_per_minute: int | None = None  # None when the camera reports 0 (no lock)
+    alert_level: str | None = None  # "green", "yellow" or "red" (the breathing alert)
+    received_at: datetime | None = None  # UTC
+
+
+@dataclass(frozen=True)
 class ConnectionInfo:
     state: ConnectionState = ConnectionState.DISCONNECTED
     transport: TransportKind = TransportKind.NONE
@@ -108,6 +131,7 @@ class CameraState:
     control: ControlState = field(default_factory=ControlState)
     status: StatusState = field(default_factory=StatusState)
     playback: PlaybackState = field(default_factory=PlaybackState)
+    breathing: BreathingState = field(default_factory=BreathingState)
 
 
 class CameraEventKind(Enum):
@@ -116,6 +140,7 @@ class CameraEventKind(Enum):
     CONTROL_UPDATE = "control_update"
     STATUS_UPDATE = "status_update"
     PLAYBACK_UPDATE = "playback_update"
+    BREATHING_UPDATE = "breathing_update"
     CONNECTION_CHANGE = "connection_change"
 
 
@@ -166,11 +191,17 @@ class BabiesFetch:
 
 @dataclass(frozen=True)
 class CloudEvent:
-    """Event from the Nanit cloud API (motion/sound notifications)."""
+    """Event from the Nanit cloud API (motion/sound notifications).
+
+    ``message_id`` is the message's id in Nanit's list, None when the row
+    has no whole number there. Nanit gives newer messages higher ids
+    (eyalmichon/nanit-bridge relies on the same).
+    """
 
     event_type: str  # "MOTION", "SOUND", etc.
     timestamp: float  # Unix timestamp
     baby_uid: str
+    message_id: int | None = None
 
 
 @dataclass(frozen=True)

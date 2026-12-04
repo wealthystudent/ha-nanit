@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit.aionanit_sl.models import (
     SoundLightEvent,
@@ -17,6 +16,7 @@ from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.coordinator import NanitSoundLightCoordinator, _clamp_restored_value
 
 from .conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 
 def _make_entry(hass: HomeAssistant) -> MockConfigEntry:
@@ -221,6 +221,21 @@ class TestRestoreState:
         # Should NOT attempt to restore
         mock_restore.assert_not_called()
         sl.restore_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_manual_refresh_returns_the_machine_state(hass: HomeAssistant) -> None:
+    """update_entity refreshes the push coordinator without failing it."""
+    entry = _make_entry(hass)
+    sl = _make_mock_sound_light(connected=True)
+    coord = NanitSoundLightCoordinator(hass, entry, sl, MOCK_BABY_1)
+    coord.async_set_updated_data(SoundLightFullState(power_on=False))
+    sl.state = SoundLightFullState(power_on=True)
+
+    await coord.async_refresh()
+
+    assert coord.last_update_success is True
+    assert coord.data is sl.state
 
 
 class TestClampRestoredValue:

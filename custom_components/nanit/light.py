@@ -23,13 +23,15 @@ from homeassistant.util.color import (
 )
 
 from aionanit import NanitCamera
+from aionanit.exceptions import NanitError
 from aionanit.models import CameraState, NightLightState
 
 from . import NanitConfigEntry
 from .aionanit_sl.exceptions import NanitTransportError
 from .const import DOMAIN
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
-from .entity import NanitEntity, NanitSoundLightEntity
+from .entity import NanitEntity, NanitSoundLightEntity, camera_command_error
+from .hub import NanitDevices, async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -40,18 +42,28 @@ _COMMAND_GRACE_PERIOD: float = 15.0
 _BRIGHTNESS_SCALE: tuple[float, float] = (1, 100)
 
 
+def _device_brightness(ha_brightness: int) -> int:
+    """Return the camera's 1-100 night light brightness for an HA brightness."""
+    # Never 0: brightness 1 and 2 would floor to 0, which the camera's scale lacks.
+    return max(1, int(brightness_to_value(_BRIGHTNESS_SCALE, ha_brightness)))
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: NanitConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit light entities for all devices on the account."""
+    async_add_device_entities(hass, entry, async_add_entities, _entities)
+
+
+def _entities(devices: NanitDevices) -> list[LightEntity]:
     entities: list[LightEntity] = []
-    for cam_data in entry.runtime_data.cameras.values():
+    for cam_data in devices.cameras:
         entities.append(NanitNightLight(cam_data.push_coordinator, cam_data.camera))
-    for speaker_data in entry.runtime_data.speakers.values():
+    for speaker_data in devices.speakers:
         entities.append(NanitSoundLightLight(speaker_data.coordinator))
-    async_add_entities(entities)
+    return entities
 
 
 class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
@@ -109,7 +121,7 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
         if nl is not None:
             self._attr_is_on = nl == NightLightState.ON
 
-        device_brightness: int | None = getattr(state.settings, "night_light_brightness", None)
+        device_brightness = state.settings.night_light_brightness
         if device_brightness is not None and device_brightness > 0:
             self._attr_brightness = value_to_brightness(_BRIGHTNESS_SCALE, device_brightness)
 
@@ -122,9 +134,7 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
                 if state.control.night_light is not None
                 else None
             )
-            new_device_brightness: int | None = getattr(
-                state.settings, "night_light_brightness", None
-            )
+            new_device_brightness = state.settings.night_light_brightness
 
             if self._command_is_on is not None or self._command_brightness is not None:
                 elapsed = time.monotonic() - self._command_ts
@@ -137,9 +147,7 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
                         self._command_is_on = None
                         self._attr_is_on = new_is_on
                     if self._command_brightness is not None and new_device_brightness is not None:
-                        expected_device = int(
-                            brightness_to_value(_BRIGHTNESS_SCALE, self._command_brightness)
-                        )
+                        expected_device = _device_brightness(self._command_brightness)
                         if new_device_brightness == expected_device:
                             self._command_brightness = None
                             self._attr_brightness = value_to_brightness(
@@ -182,16 +190,17 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
 
         try:
             if ATTR_BRIGHTNESS in kwargs:
-                device_val = int(brightness_to_value(_BRIGHTNESS_SCALE, kwargs[ATTR_BRIGHTNESS]))
+                device_val = _device_brightness(kwargs[ATTR_BRIGHTNESS])
                 await self._camera.async_set_settings(night_light_brightness=device_val)
             await self._camera.async_set_control(night_light=NightLightState.ON)
-        except Exception:
-            _LOGGER.warning("Failed to turn on night light, reverting state")
+        except Exception as err:
             self._attr_is_on = previous_on
             self._attr_brightness = previous_brightness
             self._command_is_on = None
             self._command_brightness = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -204,11 +213,12 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
 
         try:
             await self._camera.async_set_control(night_light=NightLightState.OFF)
-        except Exception:
-            _LOGGER.warning("Failed to turn off night light, reverting state")
+        except Exception as err:
             self._attr_is_on = previous_on
             self._command_is_on = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
 

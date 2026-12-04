@@ -15,11 +15,13 @@ All offline: pure protobuf bytes, no socket, no Home Assistant.
 from __future__ import annotations
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
 
 from custom_components.nanit.aionanit_sl import sound_light_pb2 as pb2
+from custom_components.nanit.aionanit_sl import transport as transport_mod
 from custom_components.nanit.aionanit_sl.transport import SoundLightTransport
 
 UID = "SPK123"
@@ -191,6 +193,39 @@ async def test_external_request_change_triggers_callback(api):
 
     assert api.get_device_state(UID)["is_on"] is False
     assert notified == [UID]
+
+
+async def test_diagnostics_responses_trigger_callback(api, caplog):
+    """Status, network and firmware replies notify; acks and Settings replies don't."""
+    caplog.set_level(logging.DEBUG, logger=transport_mod.__name__)
+    notified: list[str] = []
+
+    async def on_change(speaker_uid: str) -> None:
+        notified.append(speaker_uid)
+        raise RuntimeError("subscriber failed")
+
+    api.set_state_change_callback(on_change)
+    key = api._conn_key(UID, "remote")
+
+    async def receive(response: pb2.Response) -> None:
+        await api._process_protobuf_message(key, pb2.Message(response=response).SerializeToString())
+
+    await receive(pb2.Response(requestId=1, statusCode=200))
+    await receive(pb2.Response(requestId=2, settings=pb2.Settings(volume=0.5)))
+    assert notified == []
+
+    await receive(pb2.Response(requestId=3, status=pb2.Status(battery=pb2.Battery(soc=pb2.SoC50))))
+    ap = pb2.AccessPointInfo(ssid="HomeWifi", rssi=-60)
+    await receive(pb2.Response(requestId=4, networkStatus=pb2.NetworkStatus(currentAp=ap)))
+    await receive(pb2.Response(requestId=5, firmware=pb2.FirmwareInfo(version="1.3.1")))
+
+    assert notified == [UID, UID, UID]
+    # A failing subscriber is contained by the callback guard, not by the parse fallback.
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    state = api.get_device_state(UID)
+    assert state["battery_percent"] == 50
+    assert state["wifi_rssi"] == -60
+    assert state["firmware_version"] == "1.3.1"
 
 
 async def test_battery_status_parses(api):

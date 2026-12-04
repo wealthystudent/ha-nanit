@@ -8,8 +8,8 @@ NanitPushCoordinator: Push-based coordinator that wraps NanitCamera.subscribe().
     Entity availability uses a grace period so that brief reconnections (e.g.,
     pre-emptive token refresh) do not surface as "Unavailable" in HA.
 
-NanitCloudCoordinator: Polls the Nanit cloud API for motion/sound events every
-    CLOUD_POLL_INTERVAL seconds.
+NanitCloudCoordinator: Polls the Nanit cloud API for a baby's notifications
+    (motion, sound and other alerts) every CLOUD_POLL_INTERVAL seconds.
 
 NanitCareLogCoordinator: Polls a baby's Care Logs (diaper changes, feedings,
     pumping) every CARE_LOG_POLL_INTERVAL seconds.
@@ -31,8 +31,10 @@ from typing import TYPE_CHECKING, Any
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
+from homeassistant.helpers.typing import UNDEFINED
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -43,18 +45,29 @@ from aionanit.exceptions import (
     NanitRequestRefused,
     NanitResponseTooLarge,
 )
-from aionanit.models import Baby, CameraEvent, CameraState, CareLog, CloudEvent, NetworkInfo
+from aionanit.models import (
+    Baby,
+    CameraEvent,
+    CameraEventKind,
+    CameraState,
+    CareLog,
+    CloudEvent,
+    NetworkInfo,
+)
 
 from .aionanit_sl.models import SoundLightEvent, SoundLightEventKind, SoundLightFullState
 from .aionanit_sl.sound_light import NanitSoundLight
 from .baby_code import baby_code
 from .const import (
+    BREATHING_STALE_SECONDS,
     CARE_LOG_POLL_INTERVAL,
     CARE_LOG_SEED_DAYS,
     CLOUD_POLL_INTERVAL,
     DOMAIN,
     NETWORK_POLL_INTERVAL,
 )
+from .device_links import async_get_device
+from .sanitize import device_string
 
 if TYPE_CHECKING:
     from aionanit import NanitCamera
@@ -129,8 +142,13 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
         self.camera = camera
         self.baby = baby
         self.connected: bool = False
+        # True while breathing statuses keep coming. A flag cleared by a
+        # timer, not a wall clock age, so a clock step can't keep an old
+        # reading showing.
+        self.breathing_current: bool = False
         self._unsubscribe: Callable[[], None] | None = None
         self._availability_timer: CALLBACK_TYPE | None = None
+        self._breathing_timer: CALLBACK_TYPE | None = None
 
     async def async_setup(self) -> None:
         """Start the camera and subscribe to push events.
@@ -141,6 +159,10 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
         await self.camera.async_start()
         self.connected = self.camera.connected
         self.async_set_updated_data(self.camera.state)
+
+    async def _async_update_data(self) -> CameraState:
+        """Return the current state for a manual refresh such as update_entity."""
+        return self.camera.state
 
     @callback
     def _on_camera_event(self, event: CameraEvent) -> None:
@@ -167,7 +189,54 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
         # If already disconnected (self.connected is False) and transport is
         # still disconnected, do nothing — timer is already running or fired.
 
+        if event.kind == CameraEventKind.BREATHING_UPDATE:
+            self.breathing_current = True
+            self._start_breathing_timer()
+
         self.async_set_updated_data(event.state)
+        if event.kind is CameraEventKind.STATUS_UPDATE:
+            self.async_update_device_versions()
+
+    @callback
+    def async_update_device_versions(self) -> None:
+        """Copy the camera's firmware and hardware versions to its device.
+
+        A version the camera left out keeps the one the device has.
+        """
+        status = self.camera.state.status
+        firmware = device_string(status.firmware_version)
+        hardware = device_string(status.hardware_version)
+        if firmware is None and hardware is None:
+            return
+        dev_reg = dr.async_get(self.hass)
+        device = async_get_device(dev_reg, (DOMAIN, self.camera.uid), self.config_entry.entry_id)
+        if device is None:
+            return
+        dev_reg.async_update_device(
+            device.id,
+            sw_version=firmware or UNDEFINED,
+            hw_version=hardware or UNDEFINED,
+        )
+
+    @callback
+    def _on_breathing_stale(self, _now: object) -> None:
+        """No breathing status for a while: let the breathing entities go unavailable."""
+        self._breathing_timer = None
+        self.breathing_current = False
+        self.async_update_listeners()
+
+    def _start_breathing_timer(self) -> None:
+        """Start (or restart) the wait for the next breathing status."""
+        self._cancel_breathing_timer()
+        self._breathing_timer = async_call_later(
+            self.hass, BREATHING_STALE_SECONDS, self._on_breathing_stale
+        )
+
+    def _cancel_breathing_timer(self) -> None:
+        """Cancel the breathing status wait if running."""
+        if self._breathing_timer is not None:
+            self._breathing_timer()
+            self._breathing_timer = None
 
     @callback
     def _on_availability_timeout(self, _now: object) -> None:
@@ -197,19 +266,27 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
 
     async def async_shutdown(self) -> None:
         """Stop the camera and unsubscribe."""
-        self._cancel_availability_timer()
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-            self._unsubscribe = None
+        self.async_detach()
         await self.camera.async_stop()
         await super().async_shutdown()
 
+    @callback
+    def async_detach(self) -> None:
+        """Stop listening to the camera, which the client caches and may hand out again."""
+        self._cancel_availability_timer()
+        self._cancel_breathing_timer()
+        self.breathing_current = False
+        if self._unsubscribe is not None:
+            self._unsubscribe()
+            self._unsubscribe = None
+
 
 class NanitCloudCoordinator(DataUpdateCoordinator[list[CloudEvent]]):
-    """Polling coordinator for Nanit cloud motion/sound events.
+    """Polling coordinator for Nanit cloud notifications (motion, sound and others).
 
     Polls GET /babies/{uid}/messages every CLOUD_POLL_INTERVAL seconds.
-    Entities check event timestamps against a window to determine on/off state.
+    The binary sensors check event timestamps against a window to determine
+    on/off state; the notification event fires once for each new message.
     """
 
     config_entry: NanitConfigEntry
@@ -284,8 +361,7 @@ class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):
         """Fetch network info from the Nanit API."""
         try:
             # The hub's tolerant fetch parses camera-less baby rows (mixed
-            # accounts), including on published aionanit wheels whose strict
-            # parser raises KeyError on them.
+            # accounts).
             babies = await _async_fetch_with_retries(self, self._hub.async_get_babies_tolerant)
         except NanitAuthError as err:
             raise ConfigEntryAuthFailed(
@@ -300,6 +376,8 @@ class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):
                 translation_placeholders={"error": str(err)},
             ) from err
 
+        # The same list tells the hub about devices added to the account.
+        self._hub.async_device_list_seen(babies)
         for baby in babies:
             if baby.camera_uid == self.baby.camera_uid:
                 return baby.network
@@ -853,6 +931,10 @@ class NanitSoundLightCoordinator(DataUpdateCoordinator[SoundLightFullState]):
                 )
 
         self.async_set_updated_data(state)
+
+    async def _async_update_data(self) -> SoundLightFullState:
+        """Return the current state for a manual refresh such as update_entity."""
+        return self.sound_light.state
 
     async def _async_restore_state(self) -> SoundLightFullState | None:
         """Load persisted S&L state from HA storage."""

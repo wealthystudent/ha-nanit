@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import sys
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,7 +21,6 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit import async_setup_entry, async_unload_entry
 from custom_components.nanit.binary_sensor import NanitCameraPowerSensor
@@ -40,13 +38,10 @@ from custom_components.nanit.entity import camera_power_on
 from custom_components.nanit.switch import SWITCHES
 
 from .conftest import MOCK_BABY_1, MOCK_EMAIL, MOCK_PASSWORD, mock_entry_data_v2
+from .harness import MockConfigEntry
 from .test_via_device_e2e import camera_fails, nanit_env  # noqa: F401  (shared fixtures)
 
 Baby = importlib.import_module("aionanit.models").Baby
-
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
 
 
 def _entry(*, read_only: bool) -> MockConfigEntry:
@@ -280,6 +275,7 @@ def test_read_only_platforms_cannot_control_a_device() -> None:
     assert set(READ_ONLY_PLATFORMS) == {
         Platform.SENSOR,
         Platform.BINARY_SENSOR,
+        Platform.EVENT,
         Platform.CAMERA,
         Platform.CALENDAR,
     }
@@ -397,31 +393,6 @@ async def test_power_sensor_prefers_live_data_over_the_restored_state() -> None:
     ):
         await sensor.async_added_to_hass()
     assert sensor.is_on is True
-
-
-# ---------------------------------------------------------------------------
-# Dashboard card: "Camera Off" from the power sensor
-# ---------------------------------------------------------------------------
-
-_ROOT = Path(__file__).resolve().parents[2]
-
-
-def test_card_falls_back_to_the_power_sensor() -> None:
-    utils = (_ROOT / "frontend" / "src" / "utils.ts").read_text(encoding="utf-8")
-    card = (_ROOT / "frontend" / "src" / "nanit-card.ts").read_text(encoding="utf-8")
-    bundle = (_ROOT / "custom_components" / "nanit" / "frontend" / "nanit-card.js").read_text(
-        encoding="utf-8"
-    )
-
-    # the condition itself, so swapping it for `false` fails here
-    assert (
-        '} else if (deviceClass === "power" || suffix.endsWith("_camera_power")) {\n'
-        "        result.power_state = eid;"
-    ) in utils
-    assert "entities.power ?? entities.power_state" in card
-    # the power button still needs the switch: read-only mode shows no button
-    assert "const showPowerButton = entities.power &&" in card
-    assert "power_state" in bundle
 
 
 # ---------------------------------------------------------------------------

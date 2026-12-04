@@ -39,6 +39,9 @@ htmlcov/
 # Local dev config
 .env
 .nanit-session
+# Bind mount of the old dev instance (now a named volume). Checkouts from
+# before #152 still have it, and it holds real tokens.
+/dev/ha-config/
 
 # Frontend build
 node_modules/

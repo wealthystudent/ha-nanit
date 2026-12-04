@@ -11,12 +11,17 @@ suites against in-process fake servers.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
+import websockets
 
 from aionanit.exceptions import NanitAuthError
 from custom_components.nanit.aionanit_sl import sound_light as sound_light_mod
+from custom_components.nanit.aionanit_sl import sound_light_pb2 as pb2
+from custom_components.nanit.aionanit_sl import transport as transport_mod
 from custom_components.nanit.aionanit_sl.exceptions import NanitTransportError
 from custom_components.nanit.aionanit_sl.models import (
     SoundLightEvent,
@@ -24,6 +29,10 @@ from custom_components.nanit.aionanit_sl.models import (
     SoundLightFullState,
 )
 from custom_components.nanit.aionanit_sl.sound_light import NanitSoundLight
+from custom_components.nanit.aionanit_sl.sound_light_pb2 import Message
+from custom_components.nanit.aionanit_sl.transport import TRANSPORT_REMOTE
+
+from .test_sl_transport_reconnect import _FakeNanit, _wait_until
 
 
 def _make_sound_light(
@@ -513,10 +522,6 @@ class TestEndToEndWithRealTransport:
 
     @pytest.mark.usefixtures("socket_enabled")
     async def test_start_command_and_stop_against_fake_relay(self, monkeypatch) -> None:
-        from custom_components.nanit.aionanit_sl import transport as transport_mod
-
-        from .test_sl_transport_reconnect import _FakeNanit, _wait_until
-
         server = _FakeNanit()
         await server.start()
         monkeypatch.setattr(
@@ -545,8 +550,6 @@ class TestEndToEndWithRealTransport:
 
         def got_power_on() -> bool:
             from google.protobuf.message import DecodeError
-
-            from custom_components.nanit.aionanit_sl import sound_light_pb2 as pb2
 
             for raw in server.received:
                 msg = pb2.Message()
@@ -644,6 +647,254 @@ class TestReviewRegressions:
 
         assert sl.state.brightness is None
 
+    async def test_failed_sound_off_with_unknown_prior_returns_to_unknown(self) -> None:
+        """Restored state says sound is on but the live view is empty. A
+        failed sound off must not leave sound published as off."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl.restore_state(SoundLightFullState(sound_on=True, current_track="Ocean"))
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_sound_on(False)
+        assert sl.state.sound_on is False  # optimistic
+        await _flushed(sl)
+
+        assert sl.state.sound_on is None
+        assert sl.state.current_track == "Ocean"
+
+    async def test_track_pick_during_failed_sound_off_survives(self) -> None:
+        """A pick made while sound shows off is only a preference. A failed
+        sound off must not wipe it, since "No sound" never changes the track."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl.restore_state(SoundLightFullState(sound_on=True, current_track="Ocean"))
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_sound_on(False)
+        await sl.async_set_track("Wind")
+        await _flushed(sl)
+
+        assert sl.state.current_track == "Wind"
+        assert sl._last_track == "Wind"
+
+    async def test_failed_brightness_change_keeps_previous_light_on_brightness(self) -> None:
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"is_on": True, "brightness": 0.5}
+        sl._ingest_device_state()
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_brightness(0.9)
+        await _flushed(sl)
+
+        assert sl.state.brightness == 0.5
+        api.send_control_command.side_effect = None
+        await sl.async_set_brightness(0)
+        await _flushed(sl)
+        await sl.async_set_light_enabled(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs["brightness"] == 0.5
+
+    @pytest.mark.parametrize("known", [False, True])
+    async def test_failed_track_change_restores_track_and_preference(self, known: bool) -> None:
+        """A failed track change goes back to the previous track in the
+        select, and the next sound on plays that track, not the failed one."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl.restore_state(SoundLightFullState(sound_on=True, current_track="Ocean"))
+        if known:
+            api.get_device_state.return_value = {"current_sound": "Ocean"}
+            sl._ingest_device_state()
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_track("Rain")
+        assert sl.state.current_track == "Rain"  # optimistic
+        await _flushed(sl)
+
+        assert sl.state.current_track == "Ocean"
+        assert sl.state.sound_on is (True if known else None)
+        api.send_control_command.side_effect = None
+        await sl.async_set_sound_on(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs == {"sound": "Ocean"}
+
+    async def test_failed_color_change_keeps_previous_light_on_color(self) -> None:
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"hue": 0.0, "saturation": 1.0, "brightness": 0.5}
+        sl._ingest_device_state()
+        api.send_control_command.side_effect = ConnectionError("unreachable")
+
+        await sl.async_set_color(0.6, 1.0)
+        await _flushed(sl)
+
+        assert sl.state.color_r == 0.0
+        api.send_control_command.side_effect = None
+        await sl.async_set_light_enabled(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs["color"] == {
+            "noColor": False,
+            "hue": 0.0,
+            "saturation": 1.0,
+        }
+
+
+class _OrderWs:
+    """Fake socket that records each command's volume and acks it."""
+
+    closed = False
+
+    def __init__(self, api: Any, sent: list[float]) -> None:
+        self._api = api
+        self._sent = sent
+
+    async def send(self, data: bytes) -> None:
+        msg = Message()
+        msg.ParseFromString(data)
+        self._sent.append(round(msg.request.settings.volume, 2))
+        future = self._api._pending_responses["L101TEST"][msg.request.id]
+        asyncio.get_running_loop().call_soon(future.set_result, 200)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class TestSendOrder:
+    async def test_commands_reach_the_device_in_queue_order(self, monkeypatch) -> None:
+        """While the local socket is still connecting, a newer command must
+        not overtake the older one on the already open relay socket."""
+        sl = _make_sound_light()
+        api = sl._api
+        api.register_device("L101TEST")
+        sl._stopped = False
+        sent: list[float] = []
+
+        async def fake_connect(_device_info: dict[str, Any], transport: str) -> None:
+            if transport == TRANSPORT_REMOTE:
+                api._websockets[api._conn_key("L101TEST", transport)] = _OrderWs(api, sent)
+                api._mark_attached("L101TEST")
+            else:
+                await asyncio.sleep(0.3)  # mDNS resolve and local handshake
+
+        monkeypatch.setattr(api, "_connect_transport", fake_connect)
+
+        await sl.async_set_volume(0.3)
+        await asyncio.sleep(0.1)  # the first send is still connecting
+        await sl.async_set_volume(0.8)
+        await _flushed(sl)
+
+        assert sent == [0.3, 0.8]
+        assert sl.state.volume == 0.8
+        await api.close()
+
+    @pytest.mark.parametrize("second_fails", [False, True])
+    async def test_failed_send_keeps_fields_queued_behind_it(self, second_fails: bool) -> None:
+        """A batch waiting for the send in flight still owns its fields, so
+        the first batch's rollback can't overwrite them. If it fails too, it
+        rolls back to the value before the first batch, which never landed."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        sl._device_view = {"volume": 0.2}
+        sl._publish()
+        release = asyncio.Event()
+
+        async def send(_uid: str, **kwargs: Any) -> None:
+            if kwargs["volume"] == 0.3:
+                await release.wait()
+                raise ConnectionError("dropped")
+            if second_fails:
+                raise ConnectionError("unreachable")
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_volume(0.3)
+        await asyncio.sleep(0.05)  # first batch in flight
+        await sl.async_set_volume(0.8)
+        await asyncio.sleep(0.05)  # second flush is waiting for the first
+        release.set()
+        await _flushed(sl)
+
+        assert [c.kwargs for c in api.send_control_command.await_args_list] == [
+            {"volume": 0.3},
+            {"volume": 0.8},
+        ]
+        assert sl.state.volume == (0.2 if second_fails else 0.8)
+
+    async def test_two_failed_track_changes_restore_the_first_track(self) -> None:
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"current_sound": "Ocean"}
+        sl._ingest_device_state()
+        release = asyncio.Event()
+
+        async def send(_uid: str, **kwargs: Any) -> None:
+            if kwargs["sound"] == "Rain":
+                await release.wait()
+            raise ConnectionError("unreachable")
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_track("Rain")
+        await asyncio.sleep(0.05)  # first batch in flight
+        await sl.async_set_track("Wind")
+        await asyncio.sleep(0.05)
+        release.set()
+        await _flushed(sl)
+
+        assert sl.state.current_track == "Ocean"
+        assert sl._last_track == "Ocean"
+
+    async def test_failed_track_change_then_sound_off_restores_track(self) -> None:
+        """The sound off waiting behind a failed track change owns the sound
+        but not the track, so the track goes back right away."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+        api.get_device_state.return_value = {"current_sound": "Ocean"}
+        sl._ingest_device_state()
+        release = asyncio.Event()
+
+        async def send(_uid: str, **kwargs: Any) -> None:
+            if kwargs["sound"] == "Rain":
+                await release.wait()
+                raise ConnectionError("dropped")
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_track("Rain")
+        await asyncio.sleep(0.05)  # first batch in flight
+        await sl.async_set_sound_on(False)
+        await asyncio.sleep(0.05)
+        release.set()
+        await _flushed(sl)
+
+        assert sl.state.sound_on is False
+        assert sl.state.current_track == "Ocean"
+        await sl.async_set_sound_on(True)
+        await _flushed(sl)
+        assert api.send_control_command.await_args.kwargs == {"sound": "Ocean"}
+
+    async def test_stop_does_not_hang_on_queued_flushes(self) -> None:
+        """Stopping with one send in flight and one waiting for the lock
+        cancels both and still closes the transport."""
+        sl = _make_sound_light()
+        api = _mock_transport(sl)
+
+        async def send(_uid: str, **_kwargs: Any) -> None:
+            await asyncio.Event().wait()
+
+        api.send_control_command.side_effect = send
+
+        await sl.async_set_volume(0.3)
+        await asyncio.sleep(0.05)
+        await sl.async_set_volume(0.8)
+        await asyncio.sleep(0.05)
+        assert len(sl._flush_tasks) == 2
+
+        await asyncio.wait_for(sl.async_stop(), timeout=1)
+
+        api.close.assert_awaited_once()
+        assert not sl._flush_tasks
+
 
 class TestDiagnostics:
     async def test_diagnostics_map_onto_model(self) -> None:
@@ -715,6 +966,182 @@ class TestDiagnostics:
 
         assert api.send_status_request.await_count >= 1
         assert api.send_network_request.await_count >= 1
+
+
+class _SlowDiagnosticsRelay(_FakeNanit):
+    """Fake relay that answers GetSettings at once but holds the diagnostics.
+
+    The GetStatus / Network / Firmware replies wait for `release` (a slow
+    relay), so the first Settings reply always lands before them.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.release = asyncio.Event()
+        self.soc = pb2.SoC75
+        self.rssi = -52
+        self.requests: list[tuple[int, pb2.Request]] = []
+        self._replies: set[asyncio.Task[None]] = set()
+
+    async def _maybe_ack(self, ws, raw: bytes) -> None:
+        msg = pb2.Message()
+        msg.ParseFromString(raw)
+        if not msg.HasField("request"):
+            return
+        request = msg.request
+        self.requests.append((self.connections.index(ws), request))
+        response = pb2.Response(requestId=request.id, statusCode=200)
+        if request.HasField("getSettings"):
+            response.settings.CopyFrom(pb2.Settings(isOn=True, volume=0.5, brightness=0.25))
+            await ws.send(pb2.Message(response=response).SerializeToString())
+            return
+        if request.HasField("getStatus"):
+            response.status.battery.soc = self.soc
+        elif request.HasField("network"):
+            ap = response.networkStatus.currentAp
+            ap.ssid, ap.rssi = "HomeWifi", self.rssi
+        elif request.HasField("firmware"):
+            response.firmware.version = "1.3.1"
+        task = asyncio.get_running_loop().create_task(self._reply_late(ws, response))
+        self._replies.add(task)
+        task.add_done_callback(self._replies.discard)
+
+    async def _reply_late(self, ws, response: pb2.Response) -> None:
+        await self.release.wait()
+        with contextlib.suppress(websockets.ConnectionClosed):
+            await ws.send(pb2.Message(response=response).SerializeToString())
+
+    def kinds(self, connection: int) -> list[str]:
+        """The request bodies the speaker got on one connection, sorted."""
+        return sorted(
+            field.name
+            for index, request in self.requests
+            if index == connection
+            for field, _ in request.ListFields()
+            if field.name not in ("id", "sessionId")
+        )
+
+
+class TestLateDiagnostics:
+    """Battery, Wi-Fi and firmware replies that land after the first Settings.
+
+    Setup stops waiting once any Settings field is known, so diagnostics from
+    a slow relay arrive after it. They must still show at once, not at the
+    next 30 s poll, without any extra request to the speaker.
+    """
+
+    @pytest.mark.usefixtures("socket_enabled")
+    async def test_late_diagnostics_publish_without_waiting_for_the_poll(self, monkeypatch) -> None:
+        relay = _SlowDiagnosticsRelay()
+        await relay.start()
+        monkeypatch.setattr(
+            transport_mod, "SOUND_LIGHT_WS_BASE_URL", f"ws://127.0.0.1:{relay.port}"
+        )
+        monkeypatch.setattr(sound_light_mod, "_INITIAL_STATE_INTERVAL", 0.01)
+
+        async def no_local(_uid: str) -> None:
+            return None
+
+        sl = _make_sound_light()
+        sl._api.set_local_host_resolver(no_local)
+        try:
+            # Setup returns on the first Settings, without waiting on diagnostics.
+            await asyncio.wait_for(sl.async_start(), 2.0)
+            assert sl.state.volume == 0.5
+            assert sl.state.firmware_version is None
+
+            relay.release.set()
+            await _wait_until(lambda: sl.state.firmware_version == "1.3.1")
+            await _wait_until(lambda: sl.state.battery_percent == 75)
+            await _wait_until(lambda: sl.state.wifi_rssi == -52)
+            assert sl.state.wifi_ssid == "HomeWifi"
+            await asyncio.sleep(0.1)
+            assert relay.kinds(0) == [
+                "firmware",
+                "getSettings",
+                "getSettings",
+                "getStatus",
+                "network",
+            ]
+
+            # After a socket drop the next poll's replies show at once too.
+            relay.soc, relay.rssi = pb2.SoC25, -70
+            await relay.connections[0].close()
+            await _wait_until(lambda: len(relay.connections) == 2 and sl.connected)
+            await sl._send_diagnostics_queries()
+            await _wait_until(lambda: sl.state.battery_percent == 25)
+            await _wait_until(lambda: sl.state.wifi_rssi == -70)
+            await asyncio.sleep(0.1)
+            assert relay.kinds(0) == [
+                "firmware",
+                "getSettings",
+                "getSettings",
+                "getStatus",
+                "network",
+            ]
+            assert relay.kinds(1) == ["getStatus", "network"]
+        finally:
+            await sl.async_stop()
+            await relay.stop()
+
+
+class _HoldSettingsAck(_SlowDiagnosticsRelay):
+    """Also holds the ack of a Settings write, and reports an older volume."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ack_release = asyncio.Event()
+
+    async def _maybe_ack(self, ws, raw: bytes) -> None:
+        msg = pb2.Message()
+        msg.ParseFromString(raw)
+        if msg.HasField("request") and msg.request.HasField("settings"):
+            self.requests.append((self.connections.index(ws), msg.request))
+            response = pb2.Response(requestId=msg.request.id, statusCode=200)
+            task = asyncio.get_running_loop().create_task(self._ack_late(ws, response))
+            self._replies.add(task)
+            task.add_done_callback(self._replies.discard)
+            return
+        await super()._maybe_ack(ws, raw)
+
+    async def _ack_late(self, ws, response: pb2.Response) -> None:
+        await self.ack_release.wait()
+        with contextlib.suppress(websockets.ConnectionClosed):
+            await ws.send(pb2.Message(response=response).SerializeToString())
+
+
+@pytest.mark.usefixtures("socket_enabled")
+async def test_diagnostics_during_a_write_keep_the_optimistic_volume(monkeypatch) -> None:
+    """Diagnostics landing while a write waits for its ack don't undo the write."""
+    relay = _HoldSettingsAck()
+    await relay.start()
+    monkeypatch.setattr(transport_mod, "SOUND_LIGHT_WS_BASE_URL", f"ws://127.0.0.1:{relay.port}")
+    monkeypatch.setattr(sound_light_mod, "_INITIAL_STATE_INTERVAL", 0.01)
+
+    async def no_local(_uid: str) -> None:
+        return None
+
+    sl = _make_sound_light()
+    sl._api.set_local_host_resolver(no_local)
+    try:
+        await asyncio.wait_for(sl.async_start(), 2.0)
+        await sl.async_set_volume(0.8)
+        assert sl.state.volume == 0.8
+        await _wait_until(lambda: any(r.HasField("settings") for _, r in relay.requests))
+        # The diagnostics land while the write waits for its ack. Publishing
+        # them ingests the stored state, which still has the old volume.
+        relay.release.set()
+        await _wait_until(lambda: sl.state.firmware_version == "1.3.1")
+        await asyncio.sleep(0.1)
+        assert sl.state.volume == 0.8
+        assert sl.state.battery_percent == 75
+        relay.ack_release.set()
+        await asyncio.sleep(0.1)
+        assert sl.state.volume == 0.8
+        assert len([r for _, r in relay.requests if r.HasField("settings")]) == 1
+    finally:
+        await sl.async_stop()
+        await relay.stop()
 
 
 class TestClock:

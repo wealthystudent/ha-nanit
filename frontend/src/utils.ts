@@ -11,16 +11,13 @@ export function resolveEntities(
 
   if (regEntry?.device_id) {
     // Primary: device_id matching via entity registry
-    const deviceId = regEntry.device_id;
     const siblings: string[] = [];
     const diagnostics: string[] = [];
-    for (const eid of Object.keys(hass.entities)) {
-      if (hass.entities[eid].device_id === deviceId) {
-        if (hass.entities[eid].entity_category === "diagnostic") {
-          diagnostics.push(eid);
-        } else {
-          siblings.push(eid);
-        }
+    for (const eid of deviceEntities(hass, regEntry.device_id)) {
+      if (hass.entities[eid].entity_category === "diagnostic") {
+        diagnostics.push(eid);
+      } else {
+        siblings.push(eid);
       }
     }
     assignEntities(result, siblings, hass);
@@ -39,6 +36,32 @@ export function resolveEntities(
   return result;
 }
 
+// Scanning every entity is slow on large installs. HA gives hass.entities a new
+// object when the registry changes, so a device's entities are kept until then.
+const deviceEntityCache = new WeakMap<object, Map<string, string[]>>();
+
+function deviceEntities(hass: HomeAssistant, deviceId: string): string[] {
+  let byDevice = deviceEntityCache.get(hass.entities);
+  if (!byDevice) {
+    byDevice = new Map();
+    deviceEntityCache.set(hass.entities, byDevice);
+  }
+  let eids = byDevice.get(deviceId);
+  if (!eids) {
+    eids = Object.keys(hass.entities).filter((eid) => hass.entities[eid].device_id === deviceId);
+    byDevice.set(deviceId, eids);
+  }
+  return eids;
+}
+
+// Matches the translation key when the Nanit integration made the entity.
+// Unlike the entity_id it survives a rename, so the entity_id is only a fallback.
+function hasNanitKey(hass: HomeAssistant, eid: string, key: string, fallback: boolean): boolean {
+  const reg = hass.entities[eid];
+  if (reg?.platform === "nanit" && reg.translation_key) return reg.translation_key === key;
+  return fallback;
+}
+
 function assignEntities(result: NanitEntities, eids: string[], hass: HomeAssistant): void {
   for (const eid of eids) {
     const [domain] = eid.split(".", 1);
@@ -55,14 +78,26 @@ function assignEntities(result: NanitEntities, eids: string[], hass: HomeAssista
         result.motion = eid;
       } else if (deviceClass === "sound" || suffix.endsWith("_sound") || suffix.endsWith("_cloud_sound")) {
         result.sound = eid;
-      } else if (deviceClass === "power" || suffix.endsWith("_camera_power")) {
+      } else if (
+        deviceClass === "power"
+        || hasNanitKey(hass, eid, "camera_power", suffix.endsWith("_camera_power"))
+      ) {
         result.power_state = eid;
       }
-    } else if (domain === "switch" && suffix.endsWith("_camera_power")) {
+    } else if (
+      domain === "switch"
+      && hasNanitKey(hass, eid, "camera_power", suffix.endsWith("_camera_power"))
+    ) {
       result.power = eid;
-    } else if (domain === "light" && suffix.endsWith("_night_light") && !suffix.includes("sl_")) {
+    } else if (
+      domain === "light"
+      && hasNanitKey(hass, eid, "night_light", suffix.endsWith("_night_light") && !suffix.includes("sl_"))
+    ) {
       result.night_light = eid;
-    } else if (domain === "media_player" && suffix.endsWith("_sound_machine")) {
+    } else if (
+      domain === "media_player"
+      && hasNanitKey(hass, eid, "sound_machine", suffix.endsWith("_sound_machine"))
+    ) {
       result.sound_machine = eid;
     }
   }
@@ -77,7 +112,7 @@ function assignDiagnosticEntities(result: NanitEntities, eids: string[], hass: H
     if (domain === "sensor") {
       if (deviceClass === "signal_strength") result.wifi_signal = eid;
       else if (deviceClass === "frequency") result.wifi_frequency = eid;
-      else if (suffix.endsWith("_wifi_ssid")) result.wifi_ssid = eid;
+      else if (hasNanitKey(hass, eid, "wifi_ssid", suffix.endsWith("_wifi_ssid"))) result.wifi_ssid = eid;
     }
   }
 }

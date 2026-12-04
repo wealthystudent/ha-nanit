@@ -1,7 +1,8 @@
 """Type stubs for generated protobuf module (nanit_pb2).
 
-Auto-generated stubs — DO NOT EDIT by hand.
-Regenerate via: scripts/generate_proto.py or mypy-protobuf.
+Maintained by hand to match proto/nanit.proto: update it when the .proto changes.
+protoc's --pyi_out stub types enum fields as enum classes, and the callers that
+pass ints then fail mypy strict. scripts/generate_proto.py only writes nanit_pb2.py.
 """
 
 import google.protobuf.message
@@ -87,6 +88,7 @@ class Request(google.protobuf.message.Message):
     playback: Playback
     get_control: GetControl
     get_logs: GetLogs
+    sting_status: StingStatus
     reboot: Reboot
     webrtc: WebRtc
 
@@ -137,6 +139,13 @@ class RequestType:
     GET_LOGS_URI: int
     PUT_REBOOT: int
     PUT_WEBRTC_SERVICE_MESSAGE: int
+    GET_SAFE_ZONE_ROI: int
+    PUT_SAFE_ZONE_ROI: int
+    GET_PHOTO_URI: int
+    PUT_HTTP_REQUEST: int
+    PUT_ERROR: int
+    PUT_STREAM_CONTROLS: int
+    PUT_CSR: int
     @staticmethod
     def Name(number: int) -> str: ...
     @staticmethod
@@ -153,6 +162,7 @@ class Response(google.protobuf.message.Message):
     playback: Playback
     soundtracks: list[Soundtrack]
     control: Control
+    sting_status: StingStatus
     webrtc: WebRtc
 
 class SensorData(google.protobuf.message.Message):
@@ -169,6 +179,7 @@ class SensorType:
     HUMIDITY: int
     LIGHT: int
     NIGHT: int
+    CRY: int
 
 class Settings(google.protobuf.message.Message):
     FR50HZ: int
@@ -200,6 +211,41 @@ class Status(google.protobuf.message.Message):
     is_security_upgrade: bool
     downloaded_version: str
     hardware_version: str
+
+class StingStatus(google.protobuf.message.Message):
+    OFF: int
+    INITING: int
+    RUNNING: int
+    PAUSED: int
+    RESUMING: int
+    INIT_FAILED: int
+    COMPLETED: int
+    ABORTED: int
+    STALE: int
+    COMPLETED_AFTER_INIT_FAILED: int
+    COMPLETED_AFTER_BABY_NOT_IN_BED: int
+    LACK_TEXTURE: int
+    NORMAL: int
+    WIGGLING: int
+    NO_PATTERN: int
+    NO_BREATHING: int
+    LOW_BPM: int
+    HIGH_BPM: int
+    INIT: int
+    PATTERN_FOUND: int
+    BABY_NOT_IN_BED: int
+    GREEN: int
+    YELLOW: int
+    RED: int
+    state: int
+    breathing: int
+    streaming_on: bool
+    server_connected: bool
+    timestamp: int
+    event_id: str
+    breaths_per_minute: int
+    mode: int
+    event_timestamp: int
 
 class Stream(google.protobuf.message.Message):
     LOCAL: int

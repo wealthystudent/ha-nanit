@@ -44,8 +44,8 @@ from .const import (
     is_stream_stills,
     local_stream_default,
 )
-from .hub import _clean_uid
-from .sanitize import display_name
+from .hub import NanitHub, _clean_uid
+from .sanitize import display_name, markdown_text
 
 # Home Assistant types its flow schemas with probatio from 2026.10. At runtime
 # it has aliased voluptuous to probatio since 2026.9, and older versions ship
@@ -91,6 +91,8 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
         self._access_token: str = ""
         self._refresh_token: str = ""
         self._read_only: bool = False
+        # The client that logged in, reused for the entry title lookup.
+        self._client: NanitClient | None = None
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Handle the initial user step — enter credentials."""
@@ -194,6 +196,7 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
             LOGGER.exception(unknown_error_log)
             errors["base"] = "unknown"
         else:
+            self._client = client
             success_result: ConfigFlowResult = await on_success(
                 result["access_token"], result["refresh_token"]
             )
@@ -237,6 +240,7 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
                 LOGGER.exception(unknown_error_log)
                 errors["base"] = "unknown"
             else:
+                self._client = client
                 mfa_success: ConfigFlowResult = await on_success(
                     result["access_token"], result["refresh_token"]
                 )
@@ -275,19 +279,24 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
         if self._existing_entry_for_email(self._email):
             return self.async_abort(reason="already_configured")
 
-        # Determine a friendly title (try to fetch baby names)
+        # Title from the baby names, through the client that logged in: restored
+        # opaque tokens start expired and would refresh. Store the pair it ends
+        # with, since a 401 retry rotates it.
         title = "Nanit"
-        try:
-            session = async_get_clientsession(self.hass)
-            client = NanitClient(session)
-            client.restore_tokens(self._access_token, self._refresh_token)
-            babies = await client.async_get_babies()
-            if len(babies) == 1:
-                title = display_name(babies[0].name, babies[0].uid)
-            elif len(babies) > 1:
-                title = f"Nanit ({len(babies)} cameras)"
-        except Exception:
-            LOGGER.debug("Failed to fetch babies for entry title", exc_info=True)
+        client = self._client
+        if client is not None:
+            try:
+                babies = await client.async_get_babies()
+                if len(babies) == 1:
+                    title = display_name(babies[0].name, babies[0].uid)
+                elif len(babies) > 1:
+                    title = f"Nanit ({len(babies)} cameras)"
+            except Exception:
+                LOGGER.debug("Failed to fetch babies for entry title", exc_info=True)
+            token_manager = client.token_manager
+            if token_manager is not None:
+                self._access_token = token_manager.access_token
+                self._refresh_token = token_manager.refresh_token
 
         data: dict[str, Any] = {
             CONF_ACCESS_TOKEN: self._access_token,
@@ -380,7 +389,12 @@ class NanitConfigFlow(ConfigFlow, domain=DOMAIN):
         # by anything (reauth always prompts), so it was pure liability.
         new_data.pop(CONF_PASSWORD, None)
         new_data.pop(CONF_STORE_CREDENTIALS, None)
-        return self.async_update_reload_and_abort(reauth_entry, data=new_data)
+        # The update listener only reloads on an options change, so the
+        # reload is scheduled here. HA reports async_update_reload_and_abort
+        # on an entry that has an update listener.
+        result = self.async_update_and_abort(reauth_entry, data=new_data)
+        self.hass.config_entries.async_schedule_reload(reauth_entry.entry_id)
+        return result
 
     # ------------------------------------------------------------------
     # Options flow
@@ -413,9 +427,16 @@ class NanitOptionsFlow(OptionsFlow):
         """Initialize."""
         self._selected_baby_uid: str = ""
 
-    def _selected_baby(self) -> Any:
+    def _hub(self) -> NanitHub | None:
+        """Return the entry's hub, or None when the entry is not loaded."""
+        hub: NanitHub | None = getattr(
+            getattr(self.config_entry, "runtime_data", None), "hub", None
+        )
+        return hub
+
+    def _selected_baby(self, hub: NanitHub) -> Any:
         """Return the Baby row for the current selection, or None."""
-        for baby in self.config_entry.runtime_data.hub.babies:
+        for baby in hub.babies:
             if baby.uid == self._selected_baby_uid:
                 return baby
         return None
@@ -454,7 +475,7 @@ class NanitOptionsFlow(OptionsFlow):
             uid = _normalize_speaker_uid(str(user_input.get(CONF_SPEAKER_UID, "")))
             name = str(user_input.get(CONF_MANUAL_SPEAKER_NAME, "")).strip()
             speaker_ip = str(user_input.get(CONF_SPEAKER_IP, "")).strip()
-            hub = getattr(getattr(self.config_entry, "runtime_data", None), "hub", None)
+            hub = self._hub()
             paired = {u.upper() for u in getattr(hub, "speaker_uid_map", {}).values()}
             unpaired = {u.upper() for u in getattr(hub, "unpaired_speakers", {})}
             if uid is None:
@@ -617,7 +638,9 @@ class NanitOptionsFlow(OptionsFlow):
 
     async def async_step_device(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Select which baby's devices to configure."""
-        hub = self.config_entry.runtime_data.hub
+        hub = self._hub()
+        if hub is None:
+            return self.async_abort(reason="not_loaded")
         # Only Sound & Light Machines take a local IP (#176).
         babies = [baby for baby in hub.babies if hub.speaker_uid_map.get(baby.uid)]
 
@@ -653,8 +676,10 @@ class NanitOptionsFlow(OptionsFlow):
         """Configure IPs for the selected baby's devices."""
         errors: dict[str, str] = {}
 
-        hub = self.config_entry.runtime_data.hub
-        baby = self._selected_baby()
+        hub = self._hub()
+        if hub is None:
+            return self.async_abort(reason="not_loaded")
+        baby = self._selected_baby(hub)
         speaker_uid: str | None = hub.speaker_uid_map.get(baby.uid) if baby else None
         if baby is None or speaker_uid is None:
             return self.async_abort(reason="no_speakers")
@@ -703,9 +728,14 @@ class NanitOptionsFlow(OptionsFlow):
             ): cv.string
         }
 
+        # The title is plain text, the description Markdown.
+        camera_name = display_name(baby.name, baby.uid)
         return self.async_show_form(
             step_id="camera_ip",
             data_schema=vol.Schema(schema_fields),
-            description_placeholders={"camera_name": display_name(baby.name, baby.uid)},
+            description_placeholders={
+                "camera_name": camera_name,
+                "camera_name_markdown": markdown_text(camera_name),
+            },
             errors=errors,
         )

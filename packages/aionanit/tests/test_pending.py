@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from aionanit.proto import Response
+from aionanit.proto import RequestType, Response
 from aionanit.ws.pending import PendingRequests
 
 
@@ -72,6 +72,30 @@ class TestResolve:
         # resolve should return False because the future is already done
         resp = Response(request_id=1)
         assert p.resolve(1, resp) is False
+
+    async def test_skips_response_of_another_type(self) -> None:
+        p = PendingRequests()
+        fut = p.track(1, RequestType.GET_PLAYBACK)
+        other = Response(request_id=1, request_type=RequestType.GET_STATUS)
+        assert p.resolve(1, other) is False
+        assert not fut.done()
+        assert p.pending_count == 1
+        ours = Response(request_id=1, request_type=RequestType.GET_PLAYBACK)
+        assert p.resolve(1, ours) is True
+        assert fut.result() is ours
+
+    async def test_typed_request_takes_untyped_response(self) -> None:
+        p = PendingRequests()
+        fut = p.track(1, RequestType.GET_PLAYBACK)
+        assert p.resolve(1, Response()) is True
+        assert fut.done()
+
+    async def test_untyped_request_takes_any_type(self) -> None:
+        p = PendingRequests()
+        fut = p.track(1)
+        resp = Response(request_id=1, request_type=RequestType.GET_STATUS)
+        assert p.resolve(1, resp) is True
+        assert fut.result() is resp
 
 
 class TestCancelAll:

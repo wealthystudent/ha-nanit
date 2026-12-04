@@ -8,6 +8,7 @@ no Nanit cloud (the `block_nanit_network` guard would fail the test).
 Covered:
 * the reconnect backoff schedule matches the official app (0/2/5/7),
 * a control command actually reaches the socket and awaits its ack,
+* one command in flight: a second command waits for the first one's ack,
 * a slow ack is accepted WITHOUT a re-send (re-sending wedges the device),
 * a rejection (non-2xx) raises so the caller can roll back,
 * when the server drops the connection, the client reconnects on its own,
@@ -288,14 +289,60 @@ async def test_backend_connected_marks_device_attached(fake_nanit):
     await api.close()
 
 
-async def test_control_command_awaits_ack_then_returns(fake_nanit):
+async def test_control_command_awaits_ack_then_returns(monkeypatch):
     """A command resolves only once the matching Response (requestId) arrives."""
+    server = await _serve(monkeypatch)
+    release = _hold_acks(server)
     api = _registered_transport()
-
     await api.connect_device(UID)
-    # Returns without raising because the fake server acks with statusCode 200.
-    await api.send_control_command(UID, is_on=True)
-    await api.close()
+    await _wait_until(lambda: api.is_device_attached(UID))
+
+    send_task = asyncio.ensure_future(api.send_control_command(UID, is_on=True))
+    try:
+        await _wait_until(lambda: len(_control_requests(server)) == 1)
+        # On the wire but not acked yet, so the command is still waiting.
+        await asyncio.sleep(0.2)
+        assert not send_task.done()
+
+        release.set()
+        await asyncio.wait_for(send_task, timeout=3)
+        assert not api._pending_responses.get(UID)
+    finally:
+        release.set()
+        await api.close()
+        await asyncio.gather(send_task, return_exceptions=True)
+        await server.stop()
+
+
+async def test_second_command_waits_for_first_ack(monkeypatch):
+    """One command in flight per speaker: a second command reaches the wire
+    only after the first one's ack arrives."""
+    server = await _serve(monkeypatch)
+    release = _hold_acks(server)
+    api = _registered_transport()
+    await api.connect_device(UID)
+    await _wait_until(lambda: api.is_device_attached(UID))
+
+    first = asyncio.ensure_future(api.send_control_command(UID, is_on=True))
+    tasks = [first]
+    try:
+        await _wait_until(lambda: len(_control_requests(server)) == 1)
+        second = asyncio.ensure_future(api.send_control_command(UID, is_on=False))
+        tasks.append(second)
+
+        await asyncio.sleep(0.3)
+        assert len(_control_requests(server)) == 1
+        assert not first.done()
+        assert not second.done()
+
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), timeout=3)
+        assert [r.settings.isOn for r in _control_requests(server)] == [True, False]
+    finally:
+        release.set()
+        await api.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await server.stop()
 
 
 async def _serve(monkeypatch, **kwargs):
@@ -303,6 +350,43 @@ async def _serve(monkeypatch, **kwargs):
     await server.start()
     monkeypatch.setattr(transport_mod, "SOUND_LIGHT_WS_BASE_URL", f"ws://127.0.0.1:{server.port}")
     return server
+
+
+def _control_requests(server: _FakeNanit) -> list:
+    """The control (settings) requests the server has received, in order."""
+    out = []
+    for raw in server.received:
+        msg = pb2.Message()
+        try:
+            msg.ParseFromString(raw)
+        except Exception:
+            continue
+        if msg.HasField("request") and msg.request.HasField("settings"):
+            out.append(msg.request)
+    return out
+
+
+def _hold_acks(server: _FakeNanit) -> asyncio.Event:
+    """Hold every ack until the returned event is set.
+
+    The held ack runs in its own task so the server keeps reading frames:
+    a second command reaching the wire early is recorded, not hidden.
+    """
+    release = asyncio.Event()
+    real_ack = server._maybe_ack
+    held: set[asyncio.Task] = set()
+
+    async def held_ack(ws, raw: bytes) -> None:
+        async def ack_later() -> None:
+            await release.wait()
+            await real_ack(ws, raw)
+
+        task = asyncio.ensure_future(ack_later())
+        held.add(task)
+        task.add_done_callback(held.discard)
+
+    server._maybe_ack = held_ack
+    return release
 
 
 async def test_control_command_rejection_raises(monkeypatch):

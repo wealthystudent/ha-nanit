@@ -20,6 +20,7 @@ import pytest
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
 from homeassistant.components.camera import Camera, StreamType
+from homeassistant.components.camera.webrtc import CameraWebRTCProvider
 from homeassistant.components.stream import Stream
 from homeassistant.components.stream.worker import StreamWorkerError
 from homeassistant.core import HomeAssistant
@@ -28,7 +29,6 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
 from aionanit.camera import STREAM_LIMIT_STATUS
 from aionanit.exceptions import (
@@ -52,6 +52,7 @@ from custom_components.nanit.log_redaction import redact_stream_token
 from custom_components.nanit.repairs import LocalStreamRepairFlow, async_create_fix_flow
 
 from .conftest import MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry, async_fire_time_changed
 from .test_entities import _camera_state, _push_coordinator
 
 FLV_URL = "http://127.0.0.1:40000/nanit/cam_1.flv?k=secret"
@@ -474,9 +475,41 @@ async def test_options_step_saves_local_stream_settings(hass: HomeAssistant) -> 
     }
 
 
+async def test_options_step_saves_the_local_stream_address(hass: HomeAssistant) -> None:
+    entry = _entry(hass, {CONF_LOCAL_STREAM_HOST: "192.168.1.5"})
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "local_stream"}
+    )
+    with patch.object(hass.config_entries, "async_reload"):
+        done = await hass.config_entries.options.async_configure(
+            result["flow_id"],
+            {
+                CONF_LOCAL_STREAM: True,
+                CONF_LOCAL_STREAM_PORT: 1936,
+                CONF_LOCAL_STREAM_HOST: " 192.168.1.20 ",
+            },
+        )
+    assert done["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options == {
+        CONF_LOCAL_STREAM: True,
+        CONF_LOCAL_STREAM_PORT: 1936,
+        CONF_LOCAL_STREAM_HOST: "192.168.1.20",
+    }
+
+
 # ----------------------------------------------------------------------
 # Repairs
 # ----------------------------------------------------------------------
+
+
+def _set_issue_id(flow: LocalStreamRepairFlow, issue_id: str) -> None:
+    """Give the flow its issue id as HA's repairs manager does."""
+    if isinstance(getattr(type(flow), "issue_id", None), property):
+        # Newer HA reads it from the context, and reports setting it from 2026.12.
+        flow.context = {"issue_id": issue_id}
+    else:
+        flow.issue_id = issue_id
 
 
 async def test_repair_retry_clears_the_pause_without_reload(hass: HomeAssistant) -> None:
@@ -493,7 +526,7 @@ async def test_repair_retry_clears_the_pause_without_reload(hass: HomeAssistant)
     )
     assert isinstance(flow, LocalStreamRepairFlow)
     flow.hass = hass
-    flow.issue_id = f"{ls.ISSUE_UNREACHABLE}_{entry.entry_id}"  # set by HA's manager
+    _set_issue_id(flow, f"{ls.ISSUE_UNREACHABLE}_{entry.entry_id}")
     menu = await flow.async_step_init()
     assert menu["type"] is FlowResultType.MENU
     with patch.object(hass.config_entries, "async_reload") as reload:
@@ -582,6 +615,26 @@ def test_tls_material_is_created_once(tmp_path: Path) -> None:
     ls._load_or_create_tls(tmp_path)
     assert (tmp_path / "cert.pem").read_bytes() == cert
     assert (tmp_path / "key.pem").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_new_key_tightens_a_key_file_left_behind(tmp_path: Path) -> None:
+    # No cert, so a new key is written into the file that is already there.
+    key_path = tmp_path / "key.pem"
+    key_path.write_bytes(b"old")
+    key_path.chmod(0o644)
+    ls._load_or_create_tls(tmp_path)
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    assert key_path.read_bytes() != b"old"
+
+
+def test_a_reused_key_is_tightened(tmp_path: Path) -> None:
+    ls._load_or_create_tls(tmp_path)
+    key_path = tmp_path / "key.pem"
+    key = key_path.read_bytes()
+    key_path.chmod(0o644)
+    ls._load_or_create_tls(tmp_path)
+    assert key_path.stat().st_mode & 0o777 == 0o600
+    assert key_path.read_bytes() == key
 
 
 # ----------------------------------------------------------------------
@@ -1208,7 +1261,12 @@ async def test_camera_platform_prunes_departed_keys(
     entry = _entry(hass)
     owner = _local_entry(hass, entry)
     owner.camera("gone")
-    entry.runtime_data = SimpleNamespace(local_stream=owner, cameras={})
+    entry.runtime_data = SimpleNamespace(
+        local_stream=owner,
+        cameras={},
+        speakers={},
+        hub=SimpleNamespace(care_log_coordinators={}),
+    )
     await camera_setup(hass, entry, lambda entities: None)
     assert "gone" not in entry.data[ls.ENTRY_DATA_KEY]["keys"]
 
@@ -1606,7 +1664,7 @@ async def test_repair_menu_shows_the_address(hass: HomeAssistant) -> None:
     issue_id = f"{ls.ISSUE_UNREACHABLE}_{entry.entry_id}"
     flow = await async_create_fix_flow(hass, issue_id, {"entry_id": entry.entry_id})
     flow.hass = hass
-    flow.issue_id = issue_id
+    _set_issue_id(flow, issue_id)
     menu = await flow.async_step_init()
     assert menu["description_placeholders"]["address"] == f"{HOST}:1935"
 
@@ -2222,6 +2280,20 @@ async def test_busy_without_a_recent_stop_is_not_retried(
     camera.async_start_streaming.assert_awaited_once()
 
 
+async def test_a_busy_camera_that_publishes_records_the_push(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """The camera went on with its push to our URL, so removal can stop it."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    camera.async_start_streaming = AsyncMock(return_value=STREAM_LIMIT_STATUS)
+    local.channel.wait_for_publish = AsyncMock(return_value=True)
+    assert await entity._async_local_start() is True
+    local.channel.wait_for_publish.assert_awaited_once_with(ls.BUSY_PUBLISH_WAIT)
+    expected, _host = await local.async_publish_url()
+    assert entity._local_push_url == expected
+
+
 async def test_removal_stops_a_cloud_push(hass: HomeAssistant) -> None:
     local = _local_entry(hass, _entry(hass)).camera("cam_1")
     entity, camera = await _cloud_push(hass, local)
@@ -2243,22 +2315,6 @@ async def test_sleep_forgets_our_push(hass: HomeAssistant) -> None:
     entity._handle_coordinator_update()
     assert entity._cloud_push_url is None
     assert entity._local_push_url is None
-
-
-async def test_old_client_without_stop_by_url_warns_once(
-    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
-) -> None:
-    local = _local_entry(hass, _entry(hass)).camera("cam_1")
-    entity, camera = _entity(hass, local)
-
-    async def old_stop() -> None:
-        return None
-
-    camera.async_stop_streaming = old_stop
-    assert await entity._async_stop_push("rtmps://cloud/url") is False
-    assert await entity._async_stop_push("rtmps://cloud/url") is False
-    assert caplog.text.count("can't stop a stream by URL") == 1
-    assert "rtmps://" not in caplog.text
 
 
 async def test_accepted_local_start_forgets_a_cloud_push_whose_stop_failed(
@@ -2541,6 +2597,203 @@ async def test_a_possible_push_counts_through_later_failures(
     assert entity._live_cloud_push_url() == "rtmps://cloud/url"
 
 
+async def test_a_start_that_may_have_reached_the_camera_is_recorded_when_retries_run_out(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(camera_module, "_STREAM_RETRY_DELAY", 0.0)
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    camera.async_start_streaming = AsyncMock(
+        side_effect=[
+            NanitRequestTimeout("PUT_STREAMING", 7, 3.0),
+            NanitCameraUnavailable("down"),
+            NanitCameraUnavailable("down"),
+        ]
+    )
+    assert not await entity._async_start_streaming_safe("rtmps://cloud/url")
+    assert entity._live_cloud_push_url() == "rtmps://cloud/url"
+
+
+async def test_a_local_keepalive_that_may_have_reached_the_camera_is_not_recorded(
+    hass: HomeAssistant, source_ip: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A record would lift the derived stop budget, and removal derives the URL anyway."""
+    monkeypatch.setattr(camera_module, "_STREAM_RETRY_DELAY", 0.0)
+    entity, camera, _local = _read_unrecorded_push(hass)
+    entity._derived_stop_attempts = 1
+    camera.async_start_streaming = AsyncMock(
+        side_effect=NanitRequestTimeout("PUT_STREAMING", 7, 3.0)
+    )
+    assert await entity._async_local_keepalive() is False
+    assert camera.async_start_streaming.await_count == camera_module._STREAM_START_ATTEMPTS
+    assert entity._local_push_url is None
+    assert entity._live_cloud_push_url() is None
+    assert entity._derived_stop_attempts == 1
+
+
+async def test_a_start_that_never_reached_the_camera_is_not_recorded(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(camera_module, "_STREAM_RETRY_DELAY", 0.0)
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    camera.async_start_streaming = AsyncMock(side_effect=NanitCameraUnavailable("down"))
+    assert not await entity._async_start_streaming_safe("rtmps://cloud/url")
+    assert entity._live_cloud_push_url() is None
+
+
+def _stop_during_start(camera: Any, *, connected: bool) -> None:
+    """Make the start fail as aionanit fails what it has in flight when it is stopped."""
+
+    async def stopped_start(**_kwargs: Any) -> int:
+        camera.stopped = True
+        camera.connected = connected
+        raise NanitCameraUnavailable("Camera cam_1 is stopped")
+
+    camera.async_start_streaming = AsyncMock(side_effect=stopped_start)
+
+
+async def test_a_cloud_start_cut_off_by_a_stop_is_recorded_and_not_retried(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Home Assistant stopping closes the client while the start waits on the session."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    _stop_during_start(camera, connected=True)
+    async with asyncio.timeout(1):
+        assert not await entity._async_start_streaming_safe("rtmps://cloud/url")
+    assert camera.async_start_streaming.await_count == 1
+    assert entity._live_cloud_push_url() == "rtmps://cloud/url"
+    assert "failed after" not in caplog.text
+
+
+async def test_a_start_stopped_before_it_was_sent_is_not_recorded_or_retried(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A stop while the start waited for a session (or after it) sent nothing."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    _stop_during_start(camera, connected=False)
+    async with asyncio.timeout(1):
+        assert not await entity._async_start_streaming_safe("rtmps://cloud/url")
+    assert camera.async_start_streaming.await_count == 1
+    assert entity._live_cloud_push_url() is None
+    assert "failed after" not in caplog.text
+
+
+async def test_an_unavailable_camera_that_is_not_stopped_is_retried(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(camera_module, "_STREAM_RETRY_DELAY", 0.0)
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    camera.stopped = False
+    camera.async_start_streaming = AsyncMock(side_effect=NanitCameraUnavailable("down"))
+    assert not await entity._async_start_streaming_safe("rtmps://cloud/url")
+    assert camera.async_start_streaming.await_count == camera_module._STREAM_START_ATTEMPTS
+    assert entity._live_cloud_push_url() is None
+
+
+async def _cut_off_cloud_start(hass: HomeAssistant, entity: NanitCameraEntity, camera: Any) -> None:
+    """Cancel stream_source() while its PUT_STREAMING waits for an answer, as HA's 10 s limit does."""
+    sent = asyncio.Event()
+
+    async def slow_start(**_kwargs: Any) -> int:
+        sent.set()
+        await asyncio.Event().wait()
+        return 200
+
+    camera.async_start_streaming = slow_start
+    source = hass.async_create_task(entity.stream_source())
+    await sent.wait()
+    source.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await source
+
+
+async def test_a_cloud_start_cut_off_by_the_source_timeout_is_recorded(
+    hass: HomeAssistant,
+) -> None:
+    """The camera may have started the push, so it is stopped by name later."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    local.start_cooldown("x")
+    entity, camera = _entity(hass, local)
+    await _cut_off_cloud_start(hass, entity, camera)
+    assert entity._live_cloud_push_url() == "rtmps://cloud/url"
+    assert entity._cached_stream_source is None
+
+
+async def test_a_cloud_start_cut_off_in_the_retry_wait_is_recorded(hass: HomeAssistant) -> None:
+    """The first attempt timed out, so the camera may have started the push."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    local.start_cooldown("x")
+    entity, camera = _entity(hass, local)
+    failed = asyncio.Event()
+
+    async def timed_out(**_kwargs: Any) -> int:
+        failed.set()
+        raise NanitRequestTimeout("PUT_STREAMING", 7, 3.0)
+
+    camera.async_start_streaming = AsyncMock(side_effect=timed_out)
+    source = hass.async_create_task(entity.stream_source())
+    await failed.wait()
+    source.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await source
+    assert camera.async_start_streaming.await_count == 1
+    assert entity._live_cloud_push_url() == "rtmps://cloud/url"
+
+
+async def test_a_cut_off_cloud_start_without_a_session_is_not_recorded(
+    hass: HomeAssistant,
+) -> None:
+    """The request was still waiting for the session, so nothing reached the camera."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    local.start_cooldown("x")
+    entity, camera = _entity(hass, local)
+    camera.connected = False
+    await _cut_off_cloud_start(hass, entity, camera)
+    assert entity._live_cloud_push_url() is None
+
+
+async def test_a_cut_off_cloud_start_after_removal_is_not_recorded(hass: HomeAssistant) -> None:
+    """Removal has already stopped what it knew of, and the entry may be gone."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    local.start_cooldown("x")
+    entity, camera = _entity(hass, local)
+    entity._removed = True
+    await _cut_off_cloud_start(hass, entity, camera)
+    assert entity._live_cloud_push_url() is None
+
+
+async def test_a_keepalive_cancelled_at_the_cooldown_end_leaves_no_record(
+    hass: HomeAssistant,
+) -> None:
+    """The cooldown end cancels it and stops the push it renewed."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = await _cloud_push(hass, local)
+    camera.async_stop_streaming = AsyncMock(return_value=200)
+    sent = asyncio.Event()
+
+    async def slow_start(**_kwargs: Any) -> int:
+        sent.set()
+        await asyncio.Event().wait()
+        return 200
+
+    camera.async_start_streaming = slow_start
+    keepalive = hass.async_create_task(
+        entity._async_start_streaming_safe("rtmps://cloud/url", reconnect_on_failure=False)
+    )
+    entity._stream_keepalive_task = keepalive
+    await sent.wait()
+    # The camera publishing hands over at once.
+    local.channel.publish_started(1, "192.168.1.107", lambda: None)
+    await hass.async_block_till_done()
+    assert keepalive.cancelled()
+    camera.async_stop_streaming.assert_awaited_once()
+    assert entity._cloud_push_url is None
+
+
 # ----------------------------------------------------------------------
 # stream_route (the card reloads its player on a fallback)
 # ----------------------------------------------------------------------
@@ -2633,6 +2886,13 @@ async def test_a_removed_entity_is_not_written_on_a_pause(hass: HomeAssistant) -
 # ----------------------------------------------------------------------
 # WebRTC only on the local route (go2rtc panics on the cloud stream)
 # ----------------------------------------------------------------------
+
+
+# Core tells a provider which cameras it serves from HA 2026.8.
+needs_register_hook = pytest.mark.skipif(
+    not hasattr(CameraWebRTCProvider, "async_register_camera"),
+    reason="no provider register hook before HA 2026.8",
+)
 
 
 class _FakeGo2rtc:
@@ -2744,6 +3004,20 @@ async def test_flip_to_cloud_detaches_the_provider_before_its_unregister(
     assert entity.extra_state_attributes == {"stream_route": "cloud"}
 
 
+async def test_capabilities_drop_webrtc_on_cloud(hass: HomeAssistant) -> None:
+    # Needs no register hook, so it also runs on Home Assistant before 2026.8.
+    entity, _local = _routed_entity(hass)
+    provider = _FakeGo2rtc()
+    entity._webrtc_provider = provider
+    with _offers(provider), patch.object(NanitCameraEntity, "async_write_ha_state"):
+        assert StreamType.WEB_RTC in entity.camera_capabilities.frontend_stream_types
+        entity._fall_back_to_cloud("test")
+        assert entity.camera_capabilities.frontend_stream_types == {StreamType.HLS}
+        await hass.async_block_till_done()
+    assert entity.camera_capabilities.frontend_stream_types == {StreamType.HLS}
+
+
+@needs_register_hook
 async def test_capabilities_drop_webrtc_on_cloud_and_regain_it_on_local(
     hass: HomeAssistant,
 ) -> None:
@@ -2787,6 +3061,7 @@ async def test_a_trial_takes_webrtc_off_before_the_route_goes_back_to_cloud(
     assert entity.extra_state_attributes == {"stream_route": "cloud"}
 
 
+@needs_register_hook
 async def test_a_trial_registers_the_provider_before_it_publishes_local(
     hass: HomeAssistant, source_ip: Any
 ) -> None:
@@ -2850,6 +3125,7 @@ async def test_a_missed_trial_registers_no_provider(hass: HomeAssistant, source_
     assert write.called
 
 
+@needs_register_hook
 async def test_preload_register_reads_source_after_a_flip_to_cloud(
     hass: HomeAssistant, source_ip: Any
 ) -> None:
@@ -2881,6 +3157,7 @@ async def test_preload_register_reads_source_after_a_flip_to_cloud(
     assert entity._webrtc_provider is None
 
 
+@needs_register_hook
 async def test_a_register_on_the_local_route_is_handed_the_local_url(
     hass: HomeAssistant, source_ip: Any
 ) -> None:
@@ -2949,6 +3226,7 @@ async def test_route_flip_during_a_refresh_refreshes_again(hass: HomeAssistant) 
     assert entity._published_route == entity._settled_route == "local"
 
 
+@needs_register_hook
 async def test_flip_to_cloud_during_a_register_drops_the_new_provider(
     hass: HomeAssistant,
 ) -> None:
@@ -2984,6 +3262,7 @@ async def test_flip_to_cloud_during_a_register_drops_the_new_provider(
     assert entity.extra_state_attributes == {"stream_route": "cloud"}
 
 
+@needs_register_hook
 async def test_removal_unregisters_a_provider_registered_during_it(
     hass: HomeAssistant,
 ) -> None:
@@ -3006,6 +3285,7 @@ async def test_removal_unregisters_a_provider_registered_during_it(
     assert entity._webrtc_provider is None
 
 
+@needs_register_hook
 async def test_provider_detached_in_a_core_refresh_is_still_unregistered(
     hass: HomeAssistant,
 ) -> None:
@@ -3652,6 +3932,109 @@ async def test_removal_cancels_a_keepalive_before_waiting_for_the_idle_stop(
     assert camera.async_stop_streaming.await_count == 1
 
 
+def _read_unrecorded_push(hass: HomeAssistant, entry: MockConfigEntry | None = None) -> tuple:
+    """An entity whose camera pushes on its own (from before a reload), read by one viewer."""
+    local = _local_entry(hass, entry or _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    entity.entity_id = "camera.nursery"
+    camera.async_stop_streaming = AsyncMock(return_value=200)
+    local.channel.publish_started(1, "192.168.1.107", lambda: None)
+    local.channel.subscribe()
+    return entity, camera, local
+
+
+async def test_removal_stops_a_push_nobody_asked_for_while_it_is_read(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """A reader skips the start, so nothing recorded the push, and its URL is derived."""
+    entity, camera, local = _read_unrecorded_push(hass)
+    assert await local.channel.ensure_publishing() is True
+    # The camera declines the keepalive for the push it already makes.
+    camera.async_start_streaming = AsyncMock(return_value=STREAM_LIMIT_STATUS)
+    assert await entity._async_local_keepalive() is True
+    assert entity._local_push_url is None
+    expected, _host = await local.async_publish_url()
+    await entity.async_will_remove_from_hass()
+    camera.async_stop_streaming.assert_awaited_once_with(
+        rtmps_url=expected, reconnect_on_failure=False
+    )
+    assert entity._derived_stop_attempts == 1
+
+
+async def test_removal_sends_no_derived_stop_after_the_receiver_options_changed(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """The camera pushes to the old address, and a stop naming the new one is answered late."""
+    entry = _entry(hass)
+    entity, camera, local = _read_unrecorded_push(hass, entry)
+    hass.config_entries.async_update_entry(entry, options={CONF_LOCAL_STREAM_HOST: "192.168.1.20"})
+    assert local.owner.options_changed()
+    await entity.async_will_remove_from_hass()
+    camera.async_stop_streaming.assert_not_awaited()
+
+
+async def test_removal_right_after_a_cloud_stop_still_stops_an_unrecorded_local_push(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """Only a local stop winds the local push down."""
+    entity, camera, _local = _read_unrecorded_push(hass)
+    entity._push_stopped_at = time.monotonic()
+    await entity.async_will_remove_from_hass()
+    camera.async_stop_streaming.assert_awaited_once()
+
+
+async def test_removal_spends_no_derived_stop_past_the_budget(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    entity, camera, _local = _read_unrecorded_push(hass)
+    entity._derived_stop_attempts = camera_module._DERIVED_STOP_ATTEMPTS
+    await entity.async_will_remove_from_hass()
+    camera.async_stop_streaming.assert_not_awaited()
+
+
+async def test_removal_sends_no_derived_stop_after_an_idle_one_in_flight(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """The camera may be ending the push already, and a second stop is answered late."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    release = asyncio.Event()
+
+    async def slow_stop(**_kw: Any) -> int:
+        await release.wait()
+        raise TimeoutError
+
+    camera.async_stop_streaming = AsyncMock(side_effect=slow_stop)
+    local.channel.publish_started(1, "192.168.1.107", lambda: None)
+    async_fire_time_changed(
+        hass, dt_util.utcnow() + timedelta(seconds=camera_module._LOCAL_IDLE_STOP_AFTER + 1)
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert camera.async_stop_streaming.await_count == 1
+    entity.entity_id = "camera.nursery"
+    removal = asyncio.ensure_future(entity.async_will_remove_from_hass())
+    await asyncio.sleep(0)
+    release.set()
+    await removal
+    assert camera.async_stop_streaming.await_count == 1
+
+
+async def test_removal_right_after_a_derived_idle_stop_sends_no_second_one(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """The camera takes a few seconds to end a push it was told to stop."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    camera.async_stop_streaming = AsyncMock(return_value=200)
+    local.channel.publish_started(1, "192.168.1.107", lambda: None)
+    await _idle_for(hass, camera_module._LOCAL_IDLE_STOP_AFTER + 1)
+    camera.async_stop_streaming.assert_awaited_once()
+    entity.entity_id = "camera.nursery"
+    await entity.async_will_remove_from_hass()
+    camera.async_stop_streaming.assert_awaited_once()
+
+
 async def test_source_switch_during_the_workers_retry_wait_leaves_it_stoppable(
     hass: HomeAssistant,
 ) -> None:
@@ -4092,6 +4475,7 @@ async def test_stopped_cloud_push_is_removed_from_storage(hass: HomeAssistant) -
     _store_push(hass, entry, {"url": "rtmps://cloud/old", "at": time.time() - 60})
     local = _local_entry(hass, entry).camera("cam_1")
     entity, camera = _stored_entity(hass, entry, local)
+    local.channel.wait_for_publish = AsyncMock(return_value=False)
     entity._handle_local_cooldown_end()
     await hass.async_block_till_done()
     camera.async_stop_streaming.assert_awaited_once_with(
@@ -4555,8 +4939,9 @@ async def test_repair_retry_during_a_trial_still_switches_on_publish(
 
 
 async def test_missed_trial_with_no_hls_viewer_asks_for_the_cloud_again(
-    hass: HomeAssistant, source_ip: Any
+    hass: HomeAssistant, source_ip: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(camera_module, "_STOP_SETTLE_DELAY", 0.0)
     local = _local_entry(hass, _entry(hass)).camera("cam_1")
     entity, camera = await _cloud_push(hass, local)  # no HLS stream at all
     local.cooldown_until = 0.0

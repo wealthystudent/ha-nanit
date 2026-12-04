@@ -59,6 +59,9 @@ from custom_components.nanit import (
     camera as camera_platform,
 )
 from custom_components.nanit import (
+    event as event_platform,
+)
+from custom_components.nanit import (
     light as light_platform,
 )
 from custom_components.nanit import (
@@ -78,6 +81,8 @@ from custom_components.nanit import (
 )
 from custom_components.nanit.aionanit_sl.models import SoundLightFullState
 from custom_components.nanit.coordinator import CareLogData
+
+from .harness import device_info_dict
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -119,7 +124,7 @@ def _serialize_entities(entities: list[Any]) -> list[dict[str, Any]]:
 
         device_info = entity.device_info
         if device_info:
-            identifiers = device_info.get("identifiers", set())
+            identifiers = device_info_dict(device_info).get("identifiers", set())
             info["device_identifiers"] = sorted(tuple(i) for i in identifiers)
 
         result.append(info)
@@ -280,7 +285,7 @@ async def _setup_and_capture(
 
 
 # ---------------------------------------------------------------------------
-# Snapshot tests -- 10 platforms x 3 scenarios
+# Snapshot tests -- 11 platforms x 3 scenarios
 # ---------------------------------------------------------------------------
 
 
@@ -331,6 +336,15 @@ class TestEntityRegistration:
         snapshot: SnapshotAssertion,
     ) -> None:
         entities = await _setup_and_capture(binary_sensor_platform, scenario_factory())
+        assert _serialize_entities(entities) == snapshot
+
+    async def test_event(
+        self,
+        scenario_name: str,
+        scenario_factory: Any,
+        snapshot: SnapshotAssertion,
+    ) -> None:
+        entities = await _setup_and_capture(event_platform, scenario_factory())
         assert _serialize_entities(entities) == snapshot
 
     async def test_button(

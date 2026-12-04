@@ -55,6 +55,11 @@ The release workflow also refuses:
   a missing environment with no protection, so the workflow fails closed
   instead of trusting it.
 
+The CI gate and the build check out the commit the tag points to, not the tag
+name, because checkout picks a branch over a tag with the same name. Neither
+restores the uv cache, which any job on `main` can write, including the
+unpinned hassfest and HACS actions.
+
 ## Release notes
 
 Every PR describes its user-facing change under `## Changelog` in its
@@ -72,8 +77,19 @@ previous stable release, grouped into Breaking changes, Added, Fixed and
 Changed, and credits the authors. Betas therefore show everything the next
 stable will contain. Preview what `main` would ship with `just notes`.
 
-To fix notes after release, edit the PR's Changelog section and re-run the
-pipeline for that tag (`just release` → Retry). The rerun is idempotent: PyPI
+The title and Changelog come from each PR's squash commit on `main`, which
+holds the description as it was merged, so editing a PR after merge doesn't
+change the notes. GitHub wraps the squash body at 72 columns, so the PR's own
+text is used when it differs only in whitespace. A squash commit with no
+`## Changelog` section gets no entry. Only PRs up to #172
+(`LIVE_CHANGELOG_LAST_PR` in `tools/release_notes.py`) fall back to the PR's
+current description, for #144 and #172, whose squash commits lack it.
+
+To fix the notes of a published release, edit the GitHub release by hand.
+Notes are rebuilt from the commits each time, so a wrong Changelog that was
+merged comes back in every later beta and in the next stable: make the same
+edit in each of those releases. A retry (`just release` → Retry) writes the
+notes again too, so redo the edit after one. The rerun is idempotent: PyPI
 skips existing files, the zip and notes are replaced.
 
 `CHANGELOG.md` holds the history up to 1.12.2.
@@ -102,7 +118,7 @@ The guarantees above depend on these settings. Only admins can change them.
 
 | Setting | Value | Why |
 |---------|-------|-----|
-| Merge methods | Squash only, title = PR title, body = PR body | Commits on `main` are GitHub-signed squashes. Release notes find PRs by the `(#N)` squash suffix. |
+| Merge methods | Squash only, title = PR title, body = PR body | Commits on `main` are GitHub-signed squashes. Release notes find PRs by the `(#N)` squash suffix and read their Changelog from the squash body. |
 | Branch ruleset on `main` | Signed commits, PR required, required checks `CI OK` and `PR Metadata` | Nothing reaches `main` unreviewed or untested. `PR Metadata` also names unverified commits, which the ruleset would block without saying why. |
 | Tag ruleset "only wealthy" (exists) | All tags: no deletion, no update, no force push, signed; admin bypass | A published version can never be moved and rebuilt from different code. |
 | Tag ruleset for stable tags | Restrict creation of `refs/tags/v*`, excluding `refs/tags/v*-beta.*`; admin bypass | Only the owner can cut a stable tag. Beta tags stay open for auto-beta. |

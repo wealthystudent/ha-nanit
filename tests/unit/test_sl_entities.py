@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib
+import json
 import sys
+from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,7 +14,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.util.color import brightness_to_value, value_to_brightness
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from .harness import MockConfigEntry, device_info_dict
 
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
@@ -19,8 +23,9 @@ from custom_components.nanit import light as light_platform
 from custom_components.nanit import select as select_platform
 from custom_components.nanit import switch as switch_platform
 from custom_components.nanit.aionanit_sl.exceptions import NanitTransportError
-from custom_components.nanit.aionanit_sl.models import SoundLightFullState
+from custom_components.nanit.aionanit_sl.models import SoundLightFullState, SoundLightRoutine
 from custom_components.nanit.const import DEFAULT_SOUND_MACHINE_SOUNDS, DOMAIN
+from custom_components.nanit.device_links import HAS_DEVICE_ID_LINKS
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nanit.light import (
     _BRIGHTNESS_SCALE,
@@ -547,6 +552,99 @@ async def test_async_get_config_entry_diagnostics_includes_cloud_data_when_prese
     assert cloud_diag["data"][0]["baby_uid"] == REDACTED
 
 
+async def test_diagnostics_keep_the_speaker_wifi_and_routines_out() -> None:
+    state = SoundLightFullState(
+        brightness=0.5,
+        light_enabled=True,
+        color_r=0.1,
+        color_g=0.2,
+        clock_enabled=True,
+        clock_brightness=4,
+        sound_on=True,
+        current_track="White Noise",
+        volume=0.3,
+        available_tracks=("White Noise", "Rain"),
+        power_on=True,
+        temperature_c=21.5,
+        humidity_pct=40.0,
+        battery_percent=80,
+        battery_charging=False,
+        wifi_rssi=-55,
+        wifi_ssid="SmithFamilyWiFi",
+        wifi_bssid="a4:2b:b0:12:34:56",
+        wifi_channel=6,
+        firmware_version="1.3.1",
+        routines=(SoundLightRoutine(name="Emma bedtime", sound_name="Rain", volume=0.4),),
+        timezone_rule="CET-1CEST,M3.5.0,M10.5.0/3",
+    )
+    # Every field set, so a field added later is dumped here too.
+    assert all(getattr(state, f.name) not in (None, ()) for f in dataclasses.fields(state))
+    coordinator = MagicMock(connected=True, last_update_success=True, data=state)
+    speaker = MagicMock(
+        coordinator=coordinator,
+        baby=Baby(uid="baby_1", name="Nursery", camera_uid="cam_1"),
+        speaker_uid="L151ABC1234567",
+        sound_light=MagicMock(connection_mode="local"),
+    )
+    entry = MagicMock(
+        data={},
+        options={},
+        runtime_data=MagicMock(cameras={}, speakers={"L151ABC1234567": speaker}),
+    )
+
+    result = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+    dumped = json.dumps(result, default=str)
+    for private in ("SmithFamilyWiFi", "a4:2b:b0:12:34:56", "CET-1CEST", "Emma bedtime"):
+        assert private not in dumped
+    data = result["speakers"]["speaker_0"]["data"]
+    assert data["firmware_version"] == "1.3.1"
+    assert data["routines"] == [
+        {"name": REDACTED, "sound_name": "Rain", "volume": 0.4, "brightness": None}
+    ]
+
+
+async def test_diagnostics_mask_device_uids_in_error_text() -> None:
+    """Error text can quote a request URL, and with it a device uid."""
+    baby = Baby(uid="babyuid123", name="Nursery", camera_uid="camuid456", speaker_uid="spkuid789")
+    url = "https://api.nanit.com/babies/babyuid123/messages?limit=20"
+    push = MagicMock(
+        last_update_success=False,
+        last_exception=RuntimeError("wss://api.nanit.com/focus/cameras/camuid456/user_connect"),
+        connected=False,
+        data=CameraState(
+            connection=ConnectionInfo(
+                last_error="403, url='wss://api.nanit.com/focus/cameras/CAMUID456/user_connect'"
+            )
+        ),
+    )
+    cloud = MagicMock(
+        last_update_success=False, last_exception=RuntimeError(f"url='{url}'"), data=None
+    )
+    care = MagicMock(last_update_success=False, last_exception=RuntimeError(url), data=None)
+    cam_data = MagicMock(
+        baby=baby, push_coordinator=push, cloud_coordinator=cloud, care_log_coordinator=care
+    )
+    entry = MagicMock(
+        data={},
+        options={},
+        runtime_data=MagicMock(cameras={"camuid456": cam_data}, speakers={}),
+    )
+
+    result = await async_get_config_entry_diagnostics(MagicMock(), entry)
+
+    dumped = json.dumps(result, default=str)
+    for uid in ("babyuid123", "camuid456", "CAMUID456"):
+        assert uid not in dumped
+    camera = result["cameras"]["camera_0"]
+    assert camera["cloud_coordinator"]["last_exception"] == (
+        f"url='https://api.nanit.com/babies/{REDACTED}/messages?limit=20'"
+    )
+    assert camera["push_coordinator"]["data"]["connection"]["last_error"] == (
+        f"403, url='wss://api.nanit.com/focus/cameras/{REDACTED}/user_connect'"
+    )
+
+
 # ---------------------------------------------------------------------------
 # NanitSwitch (camera power) — _handle_coordinator_update / turn_on / restore
 # ---------------------------------------------------------------------------
@@ -973,8 +1071,9 @@ async def test_sensor_async_setup_entry_creates_sl_sensors() -> None:
     await sensor_platform.async_setup_entry(MagicMock(), entry, async_add_entities)
 
     entities = async_add_entities.call_args.args[0]
-    # 3 camera + 4 S&L (temp, humidity, battery, firmware) + connection mode + wifi = 9
-    assert len(entities) == 9
+    # 3 camera + 2 breathing + 4 S&L (temp, humidity, battery, firmware)
+    # + connection mode + wifi = 11
+    assert len(entities) == 11
 
 
 async def test_number_async_setup_entry_creates_sl_volume() -> None:
@@ -1010,8 +1109,8 @@ async def test_binary_sensor_async_setup_entry_creates_sl_connectivity() -> None
     await binary_sensor_platform.async_setup_entry(MagicMock(), entry, async_add_entities)
 
     entities = async_add_entities.call_args.args[0]
-    # 1 push + 2 cloud + S&L connectivity + S&L charging = 5
-    assert len(entities) == 5
+    # 1 push + breathing alert + 2 cloud + S&L connectivity + S&L charging = 6
+    assert len(entities) == 6
 
 
 # ---------------------------------------------------------------------------
@@ -1075,15 +1174,16 @@ def test_sl_entity_device_info_legacy_ha_links_by_identifier() -> None:
     coordinator = _sl_coordinator(SoundLightFullState())
     entity = NanitSoundLightLight(coordinator)
     with patch("custom_components.nanit.entity.HAS_DEVICE_ID_LINKS", False):
-        info = entity.device_info
+        info = device_info_dict(entity.device_info)
 
     assert ("nanit", "speaker_1") in info["identifiers"]
     assert info["name"] == "Nursery Sound & Light"
     assert info["manufacturer"] == "Nanit"
-    assert info["via_device"] == ("nanit", "cam_1")  # type: ignore[typeddict-item]
+    assert info["via_device"] == ("nanit", "cam_1")
     assert "via_device_id" not in info
 
 
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="device id links, HA 2026.8+")
 async def test_sl_entity_device_info_links_camera_by_registry_id(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1098,7 +1198,7 @@ async def test_sl_entity_device_info_links_camera_by_registry_id(
     entity = NanitSoundLightLight(coordinator)
     entity.hass = hass
 
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert info["via_device_id"] == camera.id
     assert "via_device" not in info
@@ -1109,6 +1209,33 @@ async def test_sl_entity_device_info_links_camera_by_registry_id(
     assert "deprecated" not in caplog.text
 
 
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="via_device_id needs HA 2026.8 or later")
+async def test_sl_entity_device_info_passes_the_link_when_built(hass: HomeAssistant) -> None:
+    """HA 2026.12 reports a dict-style write to DeviceInfo, a dataclass since 2026.11."""
+    entry = MockConfigEntry(domain=DOMAIN)
+    entry.add_to_hass(hass)
+    camera = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, "cam_1")}
+    )
+    coordinator = _sl_coordinator(SoundLightFullState())
+    coordinator.config_entry = entry
+    entity = NanitSoundLightLight(coordinator)
+    entity.hass = hass
+
+    # Read-only, so a write after building fails as it will once HA drops
+    # the dict compatibility.
+    with patch(
+        "custom_components.nanit.entity.DeviceInfo",
+        lambda **kwargs: MappingProxyType(kwargs),
+    ):
+        info = entity.device_info
+
+    assert info["via_device_id"] == camera.id
+    assert info["identifiers"] == {(DOMAIN, "speaker_1")}
+    assert info["model"] == "Sound & Light Machine"
+
+
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="device id links, HA 2026.8+")
 async def test_sl_entity_device_info_skips_link_when_camera_not_registered(
     hass: HomeAssistant,
 ) -> None:
@@ -1119,7 +1246,7 @@ async def test_sl_entity_device_info_skips_link_when_camera_not_registered(
     entity = NanitSoundLightLight(coordinator)
     entity.hass = hass
 
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     # A dangling via_device_id would make HA reject the entity outright.
     assert "via_device_id" not in info
@@ -1130,7 +1257,7 @@ def test_sl_entity_device_info_standalone_has_no_via_device() -> None:
     coordinator = _sl_coordinator(SoundLightFullState())
     coordinator.via_camera_uid = None
     entity = NanitSoundLightLight(coordinator)
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert ("nanit", "speaker_1") in info["identifiers"]
     assert "via_device" not in info
@@ -1148,7 +1275,7 @@ def test_nanit_entity_device_info() -> None:
     desc = next(d for d in SENSORS if d.key == "temperature")
     coordinator = _push_coordinator(_camera_state())
     entity = NanitSensor(coordinator, desc)
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert ("nanit", "cam_1") in info["identifiers"]
     assert info["name"] == "Nursery"
@@ -1173,7 +1300,7 @@ def test_nanit_cloud_entity_device_info() -> None:
     coordinator.data = []
     coordinator.baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     entity = NanitCloudBinarySensor(coordinator, desc)
-    info = entity.device_info
+    info = device_info_dict(entity.device_info)
 
     assert ("nanit", "cam_1") in info["identifiers"]
     assert info["name"] == "Nursery"
@@ -1417,6 +1544,30 @@ async def test_night_light_turn_on_with_brightness_calls_settings_and_control() 
     camera.async_set_control.assert_awaited_once_with(night_light=NightLightState.ON)
     assert entity.is_on is True
     assert entity.brightness == 128
+
+
+@pytest.mark.parametrize("ha_brightness", [1, 2])
+async def test_night_light_lowest_brightness_sends_one_not_zero(ha_brightness: int) -> None:
+    """The camera's scale starts at 1, so the lowest HA brightness must not send 0."""
+    entity, camera = _night_light_entity(night_light=NightLightState.OFF)
+
+    await entity.async_turn_on(**{ATTR_BRIGHTNESS: ha_brightness})
+
+    camera.async_set_settings.assert_awaited_once_with(night_light_brightness=1)
+
+    # The camera's echo of 1 confirms the command.
+    entity.coordinator.data = CameraState(
+        sensors=SensorState(temperature=22.5, humidity=50.0, light=100),
+        settings=SettingsState(
+            volume=50, sleep_mode=False, night_vision=True, night_light_brightness=1
+        ),
+        control=ControlState(night_light=NightLightState.ON),
+        connection=ConnectionInfo(state=ConnectionState.CONNECTED),
+    )
+    entity._handle_coordinator_update()
+
+    assert entity._command_brightness is None
+    assert entity.brightness == value_to_brightness(_BRIGHTNESS_SCALE, 1)
 
 
 async def test_night_light_turn_on_reverts_on_error() -> None:
@@ -1782,7 +1933,7 @@ def test_unpaired_speaker_device_is_named_after_the_machine(name: str, expected:
     coordinator.baby = Baby(uid="", name=name, camera_uid="")
     coordinator.via_camera_uid = None
 
-    info = NanitSoundLightLight(coordinator).device_info
+    info = device_info_dict(NanitSoundLightLight(coordinator).device_info)
 
     assert info["name"] == expected
     assert ("nanit", "speaker_1") in info["identifiers"]

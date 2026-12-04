@@ -14,7 +14,7 @@ These test multi-camera logic without any hardware.
 just test
 ```
 
-Expected: **30/30 pass**. If any fail, stop here and fix them first.
+Expected: everything passes. If anything fails, stop here and fix it first.
 
 ---
 
@@ -41,8 +41,8 @@ If this is your first time, you'll go through the HA onboarding wizard (create u
 7. The integration is now added. Your camera should appear as a device.
 
 **Verify:**
-- [ ] Go to **Settings → Devices & Services → Nanit** — you see one device
-- [ ] Click the device — you see entities: temperature, humidity, light, night light, camera power, volume, camera, connectivity, motion, sound
+- [ ] Go to **Settings → Devices & Services → Nanit**: you see one device for the camera, plus one for each Sound & Light Machine on the account
+- [ ] Click the device. You see: Temperature, Humidity, Illuminance (disabled), Night Light, Camera Power, Sound Machine, Restart camera, Camera, Connectivity (disabled), Motion, Sound, Notification, WiFi SSID, WiFi Signal Strength, WiFi Frequency, the eight care log sensors and the Care log calendar. The care log sensors are disabled when the account has no Care Logs from the last 7 days.
 
 ---
 
@@ -54,17 +54,17 @@ Since you only have one physical camera, you'll inject a fake second baby into t
 
 Open `custom_components/nanit/hub.py` in your editor.
 
-Find this line (around line 96):
+Find these lines in `async_setup` (around line 288):
 
 ```python
-        babies = await self._client.async_get_babies()
+        fetch = await self._async_get_babies_fetch()
+        babies = list(fetch.babies)
 ```
 
-Add these three lines **directly below it**:
+Add these two lines **directly below them** (`Baby` is already imported at the top of the file):
 
 ```python
         # --- DEV ONLY: remove before committing ---
-        from aionanit.models import Baby
         babies.append(Baby(uid="clone_baby", name="Clone Camera", camera_uid="clone_cam"))
 ```
 
@@ -76,26 +76,26 @@ Save the file.
 just dev restart
 ```
 
-Wait ~15 seconds for HA to restart.
+Setup can take up to a minute, while the clone's connection times out.
 
-### 4.3 — Verify two devices appear
+### 4.3 — Verify the clone fails on its own
 
 1. Open http://localhost:8123
 2. Go to **Settings → Devices & Services → Nanit**
-3. You should now see **2 devices**
-4. Click each device to confirm:
-   - Your real camera — all entities working (temperature has a value, etc.)
-   - "Clone Camera" — entities exist but show **unavailable** (expected, no real camera behind it)
+3. You still see only your real camera's device (and one for each Sound & Light Machine). A camera that fails to start gets no device and no camera entities.
+4. Go to **Settings → System → Repairs**. A **Nanit camera failed to connect** repair names Clone Camera.
+5. Open the Nanit integration's **Entities** tab. Clone Camera's care log sensors ("Clone Camera last diaper change" and so on) and its "Clone Camera care log" calendar are there without a device. They should show unavailable, since Nanit doesn't know the baby.
 
-- [ ] Two devices visible
+- [ ] Only the real camera's device (and one for each Sound & Light Machine) is visible
 - [ ] Real camera entities have live data
-- [ ] Clone camera entities show unavailable
+- [ ] The repair names Clone Camera
+- [ ] Clone Camera's care log entities show unavailable
 
 ---
 
-## Part 5 — Clone stays unavailable
+## Part 5 — The clone can't be brought up
 
-This part used to point the clone at your real camera through the camera IP option. That option is gone, since current camera firmware rejects the integration on its local port (#176), so the clone keeps showing unavailable. Skip to Part 6 and run its checks against your real camera.
+This part used to point the clone at your real camera through the camera IP option. That option is gone, since current camera firmware rejects the integration on its local port (#176), so the clone never connects. Skip to Part 6 and run its checks against your real camera.
 
 ---
 
@@ -110,12 +110,16 @@ just dev restart
 ```
 
 - [ ] Real camera reconnects after restart and has live sensor data
-- [ ] Clone camera still shows unavailable
+- [ ] Clone Camera still has no device, and its repair is back
 
 ### 6.2 — Check the options flow skips cameras
 
 1. Go to **Settings → Devices & Services → Nanit → Configure → Sound & Light IP address**
-2. Without a Sound & Light Machine paired to a baby, the flow opens the **Add Sound & Light Machine by ID** form instead. With one, the selector is skipped and that baby's IP form opens straight away. With more than one, only babies that have a machine are listed.
+2. What opens depends on the account's Sound & Light Machines:
+   - No machine at all: the **Add Sound & Light Machine by ID** form.
+   - Only machines that aren't paired with a baby: the flow stops with "This account has no Sound & Light Machine paired with a baby".
+   - One paired machine: the selector is skipped and that baby's IP form opens straight away.
+   - More than one: only babies that have a machine are listed.
 
 - [ ] Clone Camera never appears in the options flow
 
@@ -125,11 +129,10 @@ just dev restart
 
 ### 7.1 — Remove the dev hack
 
-Open `custom_components/nanit/hub.py` and delete the three lines you added:
+Open `custom_components/nanit/hub.py` and delete the two lines you added:
 
 ```python
         # --- DEV ONLY: remove before committing ---
-        from aionanit.models import Baby
         babies.append(Baby(uid="clone_baby", name="Clone Camera", camera_uid="clone_cam"))
 ```
 
@@ -142,9 +145,9 @@ just dev restart
 ```
 
 1. Go to **Settings → Devices & Services → Nanit**
-2. Only your real camera should remain
+2. Only your real camera's device (and one for each Sound & Light Machine) remains
 
-- [ ] Clone Camera is gone
+- [ ] Clone Camera's care log entities and its repair are gone
 - [ ] Real camera still works normally
 
 ### 7.3 — Confirm no leftover changes

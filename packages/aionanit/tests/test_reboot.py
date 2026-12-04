@@ -160,12 +160,12 @@ async def _waiting(fake: FakeCamera, monkeypatch: pytest.MonkeyPatch) -> asyncio
 
 
 async def test_stop_while_waiting_returns_quietly(monkeypatch: pytest.MonkeyPatch) -> None:
-    """async_stop cancels pending requests; the restart has already gone out."""
+    """async_stop fails pending requests; the restart has already gone out."""
     fake = FakeCamera()
+    fake.cam._transport.async_close = AsyncMock()
     task = await _waiting(fake, monkeypatch)
 
-    fake.cam._stopped = True
-    fake.cam._pending.cancel_all()
+    await fake.cam.async_stop()
     await task
 
     assert len(fake.sent) == 1

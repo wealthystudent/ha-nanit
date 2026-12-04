@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_EMAIL, CONF_PASSWORD
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.syrupy import HomeAssistantSnapshotExtension
 from syrupy.assertion import SnapshotAssertion
 
 from aionanit.models import BabiesFetch, Baby
@@ -22,6 +22,8 @@ from custom_components.nanit.const import (
     CONF_STORE_CREDENTIALS,
 )
 from custom_components.nanit.coordinator import CareLogData, CareLogRequestCoverage
+
+from .harness import HomeAssistantSnapshotExtension
 
 MOCK_EMAIL = "test@example.com"
 MOCK_PASSWORD = "secret123"
@@ -71,6 +73,16 @@ def mock_entry_data_v1() -> dict:
 @pytest.fixture(autouse=True)
 def auto_enable_custom_integrations(enable_custom_integrations):
     yield
+
+
+@pytest.fixture
+def hass_config_dir(tmp_path: Path) -> str:
+    """Give each test's Home Assistant its own config dir.
+
+    The local stream keeps a TLS key there, and pytest-homeassistant would
+    otherwise put it in tests/testing_config in the checkout.
+    """
+    return str(tmp_path)
 
 
 @pytest.fixture(autouse=True)
@@ -136,8 +148,8 @@ def snapshot(snapshot: SnapshotAssertion) -> SnapshotAssertion:
     """Return snapshot assertion fixture with the Home Assistant extension.
 
     Explicitly override to ensure consistent snapshot directory (``snapshots/``)
-    regardless of plugin load order between syrupy and
-    pytest-homeassistant-custom-component.
+    regardless of plugin load order between syrupy and Home Assistant's
+    test plugin.
     """
     return snapshot.use_extension(HomeAssistantSnapshotExtension)
 
@@ -156,6 +168,7 @@ def mock_nanit_client():
         mock_tm = MagicMock()
         mock_tm.on_tokens_refreshed.return_value = lambda: None
         mock_tm.async_get_access_token = AsyncMock(return_value=MOCK_ACCESS_TOKEN)
+        mock_tm.async_wait_for_refresh = AsyncMock()
         client.token_manager = mock_tm
 
         client.restore_tokens = MagicMock()
@@ -184,6 +197,15 @@ def mock_nanit_client():
         client.rest_client = MagicMock()
         client.rest_client.async_get_events = AsyncMock(return_value=[])
 
+        # The hub's raw /babies read for speaker uids: an account with no speakers.
+        babies_resp = MagicMock()
+        babies_resp.raise_for_status = MagicMock()
+        babies_resp.json = AsyncMock(return_value={"babies": []})
+        babies_cm = MagicMock()
+        babies_cm.__aenter__ = AsyncMock(return_value=babies_resp)
+        babies_cm.__aexit__ = AsyncMock(return_value=False)
+        client.rest_client.session.get = MagicMock(return_value=babies_cm)
+
         mock_cloud_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
         mock_net_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
 
@@ -199,6 +221,7 @@ def mock_nanit_client():
             now = dt_util.utcnow()
             return MagicMock(
                 async_config_entry_first_refresh=AsyncMock(),
+                async_refresh=AsyncMock(),
                 async_shutdown=AsyncMock(),
                 async_request=through_the_hold,
                 refusals=0,
@@ -219,6 +242,36 @@ def mock_nanit_client():
         mock_care_cls.side_effect = care_log_coordinator
 
         yield client
+
+
+def _baby_coordinator(args: tuple, *, data: object) -> MagicMock:
+    baby = next(a for a in args if isinstance(a, Baby))
+    return MagicMock(
+        async_config_entry_first_refresh=AsyncMock(),
+        data=data,
+        baby=baby,
+        last_update_success=True,
+    )
+
+
+@pytest.fixture
+def platform_client(mock_nanit_client):
+    """mock_nanit_client for a setup that runs the real entity platforms.
+
+    The cloud and network coordinators belong to their baby and hold what a
+    fetch with nothing in it publishes, so their entities can be added.
+    """
+    with (
+        patch(
+            "custom_components.nanit.hub.NanitCloudCoordinator",
+            side_effect=lambda *a, **_k: _baby_coordinator(a, data=[]),
+        ),
+        patch(
+            "custom_components.nanit.hub.NanitNetworkCoordinator",
+            side_effect=lambda *a, **_k: _baby_coordinator(a, data=None),
+        ),
+    ):
+        yield mock_nanit_client
 
 
 @pytest.fixture
@@ -243,6 +296,9 @@ def mock_config_flow_client():
             }
         )
         client.restore_tokens = MagicMock()
+        client.token_manager = MagicMock(
+            access_token=MOCK_ACCESS_TOKEN, refresh_token=MOCK_REFRESH_TOKEN
+        )
         client.async_get_babies = AsyncMock(return_value=[MOCK_BABY_1])
         client.async_get_speaker_candidates = AsyncMock(return_value=[])
         client.async_get_account_speakers = AsyncMock(return_value=[])

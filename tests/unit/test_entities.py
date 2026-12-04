@@ -2,19 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sys
 import time
 
 # pyright: basic, reportUnusedFunction=false
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.components.media_player import MediaPlayerState
 from homeassistant.core import HomeAssistant, is_callback
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from homeassistant.helpers.entity import Entity, EntityDescription
+
+from .harness import MockConfigEntry
 
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
@@ -56,10 +60,6 @@ from custom_components.nanit.sensor import SENSORS, NanitSensor
 from custom_components.nanit.switch import SWITCHES, NanitSwitch
 
 from .conftest import MOCK_BABY_1
-
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
 
 
 async def _resolve_hass(hass: Any) -> HomeAssistant:
@@ -421,6 +421,59 @@ async def test_media_player_select_source_calls_start_playback_with_track() -> N
     camera.async_start_playback.assert_awaited_once_with(track="Birds.wav")
 
 
+async def test_media_player_select_source_ignores_stale_echo_of_previous_track() -> None:
+    """A playing echo of the old track must not end the optimistic track."""
+    coordinator = _push_coordinator(
+        _camera_state(playback=PlaybackState(playing=True, current_track="Waves.wav"))
+    )
+    camera = MagicMock(uid="cam_1")
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    mid_await: list[tuple[MediaPlayerState | None, str | None]] = []
+
+    async def start_playback(track: str) -> None:
+        # A stale reply still playing Waves lands while the PUT is in flight.
+        coordinator.data = _camera_state(
+            playback=PlaybackState(playing=True, current_track="Waves.wav")
+        )
+        entity._handle_coordinator_update()
+        mid_await.append((entity.state, entity.source))
+        # aionanit pushes its optimistic update before the call returns.
+        coordinator.data = _camera_state(playback=PlaybackState(playing=True, current_track=track))
+        entity._handle_coordinator_update()
+
+    camera.async_start_playback = AsyncMock(side_effect=start_playback)
+
+    with patch("custom_components.nanit.media_player.time.monotonic", return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+
+    assert mid_await == [(MediaPlayerState.PLAYING, "Birds.wav")]
+    assert entity._command_track is None
+    assert entity.source == "Birds.wav"
+
+
+async def test_media_player_stop_after_select_source_confirms_without_track() -> None:
+    """A stop is confirmed by playing=False whatever track the camera reports."""
+    coordinator = _push_coordinator(
+        _camera_state(playback=PlaybackState(playing=True, current_track="Waves.wav"))
+    )
+    camera = MagicMock(uid="cam_1")
+    camera.async_start_playback = AsyncMock()
+    camera.async_stop_playback = AsyncMock()
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+
+    with patch("custom_components.nanit.media_player.time.monotonic", return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+        await entity.async_media_stop()
+
+        coordinator.data = _camera_state(playback=PlaybackState(playing=False, current_track=None))
+        entity._handle_coordinator_update()
+
+    assert entity._command_playing is None
+    assert entity._command_track is None
+
+
 async def test_media_player_set_volume_level_calls_set_settings_with_volume() -> None:
     coordinator = _push_coordinator(_camera_state())
     camera = MagicMock(uid="cam_1")
@@ -431,6 +484,119 @@ async def test_media_player_set_volume_level_calls_set_settings_with_volume() ->
     await entity.async_set_volume_level(0.42)
 
     camera.async_set_settings.assert_awaited_once_with(volume=42)
+
+
+_MP_MONOTONIC = "custom_components.nanit.media_player.time.monotonic"
+
+
+def _media_player(playing: bool, track: str | None = "Waves.wav") -> NanitMediaPlayer:
+    coordinator = _push_coordinator(
+        _camera_state(playback=PlaybackState(playing=playing, current_track=track))
+    )
+    camera = MagicMock(uid="cam_1")
+    camera.async_start_playback = AsyncMock()
+    camera.async_stop_playback = AsyncMock()
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    return entity
+
+
+def _push_playback(
+    entity: NanitMediaPlayer, playing: bool, track: str | None = "Waves.wav"
+) -> None:
+    entity.coordinator.data = _camera_state(
+        playback=PlaybackState(playing=playing, current_track=track)
+    )
+    entity._handle_coordinator_update()
+
+
+async def test_media_player_play_is_optimistic_until_grace_expires() -> None:
+    entity = _media_player(playing=False)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_media_play()
+        assert entity.state is MediaPlayerState.PLAYING
+
+    # The camera never confirmed: once the grace window ends, its state wins.
+    with patch(_MP_MONOTONIC, return_value=116.0):
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_stale_push_is_suppressed_during_grace() -> None:
+    entity = _media_player(playing=True)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_media_stop()
+    with patch(_MP_MONOTONIC, return_value=105.0):
+        _push_playback(entity, playing=True)  # stale echo from before the stop
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_confirming_push_ends_grace() -> None:
+    entity = _media_player(playing=False)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+    with patch(_MP_MONOTONIC, return_value=101.0):
+        _push_playback(entity, playing=True, track="Birds.wav")
+    # Grace is over, so a later stop from the camera shows right away.
+    with patch(_MP_MONOTONIC, return_value=102.0):
+        _push_playback(entity, playing=False, track="Birds.wav")
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_push_after_grace_is_accepted() -> None:
+    entity = _media_player(playing=False)
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+    with patch(_MP_MONOTONIC, return_value=120.0):
+        _push_playback(entity, playing=False, track="Waves.wav")
+        assert entity.state is MediaPlayerState.IDLE
+        assert entity.source == "Waves.wav"
+
+
+async def test_media_player_select_source_shows_track_during_grace() -> None:
+    entity = _media_player(playing=False, track="Waves.wav")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        await entity.async_select_source("Birds.wav")
+    with patch(_MP_MONOTONIC, return_value=110.0):
+        assert entity.state is MediaPlayerState.PLAYING
+        assert entity.source == "Birds.wav"
+    with patch(_MP_MONOTONIC, return_value=116.0):
+        assert entity.source == "Waves.wav"
+
+
+async def test_media_player_failed_play_rolls_back() -> None:
+    entity = _media_player(playing=False)
+    entity._camera.async_start_playback.side_effect = RuntimeError("camera offline")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        with pytest.raises(RuntimeError):
+            await entity.async_media_play()
+        assert entity.state is MediaPlayerState.IDLE
+
+
+async def test_media_player_failed_stop_rolls_back() -> None:
+    entity = _media_player(playing=True)
+    entity._camera.async_stop_playback.side_effect = RuntimeError("camera offline")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        with pytest.raises(RuntimeError):
+            await entity.async_media_stop()
+        assert entity.state is MediaPlayerState.PLAYING
+
+
+async def test_media_player_failed_select_source_rolls_back() -> None:
+    entity = _media_player(playing=False, track="Waves.wav")
+    entity._camera.async_start_playback.side_effect = RuntimeError("camera offline")
+
+    with patch(_MP_MONOTONIC, return_value=100.0):
+        with pytest.raises(RuntimeError):
+            await entity.async_select_source("Birds.wav")
+        assert entity.state is MediaPlayerState.IDLE
+        assert entity.source == "Waves.wav"
 
 
 async def test_camera_entity_is_on_false_when_sleep_mode_enabled(
@@ -689,6 +855,24 @@ async def test_reconnect_within_grace_cancels_timer(hass: HomeAssistant) -> None
     assert coordinator.async_update_listeners.call_count == baseline_calls
 
 
+@pytest.mark.asyncio
+async def test_manual_refresh_returns_the_camera_state(hass: HomeAssistant) -> None:
+    """update_entity refreshes a push coordinator without failing it."""
+    entry = MockConfigEntry(domain="nanit", data={}, version=2, unique_id="test@example.com")
+    entry.add_to_hass(hass)
+
+    camera = MagicMock(uid="cam_1", baby_uid="baby_1")
+    camera.state = _camera_state(temperature=21.0)
+    coordinator = NanitPushCoordinator(hass, entry, camera, MOCK_BABY_1)
+    coordinator.async_set_updated_data(camera.state)
+    camera.state = _camera_state(temperature=23.0)
+
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is True
+    assert coordinator.data is camera.state
+
+
 def test_camera_keeps_stream_on_reconnection() -> None:
     from datetime import UTC, datetime
 
@@ -869,6 +1053,85 @@ async def test_camera_reset_stream_keeps_a_viewer_that_arrives_during_the_stop(
     assert entity._stream_source_started_at == 200.0
 
 
+def _resettable_entity(hass: HomeAssistant) -> tuple[NanitCameraEntity, MagicMock]:
+    entity = NanitCameraEntity(_push_coordinator(_camera_state()), MagicMock(uid="cam_1"))
+    entity.hass = hass
+    stream = MagicMock()
+    stream.stop = AsyncMock()
+    entity.stream = stream
+    return entity, stream
+
+
+async def test_reset_stream_skip_if_recent_skips_a_second_reset_within_a_minute(
+    hass: HomeAssistant,
+) -> None:
+    """Several open cards must not restart the shared stream together."""
+    entity, _stream = _resettable_entity(hass)
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1000.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is None
+
+    second = MagicMock()
+    second.stop = AsyncMock()
+    entity.stream = second
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1059.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is second
+    second.stop.assert_not_awaited()
+
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1061.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is None
+    second.stop.assert_awaited_once_with()
+
+
+async def test_reset_stream_skip_if_recent_spares_a_stream_warming_up(
+    hass: HomeAssistant,
+) -> None:
+    """A new cloud source or a local publish starts the minute too."""
+    entity, stream = _resettable_entity(hass)
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=500.0):
+        entity._cache_cloud_source("rtmps://fresh-url")
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=530.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is stream
+    assert entity._cached_stream_source == "rtmps://fresh-url"
+    entity._cancel_stream_timers()
+
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=900.0):
+        entity._handle_local_publish()
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=950.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is stream
+    stream.stop.assert_not_awaited()
+
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=961.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is None
+
+
+async def test_reset_stream_without_skip_if_recent_always_resets(hass: HomeAssistant) -> None:
+    """A manual call or an automation is never skipped, and starts the minute."""
+    entity, _stream = _resettable_entity(hass)
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1000.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+
+    second = MagicMock()
+    second.stop = AsyncMock()
+    entity.stream = second
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1001.0):
+        await entity.async_reset_stream()
+    assert entity.stream is None
+    second.stop.assert_awaited_once_with()
+
+    third = MagicMock()
+    third.stop = AsyncMock()
+    entity.stream = third
+    with patch("custom_components.nanit.camera.time.monotonic", return_value=1050.0):
+        await entity.async_reset_stream(skip_if_recent=True)
+    assert entity.stream is third
+
+
 async def test_camera_reset_stream_times_out_hung_worker_and_releases_cache(
     hass: HomeAssistant,
 ) -> None:
@@ -879,12 +1142,17 @@ async def test_camera_reset_stream_times_out_hung_worker_and_releases_cache(
     never_finishes = asyncio.Event()
     stream = MagicMock()
     stream.stop = AsyncMock(side_effect=never_finishes.wait)
+    stream._stop = AsyncMock()
     cast(Any, entity).stream = stream
     entity._stream_source_started_at = 100.0
 
-    with patch("custom_components.nanit.camera._STREAM_STOP_TIMEOUT", 0.01):
-        await asyncio.wait_for(entity._async_invalidate_stream("test timeout"), timeout=0.1)
+    # A zero timeout expires on the next loop pass, so the hung stop is cut
+    # without depending on wall clock time. The outer bound only fails a hang.
+    with patch("custom_components.nanit.camera._STREAM_STOP_TIMEOUT", 0):
+        await asyncio.wait_for(entity._async_invalidate_stream("test timeout"), timeout=10)
 
+    stream.stop.assert_awaited_once()
+    stream._stop.assert_not_awaited()
     assert entity.stream is None
     assert entity._stream_source_started_at == 0.0
 
@@ -1171,53 +1439,6 @@ async def test_camera_removal_cancels_stream_timers_and_tasks(
     stream.stop.assert_awaited_once_with()
 
 
-async def test_camera_start_streaming_safe_falls_back_for_legacy_client_signature() -> None:
-    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
-    camera = MagicMock(uid="cam_1")
-    calls: list[dict[str, Any]] = []
-
-    async def async_start_streaming(**kwargs: Any) -> None:
-        calls.append(kwargs)
-        if "rtmps_url" in kwargs:
-            raise TypeError(
-                "NanitCamera.async_start_streaming() got an unexpected keyword argument 'rtmps_url'"
-            )
-
-    camera.async_start_streaming = AsyncMock(side_effect=async_start_streaming)
-    entity = NanitCameraEntity(coordinator, camera)
-
-    assert await entity._async_start_streaming_safe("rtmps://stream-url") is True
-    assert calls == [{"rtmps_url": "rtmps://stream-url"}, {}]
-
-
-async def test_camera_start_streaming_safe_falls_back_when_wheel_lacks_best_effort() -> None:
-    """A wheel without reconnect_on_failure gets the default (destructive) send."""
-    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
-    camera = MagicMock(uid="cam_1")
-    calls: list[dict[str, Any]] = []
-
-    async def async_start_streaming(**kwargs: Any) -> None:
-        calls.append(kwargs)
-        if "reconnect_on_failure" in kwargs:
-            raise TypeError(
-                "NanitCamera.async_start_streaming() got an unexpected "
-                "keyword argument 'reconnect_on_failure'"
-            )
-
-    camera.async_start_streaming = AsyncMock(side_effect=async_start_streaming)
-    entity = NanitCameraEntity(coordinator, camera)
-
-    result = await entity._async_start_streaming_safe(
-        "rtmps://stream-url", reconnect_on_failure=False
-    )
-
-    assert result is True
-    assert calls == [
-        {"rtmps_url": "rtmps://stream-url", "reconnect_on_failure": False},
-        {"rtmps_url": "rtmps://stream-url"},
-    ]
-
-
 async def test_camera_start_streaming_safe_best_effort_passes_flag_through() -> None:
     coordinator = _push_coordinator(_camera_state(sleep_mode=False))
     camera = MagicMock(uid="cam_1")
@@ -1231,6 +1452,33 @@ async def test_camera_start_streaming_safe_best_effort_passes_flag_through() -> 
     camera.async_start_streaming.assert_awaited_once_with(
         rtmps_url="rtmps://stream-url", reconnect_on_failure=False
     )
+
+
+@pytest.mark.parametrize("reconnect_on_failure", [True, False])
+async def test_camera_start_streaming_safe_fails_on_type_error_without_legacy_start(
+    reconnect_on_failure: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A TypeError fails the start: no retry without the URL, no push recorded."""
+    coordinator = _push_coordinator(_camera_state(sleep_mode=False))
+    camera = MagicMock(uid="cam_1")
+    camera.async_start_streaming = AsyncMock(
+        side_effect=TypeError(
+            "NanitCamera.async_start_streaming() got an unexpected keyword argument 'rtmps_url'"
+        )
+    )
+    entity = NanitCameraEntity(coordinator, camera)
+
+    with patch("custom_components.nanit.camera._STREAM_RETRY_DELAY", 0):
+        result = await entity._async_start_streaming_safe(
+            "rtmps://stream-url", reconnect_on_failure=reconnect_on_failure
+        )
+
+    assert result is False
+    assert camera.async_start_streaming.await_count == 3
+    for call in camera.async_start_streaming.await_args_list:
+        assert call.kwargs["rtmps_url"] == "rtmps://stream-url"
+    assert entity._cloud_push_url is None
+    assert "PUT_STREAMING failed after 3 attempts" in caplog.text
 
 
 async def test_camera_start_streaming_safe_does_not_restart_shared_camera() -> None:
@@ -1248,3 +1496,59 @@ async def test_camera_start_streaming_safe_does_not_restart_shared_camera() -> N
     assert camera.async_start_streaming.await_count == 3
     camera.async_stop.assert_not_awaited()
     camera.async_start.assert_not_awaited()
+
+
+_PLATFORMS = (
+    "binary_sensor",
+    "button",
+    "calendar",
+    "camera",
+    "light",
+    "media_player",
+    "number",
+    "select",
+    "sensor",
+    "switch",
+)
+
+
+def test_no_entity_sets_its_icon_in_python() -> None:
+    """Icons come from icons.json by translation key, not from _attr_icon or a description."""
+    found = []
+    for platform in _PLATFORMS:
+        module = importlib.import_module(f"custom_components.nanit.{platform}")
+        for name, value in vars(module).items():
+            if isinstance(value, type) and issubclass(value, Entity):
+                if value.__module__ == module.__name__ and "_attr_icon" in vars(value):
+                    found.append(f"{platform}.{name}")
+            elif isinstance(value, tuple):
+                found.extend(
+                    f"{platform}.{name}[{item.key}]"
+                    for item in value
+                    if isinstance(item, EntityDescription) and item.icon is not None
+                )
+    assert found == []
+
+
+def test_icons_json_names_real_translation_keys_and_the_action() -> None:
+    """Every icon belongs to an entity in strings.json, and reset_stream has one."""
+    base = Path(importlib.import_module("custom_components.nanit").__file__).parent
+    icons = json.loads((base / "icons.json").read_text(encoding="utf-8"))
+    entities = json.loads((base / "strings.json").read_text(encoding="utf-8"))["entity"]
+    unknown = [
+        f"{platform}.{key}"
+        for platform, keys in icons["entity"].items()
+        for key in keys
+        if key not in entities.get(platform, {})
+    ]
+    assert unknown == []
+    assert icons["entity"]["number"]["sound_machine_volume"]["default"] == "mdi:volume-high"
+    assert icons["entity"]["select"]["sound_machine_sound"]["default"] == "mdi:playlist-music"
+    assert icons["entity"]["switch"]["sound_machine_switch"]["default"] == "mdi:power"
+    assert icons["entity"]["switch"]["sl_sound_switch"]["default"] == "mdi:music-note"
+    assert icons["services"]["reset_stream"]["service"] == "mdi:refresh"
+    # The camera power switch follows its state now that Python sets no icon.
+    assert icons["entity"]["switch"]["camera_power"]["state"] == {
+        "on": "mdi:power-plug",
+        "off": "mdi:power-plug-off",
+    }

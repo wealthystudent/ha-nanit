@@ -17,10 +17,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from aionanit import NanitCamera
+from aionanit.exceptions import NanitError
 
 from . import NanitConfigEntry
 from .coordinator import NanitPushCoordinator
-from .entity import NanitEntity
+from .entity import NanitEntity, camera_command_error
+from .hub import async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -36,10 +38,15 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit media player entities for all cameras on the account."""
-    entities: list[MediaPlayerEntity] = []
-    for cam_data in entry.runtime_data.cameras.values():
-        entities.append(NanitMediaPlayer(cam_data.push_coordinator, cam_data.camera))
-    async_add_entities(entities)
+    async_add_device_entities(
+        hass,
+        entry,
+        async_add_entities,
+        lambda devices: [
+            NanitMediaPlayer(cam_data.push_coordinator, cam_data.camera)
+            for cam_data in devices.cameras
+        ],
+    )
 
 
 class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
@@ -122,7 +129,10 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
 
     async def async_set_volume_level(self, volume: float) -> None:
         """Set the camera speaker volume (0.0-1.0 mapped to 0-100)."""
-        await self._camera.async_set_settings(volume=int(volume * 100))
+        try:
+            await self._camera.async_set_settings(volume=int(volume * 100))
+        except NanitError as err:
+            raise camera_command_error(err) from err
         self.async_write_ha_state()
 
     async def async_media_play(self) -> None:
@@ -132,9 +142,11 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         self.async_write_ha_state()
         try:
             await self._camera.async_start_playback()
-        except Exception:
+        except Exception as err:
             self._command_playing = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     async def async_media_stop(self) -> None:
@@ -144,9 +156,11 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         self.async_write_ha_state()
         try:
             await self._camera.async_stop_playback()
-        except Exception:
+        except Exception as err:
             self._command_playing = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     async def async_select_source(self, source: str) -> None:
@@ -157,10 +171,12 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         self.async_write_ha_state()
         try:
             await self._camera.async_start_playback(track=source)
-        except Exception:
+        except Exception as err:
             self._command_playing = None
             self._command_track = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     def _handle_coordinator_update(self) -> None:
@@ -173,7 +189,11 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
             elapsed = time.monotonic() - self._command_ts
             pb = self.coordinator.data.playback
             if elapsed < _COMMAND_GRACE_PERIOD:
-                if pb.playing == self._command_playing:
+                confirmed = pb.playing == self._command_playing
+                if confirmed and self._command_playing and self._command_track is not None:
+                    # Still playing the previous track is a stale echo too.
+                    confirmed = pb.current_track == self._command_track
+                if confirmed:
                     # Push confirms the command — clear grace.
                     self._command_playing = None
                     self._command_track = None

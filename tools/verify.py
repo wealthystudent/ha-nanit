@@ -7,7 +7,8 @@ Usage:
   verify.py branch              only the branch and PR checks (seconds, no tests)
   verify.py areas [--markdown]  what a change in each part of the repo must show
   verify.py commit-msg <file>   git commit-msg hook: conventional subject, no AI co-author
-  verify.py pre-push <remote>   git pre-push hook: every commit to push is signed
+  verify.py pre-push <remote> <url>
+                                git pre-push hook: no push to main, every commit signed
   verify.py install-hooks       install that hook (`just setup` does)
   verify.py pr                  CI (PR Metadata): title, changelog, testing section and
                                 commit signatures (reads PR_* and GH_TOKEN from env)
@@ -41,7 +42,7 @@ import release_notes
 ROOT = Path(__file__).resolve().parents[1]
 AREAS_FILE = ROOT / "tools" / "verify-areas.toml"
 BUNDLE = Path("custom_components/nanit/frontend/nanit-card.js")
-UPSTREAM_RE = re.compile(r"[:/]wealthystudent/ha-nanit(\.git)?/?$")
+UPSTREAM_RE = re.compile(r"[:/]wealthystudent/ha-nanit(\.git)?/?$", re.I)
 BRANCH_RE = re.compile(r"^(feat|fix|perf|refactor|docs|test|chore|ci|build|revert)/\S")
 EXEMPT_SUBJECT_PREFIXES = ("fixup! ", "squash! ", "amend! ", "Merge ", 'Revert "')
 # AI tools by the full identity they sign co-author trailers with, so a
@@ -127,6 +128,14 @@ def git(*args: str) -> str:
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {result.stderr.strip()}")
     return result.stdout.strip()
+
+
+def git_status() -> str:
+    """`git status --porcelain`, keeping the status column of its first line."""
+    result = run("git", "status", "--porcelain", "--untracked-files=normal")
+    if result.returncode != 0:
+        raise RuntimeError(f"git status: {result.stderr.strip()}")
+    return result.stdout.rstrip()
 
 
 def upstream_remote() -> str:
@@ -270,7 +279,8 @@ def live_text(testing: str) -> str:
     outside = split_fences(testing)[0]
     if heading := LIVE_HEADING_RE.search(outside):
         rest = outside[heading.end() :]
-        return re.split(r"^#", rest, maxsplit=1, flags=re.M)[0].strip()
+        # Only a real heading up to ### ends it: "#212 ..." or a "#### Setup" is part of it.
+        return re.split(r"^#{1,3}(?:[ \t]|$)", rest, maxsplit=1, flags=re.M)[0].strip()
     match = LIVE_RE.search(outside)
     return match.group(1).strip() if match else ""
 
@@ -321,7 +331,7 @@ def pr_body_problems(
 
     if not live_text(testing):
         errors.append(
-            "'Live test:' under '## How I tested this' is empty. Say what you ran against a "
+            "'### Live test' under '## How I tested this' is empty. Say what you ran against a "
             "real Home Assistant and what you saw, or write 'not tested live' and why. "
             "`just verify` lists what this change needs."
         )
@@ -369,13 +379,18 @@ def branch_checks(base_ref: str, commits: list[str], dirty: str) -> list[Check]:
     checks: list[Check] = []
 
     if dirty:
+        files = dirty.splitlines()
+        listed = "\n".join(f"  {f}" for f in files[:20])
+        if len(files) > 20:
+            listed += f"\n  and {len(files) - 20} more"
         checks.append(
             Check(
                 "fail",
                 "tree",
-                f"{len(dirty.splitlines())} uncommitted or untracked files",
-                "Commit them (or add them to .gitignore): the receipt must describe exactly "
-                "what you push.",
+                f"{len(files)} uncommitted or untracked files\n{listed}",
+                "Check each file before you commit it: the receipt must describe exactly what "
+                "you push. Delete or .gitignore what doesn't belong, and never commit local "
+                "data such as dev/ha-config/ or .nanit-session, which hold tokens.",
             )
         )
     else:
@@ -582,6 +597,15 @@ def code_checks(areas: list[Area], *, clean: bool) -> list[Check]:
         else Check("fail", "library", _tail(out), "Fix the failing aionanit tests.")
     )
 
+    e2e = run("uv", "run", "pytest", "tests/e2e/", "-q", "-p", "no:cacheprovider")
+    out = e2e.stdout + e2e.stderr
+    passed = re.findall(r"(\d+) passed", out)
+    checks.append(
+        Check("pass", "e2e", f"simulated Nanit {passed[-1] if passed else '?'} passed")
+        if e2e.returncode == 0
+        else Check("fail", "e2e", _tail(out), "Fix the failing end-to-end tests.")
+    )
+
     checks.append(card_check("card" in touched, clean=clean))
     checks.append(protobuf_check("protobuf" in touched or "sound-light" in touched))
     checks.append(Check("ci", "ci-only", "hassfest and workflow lint run in CI only"))
@@ -620,46 +644,79 @@ def card_check(touched: bool, *, clean: bool) -> Check:
                 "nanit-card.js doesn't match frontend/src",
                 "Run `just card` and commit.",
             )
+        tests = subprocess.run(
+            ("node", "--test", "--test-timeout=60000", "--test-reporter=spec", "test/*.test.mjs"),
+            cwd=frontend,
+            env={**os.environ, "NANIT_CARD_BUNDLE": str(built)},
+            capture_output=True,
+            text=True,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        if tests.returncode != 0:
+            return Check(
+                "fail", "card", _tail(tests.stdout + tests.stderr), "Fix the failing card tests."
+            )
     finally:
         built.unlink(missing_ok=True)
     wanted = (frontend / ".nvmrc").read_text().strip().lstrip("v").split(".")[0]
     have = run("node", "--version").stdout.strip().lstrip("v").split(".")[0]
     note = "" if wanted == have else f" (built with Node {have}, CI uses {wanted})"
-    return Check("pass", "card", "bundle matches frontend/src" + note)
+    passed = re.findall(r"^\u2139 pass (\d+)", tests.stdout, re.M)
+    return Check(
+        "pass",
+        "card",
+        f"bundle matches frontend/src, {passed[-1] if passed else '?'} card tests passed" + note,
+    )
 
 
 def protobuf_check(touched: bool) -> Check:
-    """Regenerate the S&L protobuf module in a scratch folder and compare, like CI."""
+    """Regenerate both protobuf modules in a scratch folder and compare, like CI."""
     if not touched:
         return Check("skip", "protobuf", "no protobuf change")
-    protoc = run("protoc", "--version") if shutil.which("protoc") else None
-    if not protoc or "29.5" not in protoc.stdout:
+    # Resolve protoc as generate_proto.py does, so both modules use the same one.
+    protoc = shutil.which(os.environ.get("PROTOC") or "protoc")
+    version = run(protoc, "--version") if protoc else None
+    if not protoc or not version or "29.5" not in version.stdout:
         return Check("ci", "protobuf", "protoc 29.5 not found here; CI's drift check runs it")
     sl = ROOT / "custom_components" / "nanit" / "aionanit_sl"
+    camera = ROOT / "packages" / "aionanit" / "aionanit" / "proto"
     with tempfile.TemporaryDirectory() as out:
-        result = run(
-            "protoc",
-            f"--python_out={out}",
-            f"--pyi_out={out}",
-            f"--proto_path={sl}",
-            str(sl / "sound_light.proto"),
-        )
-        if result.returncode != 0:
-            return Check(
-                "fail", "protobuf", _tail(result.stdout + result.stderr), "Fix the .proto."
-            )
+        # nanit_pb2.pyi is maintained by hand (see generate_proto.py), so it isn't compared.
+        for command in (
+            (
+                protoc,
+                f"--python_out={out}",
+                f"--pyi_out={out}",
+                f"--proto_path={sl}",
+                str(sl / "sound_light.proto"),
+            ),
+            ("uv", "run", "python", "packages/aionanit/scripts/generate_proto.py", "--out", out),
+        ):
+            result = run(*command)
+            if result.returncode != 0:
+                return Check(
+                    "fail",
+                    "protobuf",
+                    _tail(result.stdout + result.stderr),
+                    "Fix what the output names: the .proto, or protoc 29.5 and ruff for"
+                    " generate_proto.py.",
+                )
         stale = [
-            name
-            for name in ("sound_light_pb2.py", "sound_light_pb2.pyi")
-            if not (sl / name).exists()
-            or (sl / name).read_bytes() != (Path(out) / name).read_bytes()
+            path.name
+            for path in (
+                sl / "sound_light_pb2.py",
+                sl / "sound_light_pb2.pyi",
+                camera / "nanit_pb2.py",
+            )
+            if not path.exists() or path.read_bytes() != (Path(out) / path.name).read_bytes()
         ]
     if stale:
         return Check(
             "fail",
             "protobuf",
             f"{', '.join(stale)} doesn't match the .proto",
-            "Regenerate with protoc 29.5.",
+            "Regenerate with protoc 29.5 (generate_proto.py for nanit_pb2.py).",
         )
     return Check("pass", "protobuf", "generated code matches the .proto")
 
@@ -714,7 +771,7 @@ def print_fixes(checks: list[Check]) -> None:
 def cmd_verify(*, full: bool) -> int:
     base_ref, merge_base, commits, files = context()
     areas, unmapped = areas_for(files)
-    dirty = git("status", "--porcelain", "--untracked-files=normal")
+    dirty = git_status()
     checks = code_checks(areas, clean=not dirty) if full else []
     checks += branch_checks(base_ref, commits, dirty)
     checks += pr_check(commits, full=full)
@@ -764,7 +821,8 @@ def cmd_commit_msg(path: str) -> int:
 
 
 PRE_PUSH_HOOK = """#!/bin/sh
-# Installed by `just setup`: every commit you push is signed (tools/verify.py).
+# Installed by `just setup`: every commit you push is signed, and nothing goes to
+# main on wealthystudent/ha-nanit (tools/verify.py).
 # Your own pre-push hook can live next to this one as pre-push.local; it runs
 # after, with the same input.
 input=$(mktemp) || exit 1
@@ -811,12 +869,23 @@ def cmd_install_hooks() -> int:
     return 0
 
 
-def cmd_pre_push(remote: str, updates: Iterable[str]) -> int:
-    """Git pre-push hook: every commit in every pushed ref is signed, no AI credit.
+def cmd_pre_push(remote: str, updates: Iterable[str], url: str = "") -> int:
+    """Git pre-push hook: no push to main here, every pushed commit signed, no AI credit.
 
     updates are git's stdin lines: <local ref> <local sha> <remote ref> <remote sha>.
+    url is where the push goes; main is only off limits on wealthystudent/ha-nanit,
+    so syncing a fork's own main still works.
     """
-    pushed = [p for p in (line.split() for line in updates) if len(p) == 4 and set(p[1]) != {"0"}]
+    refs = [p for p in (line.split() for line in updates) if len(p) == 4]
+    # Without a url (an older hook of your own), a remote that is itself a url still counts.
+    to_upstream = UPSTREAM_RE.search(url or remote) or (not url and remote == upstream_remote())
+    if to_upstream and any(p[2] == "refs/heads/main" for p in refs):
+        print(
+            f"pre-push: never push to main on {remote}; push a branch and open a PR.",
+            file=sys.stderr,
+        )
+        return 1
+    pushed = [p for p in refs if set(p[1]) != {"0"}]
     if not pushed:  # only deletions, or nothing to send
         return 0
     upstream = upstream_remote()
@@ -975,8 +1044,8 @@ def main(argv: list[str]) -> int:
             return 0
         case ["commit-msg", path]:
             return cmd_commit_msg(path)
-        case ["pre-push", remote, *_]:
-            return cmd_pre_push(remote, sys.stdin)
+        case ["pre-push", remote, *rest]:
+            return cmd_pre_push(remote, sys.stdin, rest[0] if rest else "")
         case ["install-hooks"]:
             return cmd_install_hooks()
         case ["pr"]:

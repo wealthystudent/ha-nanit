@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from aionanit.exceptions import NanitCameraUnavailable, NanitError
 from aionanit.models import CameraState
 
 from .const import DOMAIN
@@ -30,6 +32,14 @@ def camera_power_on(state: CameraState) -> bool | None:
     """
     sleep_mode = state.settings.sleep_mode
     return None if sleep_mode is None else not sleep_mode
+
+
+def camera_command_error(err: NanitError) -> HomeAssistantError:
+    """Return the error to raise when a command to the camera failed."""
+    key = (
+        "camera_unavailable" if isinstance(err, NanitCameraUnavailable) else "camera_command_failed"
+    )
+    return HomeAssistantError(translation_domain=DOMAIN, translation_key=key)
 
 
 class NanitEntity(CoordinatorEntity[NanitPushCoordinator]):
@@ -57,6 +67,25 @@ class NanitEntity(CoordinatorEntity[NanitPushCoordinator]):
             self.coordinator.last_update_success
             and self.coordinator.data is not None
             and self.coordinator.connected
+        )
+
+
+class NanitBreathingEntity(NanitEntity):
+    """Base for the breathing entities (Nanit Breathing Wear), read only.
+
+    Available only while a session runs and its status is current, so a
+    value is never left showing after the session or the link stops. The
+    coordinator clears ``breathing_current`` once no status came for a while.
+    """
+
+    @property
+    def available(self) -> bool:
+        """Return True when connected, a session runs, and its status is current."""
+        if not super().available or self.coordinator.data is None:
+            return False
+        return (
+            self.coordinator.breathing_current
+            and self.coordinator.data.breathing.session_state == "running"
         )
 
 
@@ -111,15 +140,24 @@ class NanitSoundLightEntity(CoordinatorEntity[NanitSoundLightCoordinator]):
         # via_device_id must name a registered device, or HA refuses the
         # entity. async_setup_entry registers every camera device before the
         # platforms run, so the lookup only misses if the camera is gone.
-        if self.hass is not None:
-            camera_device = async_get_device(
-                dr.async_get(self.hass),
-                (DOMAIN, camera_uid),
-                self.coordinator.config_entry.entry_id,
-            )
-            if camera_device is not None:
-                info["via_device_id"] = camera_device.id
-        return info
+        if self.hass is None:
+            return info
+        camera_device = async_get_device(
+            dr.async_get(self.hass),
+            (DOMAIN, camera_uid),
+            self.coordinator.config_entry.entry_id,
+        )
+        if camera_device is None:
+            return info
+        # DeviceInfo is a dataclass from HA 2026.11 on, and writing to it like
+        # a dict is deprecated, so the link is passed when it is built.
+        return DeviceInfo(
+            identifiers={(DOMAIN, speaker_uid)},
+            name=name,
+            manufacturer="Nanit",
+            model="Sound & Light Machine",
+            via_device_id=camera_device.id,
+        )
 
     @property
     def available(self) -> bool:

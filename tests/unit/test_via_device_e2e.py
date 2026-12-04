@@ -16,7 +16,6 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from aionanit.exceptions import NanitConnectionError
 from aionanit.models import (
@@ -30,8 +29,10 @@ from aionanit.models import (
 )
 from custom_components.nanit.aionanit_sl.models import SoundLightFullState
 from custom_components.nanit.const import DOMAIN
+from custom_components.nanit.device_links import HAS_DEVICE_ID_LINKS, async_get_device
 
 from .conftest import MOCK_EMAIL, mock_entry_data_v2
+from .harness import MockConfigEntry
 
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
@@ -78,6 +79,7 @@ def _side_coordinator(args: tuple, *, data: object) -> MagicMock:
     baby = next(a for a in args if isinstance(a, Baby))
     return MagicMock(
         async_config_entry_first_refresh=AsyncMock(),
+        async_refresh=AsyncMock(),
         data=data,
         baby=baby,
         last_update_success=True,
@@ -122,8 +124,8 @@ def _entry(hass: HomeAssistant) -> MockConfigEntry:
 
 def _devices(hass: HomeAssistant, entry: MockConfigEntry):
     dev_reg = dr.async_get(hass)
-    cam = dev_reg.async_get_device_by_identifier((DOMAIN, "cam_4"), entry.entry_id)
-    spk = dev_reg.async_get_device_by_identifier((DOMAIN, "spk_4"), entry.entry_id)
+    cam = async_get_device(dev_reg, (DOMAIN, "cam_4"), entry.entry_id)
+    spk = async_get_device(dev_reg, (DOMAIN, "spk_4"), entry.entry_id)
     return cam, spk
 
 
@@ -131,13 +133,52 @@ def _speaker_entities(hass: HomeAssistant, entry: MockConfigEntry, device_id: st
     return er.async_entries_for_device(er.async_get(hass), device_id)
 
 
+def _log_text(caplog: pytest.LogCaptureFixture) -> str:
+    """Return the captured log without asyncio's warnings.
+
+    asyncio's slow callback warning names the running task, and with it this
+    file, test_via_device_e2e.py, so a slow run would match "via_device".
+    asyncio errors, such as a task exception that was never retrieved, stay.
+    """
+    fmt = logging.Formatter()
+    return "\n".join(
+        fmt.format(r) for r in caplog.records if r.name != "asyncio" or r.levelno >= logging.ERROR
+    )
+
+
 def _assert_clean_log(caplog: pytest.LogCaptureFixture) -> None:
-    text = caplog.text
+    text = _log_text(caplog)
     assert DEPRECATION not in text, text
     assert "DeviceInfoError" not in text, text
     assert "via_device" not in text, text
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert not errors, [r.getMessage() for r in errors]
+
+
+def test_clean_log_ignores_asyncio_slow_callback_naming_this_file(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING)
+    logging.getLogger("asyncio").warning(
+        "Executing <Task coro=<test_x() running at %s:1>> took 0.150 seconds", __file__
+    )
+    _assert_clean_log(caplog)
+
+    logging.getLogger("homeassistant.helpers.device_registry").warning("bad via_device")
+    with pytest.raises(AssertionError):
+        _assert_clean_log(caplog)
+
+
+def test_log_text_keeps_asyncio_errors(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.WARNING)
+    try:
+        raise RuntimeError("DeviceInfoError: bad via_device")
+    except RuntimeError:
+        logging.getLogger("asyncio").exception("Task exception was never retrieved")
+
+    assert "DeviceInfoError" in _log_text(caplog)
+    with pytest.raises(AssertionError):
+        _assert_clean_log(caplog)
 
 
 async def test_camera_and_speaker_link_by_device_id(
@@ -194,14 +235,16 @@ async def test_camera_failure_speaker_loads_unlinked(
     for ent in ents:
         state = hass.states.get(ent.entity_id)
         assert state is not None, ent.entity_id
-    assert DEPRECATION not in caplog.text
-    assert "DeviceInfoError" not in caplog.text
-    assert "via_device" not in caplog.text
+    text = _log_text(caplog)
+    assert DEPRECATION not in text
+    assert "DeviceInfoError" not in text
+    assert "via_device" not in text
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
 
 
+@pytest.mark.skipif(not HAS_DEVICE_ID_LINKS, reason="the upgrade to device id links, HA 2026.8+")
 @pytest.mark.parametrize("old_link", ["linked", "dangling_none"])
 async def test_upgrade_from_via_device_identifier_form(
     hass: HomeAssistant, nanit_env, caplog: pytest.LogCaptureFixture, old_link: str

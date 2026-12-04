@@ -49,6 +49,16 @@ enum RequestType {
   // 48 is PUT_SETUP_NETWORK_AP in the Nanit app (Wi-Fi setup). Never send it.
   PUT_REBOOT = 49;
   PUT_WEBRTC_SERVICE_MESSAGE = 50;
+  // 51..57 from eyalmichon/nanit-bridge's proto (taken from the Nanit app).
+  // Listed so a frame of these types decodes with its own type instead of
+  // the default. Nothing here sends them.
+  GET_SAFE_ZONE_ROI = 51;
+  PUT_SAFE_ZONE_ROI = 52;
+  GET_PHOTO_URI = 53;
+  PUT_HTTP_REQUEST = 54;
+  PUT_ERROR = 55;
+  PUT_STREAM_CONTROLS = 56;
+  PUT_CSR = 57;
 }
 
 enum SensorType {
@@ -58,6 +68,7 @@ enum SensorType {
   HUMIDITY = 3;
   LIGHT = 4;
   NIGHT = 5;
+  CRY = 7;  // From eyalmichon/nanit-bridge's proto (taken from the Nanit app).
 }
 
 message SensorData {
@@ -287,6 +298,60 @@ message WebRtc {
   }
 }
 
+// Breathing Motion Monitoring ("STING", Nanit Breathing Wear) status. The
+// camera pushes it as PUT_STING_STATUS every 4-5 s while a session runs and
+// answers GET_STING_STATUS with it (Response field 21). Field numbers are
+// the ones on which AlexAbraham1/ha-nanit (decoded from live frames,
+// breaths_per_minute checked against the app) and eyalmichon/nanit-bridge
+// (from the app) agree. The State names come from eyalmichon's proto; a live
+// frame from a running session carries state 2.
+message StingStatus {
+  enum State {
+    OFF = 0;
+    INITING = 1;
+    RUNNING = 2;
+    PAUSED = 3;
+    RESUMING = 4;
+    INIT_FAILED = 5;
+    COMPLETED = 6;
+    ABORTED = 7;
+    STALE = 8;
+    COMPLETED_AFTER_INIT_FAILED = 9;
+    COMPLETED_AFTER_BABY_NOT_IN_BED = 10;
+  }
+
+  enum Breathing {
+    LACK_TEXTURE = 0;
+    NORMAL = 1;
+    WIGGLING = 2;
+    NO_PATTERN = 3;
+    NO_BREATHING = 4;
+    LOW_BPM = 5;
+    HIGH_BPM = 6;
+    INIT = 7;
+    PATTERN_FOUND = 8;
+    BABY_NOT_IN_BED = 9;
+  }
+
+  // The app's alert level. RED is the breathing alert.
+  enum Mode {
+    GREEN = 0;
+    YELLOW = 1;
+    RED = 2;
+  }
+
+  optional State state = 1;
+  optional Breathing breathing = 2;
+  optional bool streaming_on = 3;
+  // The camera's link to Nanit's breathing server, not an alert.
+  optional bool server_connected = 4;
+  optional uint64 timestamp = 8;
+  optional string event_id = 9;
+  optional int32 breaths_per_minute = 10;
+  optional Mode mode = 11;
+  optional uint64 event_timestamp = 14;
+}
+
 message Request {
   required int32 id = 1;
   required RequestType type = 2;
@@ -302,6 +367,7 @@ message Request {
   optional Playback playback = 16;
   optional GetControl get_control = 17;
   optional GetLogs get_logs = 18;
+  optional StingStatus sting_status = 23;
   optional Reboot reboot = 35;
   optional WebRtc webrtc = 36;
 }
@@ -318,6 +384,7 @@ message Response {
   optional Playback playback = 11;
   repeated Soundtrack soundtracks = 12;
   optional Control control = 13;
+  optional StingStatus sting_status = 21;
   optional WebRtc webrtc = 29;
 }
 

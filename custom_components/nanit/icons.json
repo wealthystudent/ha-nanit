@@ -1,14 +1,11 @@
 {
   "entity": {
     "sensor": {
-      "temperature": {
-        "default": "mdi:thermometer"
+      "breathing_rate": {
+        "default": "mdi:lungs"
       },
-      "humidity": {
-        "default": "mdi:water-percent"
-      },
-      "light": {
-        "default": "mdi:brightness-6"
+      "breathing": {
+        "default": "mdi:lungs"
       },
       "sl_firmware": {
         "default": "mdi:chip"
@@ -69,6 +66,12 @@
       "sound": {
         "default": "mdi:ear-hearing"
       },
+      "breathing_alert": {
+        "default": "mdi:lungs",
+        "state": {
+          "on": "mdi:alert"
+        }
+      },
       "connectivity": {
         "default": "mdi:wifi"
       },
@@ -77,6 +80,22 @@
         "state": {
           "on": "mdi:power-plug",
           "off": "mdi:power-plug-off"
+        }
+      }
+    },
+    "event": {
+      "notification": {
+        "default": "mdi:bell-ring-outline",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "motion": "mdi:motion-sensor",
+              "sound": "mdi:ear-hearing",
+              "temperature": "mdi:thermometer-alert",
+              "humidity": "mdi:water-alert",
+              "other": "mdi:bell-outline"
+            }
+          }
         }
       }
     },
@@ -90,6 +109,12 @@
       },
       "sl_clock_display": {
         "default": "mdi:clock-outline"
+      },
+      "sound_machine_switch": {
+        "default": "mdi:power"
+      },
+      "sl_sound_switch": {
+        "default": "mdi:music-note"
       }
     },
     "light": {
@@ -104,6 +129,14 @@
     "number": {
       "sl_clock_brightness": {
         "default": "mdi:brightness-6"
+      },
+      "sound_machine_volume": {
+        "default": "mdi:volume-high"
+      }
+    },
+    "select": {
+      "sound_machine_sound": {
+        "default": "mdi:playlist-music"
       }
     },
     "camera": {
@@ -118,6 +151,11 @@
       "care_log_baby": {
         "default": "mdi:calendar-heart"
       }
+    }
+  },
+  "services": {
+    "reset_stream": {
+      "service": "mdi:refresh"
     }
   }
 }

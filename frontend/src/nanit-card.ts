@@ -1,5 +1,5 @@
-import { LitElement, html, nothing, type TemplateResult } from "lit";
-import { customElement, property, state } from "lit/decorators.js";
+import { LitElement, html, nothing, type PropertyValues, type TemplateResult } from "lit";
+import { property, state } from "lit/decorators.js";
 import { keyed } from "lit/directives/keyed.js";
 import type { HomeAssistant, NanitCardConfig, NanitEntities } from "./types";
 import { resolveEntities, isEntityAvailable, getDeviceName } from "./utils";
@@ -19,6 +19,10 @@ const STREAM_PROGRESS_EPSILON = 0.05;
 // loop forever. Wait longer, and never fire two backend resets close together.
 const STREAM_BACKEND_RESET_FALLBACK_MS = 20000;
 const STREAM_BACKEND_RESET_MIN_SPACING_MS = 45000;
+// The backend stream is shared by every viewer, so each reset doubles the
+// spacing to the next, up to this, until the stream plays again for a while.
+// One viewer with a bad network then can't keep restarting it for the others.
+const STREAM_BACKEND_RESET_MAX_SPACING_MS = 900000;
 // After the app/page resumes, the previous WebRTC session is usually dead.
 // Give the existing player a short window to prove it is alive, then reload
 // immediately instead of waiting out the full stall/startup budgets.
@@ -39,7 +43,6 @@ const STREAM_LOADED_FAILOPEN_MS = 3500;
 // this shows the player as before.
 const STREAM_LOCAL_START_HOLD_MS = 20000;
 
-@customElement("nanit-card")
 export class NanitCard extends LitElement {
   @property({ attribute: false }) hass!: HomeAssistant;
   @state() private _config!: NanitCardConfig;
@@ -65,6 +68,8 @@ export class NanitCard extends LitElement {
   private _backendRecoveryFallback: number | undefined;
   private _backendRecoveryInFlight = false;
   private _lastBackendResetAt = 0;
+  // Backend resets since the stream last played for a while.
+  private _backendResetStreak = 0;
   // The current mount decoded a frame (fail-open alone doesn't count).
   private _sawFrame = false;
   // The camera entity's stream_route on the last tick.
@@ -72,6 +77,12 @@ export class NanitCard extends LitElement {
   // When the local-start hold began (0: not running). Reset by a route
   // change, a picture, or the camera turning off.
   private _localHoldStartedAt = 0;
+  // False while the stream area is scrolled out of view.
+  private _inView = true;
+  private _viewObserver?: IntersectionObserver;
+  private _viewTarget?: Element;
+  // The button-role element Space went down on, clicked on its keyup.
+  private _spaceDownOn?: EventTarget | null;
 
   static styles = cardStyles;
 
@@ -131,22 +142,79 @@ export class NanitCard extends LitElement {
     this.hass.callService(domain, service, { entity_id: entityId });
   }
 
+  // A div with the button role acts as a native button: Enter clicks on
+  // keydown, Space on keyup after a keydown on the same element.
+  private _onButtonKey(ev: KeyboardEvent, action: () => void): void {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+    ev.preventDefault();
+    if (ev.repeat) return;
+    if (ev.key === "Enter") {
+      if (ev.type === "keydown") action();
+    } else if (ev.type === "keydown") {
+      this._spaceDownOn = ev.currentTarget;
+    } else if (this._spaceDownOn === ev.currentTarget) {
+      this._spaceDownOn = undefined;
+      action();
+    }
+  }
+
+  private _onCardKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== "Escape" || !this._showNetwork) return;
+    // Inside a dialog (the card editor preview) Escape would close it too:
+    // a modal <dialog> closes on any Escape that isn't default-prevented.
+    ev.preventDefault();
+    ev.stopPropagation();
+    this._showNetwork = false;
+    this.renderRoot.querySelector<HTMLElement>(".wifi-btn")?.focus();
+  };
+
+  // Tabbing out of the network popup closes it, as a click outside does.
+  private _onNetworkFocusOut = (ev: FocusEvent): void => {
+    const next = ev.relatedTarget as Node | null;
+    if (next && !(ev.currentTarget as HTMLElement).contains(next)) this._showNetwork = false;
+  };
+
   connectedCallback(): void {
     super.connectedCallback();
     document.addEventListener("visibilitychange", this._recoverStreamOnResume);
     window.addEventListener("pageshow", this._recoverStreamOnResume);
+    // A card attached again restarts its watchdog in updated(), and
+    // shouldUpdate() may skip the next hass.
+    if (this.hasUpdated) this.requestUpdate();
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
     document.removeEventListener("visibilitychange", this._recoverStreamOnResume);
     window.removeEventListener("pageshow", this._recoverStreamOnResume);
+    this._viewObserver?.disconnect();
+    this._viewObserver = undefined;
+    this._viewTarget = undefined;
+    this._inView = true;
     this._clearStreamWatchdog();
     this._clearBackendRecoveryFallback();
   }
 
+  // Only the hass changes that touch this card's entities re-render it.
+  protected shouldUpdate(changedProps: PropertyValues): boolean {
+    if (!changedProps.has("hass") || changedProps.size > 1) return true;
+    const oldHass = changedProps.get("hass") as HomeAssistant | undefined;
+    if (!oldHass || !this._config || oldHass.entities !== this.hass.entities) return true;
+    const entityIds = [
+      ...Object.values(this._entities()),
+      this._config.temperature_entity_id,
+      this._config.humidity_entity_id,
+    ];
+    return entityIds.some((eid) => eid && oldHass.states[eid] !== this.hass.states[eid]);
+  }
+
   protected updated(changedProps: Map<string, unknown>): void {
     super.updated(changedProps);
+    if (changedProps.has("_showNetwork") && this._showNetwork) {
+      this.renderRoot.querySelector<HTMLElement>(".network-popup")?.focus({ preventScroll: true });
+    }
+    this._observeStreamView();
     const streamEl = this.renderRoot.querySelector("ha-camera-stream");
     if (streamEl) {
       // A new <ha-camera-stream> mounted (first render or a reload) — restart the
@@ -212,10 +280,44 @@ export class NanitCard extends LitElement {
       : base;
   }
 
+  // A hidden page or a card out of view may have its player paused by the
+  // browser, which is not a stall.
+  private _isOutOfView(): boolean {
+    return document.hidden || !this._inView;
+  }
+
+  // The stream area is a new element each time the camera turns on.
+  private _observeStreamView(): void {
+    const target = this.renderRoot.querySelector(".stream-wrap") ?? undefined;
+    if (target === this._viewTarget || typeof IntersectionObserver === "undefined") return;
+    this._viewObserver ??= new IntersectionObserver(this._onViewChange);
+    if (this._viewTarget) this._viewObserver.unobserve(this._viewTarget);
+    this._viewTarget = target;
+    this._inView = true;
+    if (target) this._viewObserver.observe(target);
+  }
+
+  private _onViewChange = (entries: IntersectionObserverEntry[]): void => {
+    const entry = entries.filter((e) => e.target === this._viewTarget).pop();
+    if (!entry) return;
+    const wasInView = this._inView;
+    this._inView = entry.isIntersecting;
+    // Back in view: a player the browser paused gets play() and the fast
+    // probe, as on a return to the tab.
+    if (this._inView && !wasInView) this._recoverStreamOnResume();
+  };
+
   private _checkStreamLiveness(): void {
     const streamEl = this.renderRoot.querySelector("ha-camera-stream");
     if (!streamEl) return;
 
+    // Remounting or resetting a stream nobody here watches would only churn
+    // it for other viewers. Checks start again from zero once it is back.
+    if (this._isOutOfView()) {
+      this._stallStrikes = 0;
+      this._startupStrikes = 0;
+      return;
+    }
 
     const hasVisualStream = this._hasVisualStreamElement(streamEl);
     const video = this._findStreamVideo(streamEl);
@@ -244,7 +346,10 @@ export class NanitCard extends LitElement {
     }
     if ((fellBack && !this._sawFrame) || movedLocal) {
       // Skips the reload backoff: this remount is caused by the route change,
-      // not by a stall, and route changes are spaced by the cooldown.
+      // not by a stall, and route changes are spaced by the cooldown. A reset
+      // still pending from a stall on the old route would hit the new stream
+      // while it warms up.
+      this._clearBackendRecoveryFallback();
       this._cooldownUntil = 0;
       this._reloadStream(false);
       return;
@@ -314,6 +419,7 @@ export class NanitCard extends LitElement {
         this._reloadCount = 0;
         this._cooldownUntil = 0;
         this._reloadWindowStart = 0;
+        this._backendResetStreak = 0;
       }
       return;
     }
@@ -338,6 +444,7 @@ export class NanitCard extends LitElement {
     if (!entities.camera) return Promise.resolve();
     return this.hass.callService("nanit", "reset_stream", {
       entity_id: entities.camera,
+      skip_if_recent: true,
     });
   }
 
@@ -348,13 +455,24 @@ export class NanitCard extends LitElement {
     }
   }
 
+  // 45 s before the second reset, then twice as long before each next one.
+  private _backendResetSpacing(): number {
+    const doublings = Math.max(0, this._backendResetStreak - 1);
+    return Math.min(
+      STREAM_BACKEND_RESET_MIN_SPACING_MS * 2 ** doublings,
+      STREAM_BACKEND_RESET_MAX_SPACING_MS,
+    );
+  }
+
   private _scheduleBackendRecoveryFallback(): void {
-    this._clearBackendRecoveryFallback();
+    // Recoveries come faster than the fallback, so a pending one is kept
+    // rather than pushed back, or it would never fire.
+    if (this._backendRecoveryFallback !== undefined) return;
     this._backendRecoveryFallback = window.setTimeout(() => {
       this._backendRecoveryFallback = undefined;
-      if (this._streamHealthy || this._backendRecoveryInFlight) return;
+      if (this._streamHealthy || this._backendRecoveryInFlight || this._isOutOfView()) return;
       const now = Date.now();
-      if (now - this._lastBackendResetAt < STREAM_BACKEND_RESET_MIN_SPACING_MS) {
+      if (now - this._lastBackendResetAt < this._backendResetSpacing()) {
         // The backend was reset moments ago — its replacement stream may
         // still be warming up. Restart only the viewer; another backend
         // reset here would destroy the warmup and loop forever.
@@ -362,12 +480,18 @@ export class NanitCard extends LitElement {
         return;
       }
       this._lastBackendResetAt = now;
+      this._backendResetStreak += 1;
       this._backendRecoveryInFlight = true;
       void this._requestBackendStreamReset()
         .catch(() => undefined)
         .finally(() => {
           this._backendRecoveryInFlight = false;
-          this._reloadStream();
+          // The old player's stream is gone now, so remount even during the
+          // reload backoff, and keep the backoff for the stalls after it.
+          const cooldownUntil = this._cooldownUntil;
+          this._cooldownUntil = 0;
+          this._reloadStream(false);
+          this._cooldownUntil = cooldownUntil;
         });
     }, STREAM_BACKEND_RESET_FALLBACK_MS);
   }
@@ -386,7 +510,7 @@ export class NanitCard extends LitElement {
   }
 
   private _recoverStreamOnResume = (): void => {
-    if (document.hidden) return;
+    if (this._isOutOfView()) return;
     const entities = this._entities();
     if (!this._isCameraOn(entities)) return;
     const streamEl = this.renderRoot.querySelector("ha-camera-stream");
@@ -417,6 +541,7 @@ export class NanitCard extends LitElement {
     // Backing off after hitting the cap — don't remount.
     if (now < this._cooldownUntil) {
       this._stallStrikes = 0;
+      this._startupStrikes = 0;
       return;
     }
     // Start a fresh window once the previous one has fully elapsed.
@@ -482,7 +607,7 @@ export class NanitCard extends LitElement {
       : "Nanit";
 
     return html`
-      <ha-card>
+      <ha-card @keydown=${this._onCardKeyDown}>
         ${this._renderHeader(deviceName, entities, cameraOn)}
         <div class="card-content ${cameraOn ? "" : "collapsed"}">
           ${cameraOn ? this._renderStream(entities) : nothing}
@@ -525,6 +650,9 @@ export class NanitCard extends LitElement {
             ? html`
                 <button
                   class="wifi-btn"
+                  aria-label="Network"
+                  aria-haspopup="dialog"
+                  aria-expanded=${this._showNetwork ? "true" : "false"}
                   @click=${() => { this._showNetwork = !this._showNetwork; }}
                 >
                   <ha-icon icon="mdi:wifi"></ha-icon>
@@ -535,6 +663,8 @@ export class NanitCard extends LitElement {
             ? html`
                 <button
                   class="power-btn ${cameraOn ? "" : "off"}"
+                  aria-label="Camera power"
+                  aria-pressed=${cameraOn ? "true" : "false"}
                   @click=${() => this._toggleService("switch", "toggle", entities.power!)}
                 >
                   <ha-icon icon="mdi:power"></ha-icon>
@@ -567,7 +697,13 @@ export class NanitCard extends LitElement {
 
     return html`
       <div class="network-backdrop" @click=${() => { this._showNetwork = false; }}></div>
-      <div class="network-popup">
+      <div
+        class="network-popup"
+        role="dialog"
+        aria-label="Network"
+        tabindex="-1"
+        @focusout=${this._onNetworkFocusOut}
+      >
         <div class="network-header">
           <ha-icon icon="mdi:wifi"></ha-icon>
           <span>Network</span>
@@ -613,6 +749,7 @@ export class NanitCard extends LitElement {
     const cameraState = entities.camera
       ? this.hass.states[entities.camera]
       : undefined;
+    const openCamera = () => entities.camera && this._fireMoreInfo(entities.camera);
 
     return html`
       <div class="stream-wrap">
@@ -620,7 +757,12 @@ export class NanitCard extends LitElement {
           ? html`
               <div
                 class="stream-click"
-                @click=${() => entities.camera && this._fireMoreInfo(entities.camera)}
+                role="button"
+                tabindex="0"
+                aria-label="Camera details"
+                @click=${openCamera}
+                @keydown=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
+                @keyup=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
               >
                 ${keyed(`${entities.camera}-${this._streamEpoch}`, html`
                   <ha-camera-stream
@@ -642,7 +784,12 @@ export class NanitCard extends LitElement {
           : html`
               <div
                 class="stream-placeholder"
-                @click=${() => entities.camera && this._fireMoreInfo(entities.camera)}
+                role="button"
+                tabindex="0"
+                aria-label="Camera details"
+                @click=${openCamera}
+                @keydown=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
+                @keyup=${(ev: KeyboardEvent) => this._onButtonKey(ev, openCamera)}
               >
                 <ha-icon icon="mdi:camera-off"></ha-icon>
               </div>
@@ -665,12 +812,13 @@ export class NanitCard extends LitElement {
       const unit = isNaN(val)
         ? ""
         : ((this.hass.states[temperatureEntity!].attributes.unit_of_measurement as string) ?? "");
-      pills.push(html`
-        <div class="pill pill-temp" @click=${() => this._fireMoreInfo(temperatureEntity!)}>
-          <ha-icon icon="mdi:thermometer"></ha-icon>
-          <span>${display}${unit}</span>
-        </div>
-      `);
+      pills.push(this._renderPill(
+        "pill-temp",
+        `Temperature ${isNaN(val) ? "unknown" : `${display}${unit}`}`,
+        temperatureEntity!,
+        "mdi:thermometer",
+        `${display}${unit}`,
+      ));
     }
 
     if (isEntityAvailable(this.hass, humidityEntity)) {
@@ -679,16 +827,42 @@ export class NanitCard extends LitElement {
       const unit = isNaN(val)
         ? ""
         : ((this.hass.states[humidityEntity!].attributes.unit_of_measurement as string) ?? "%");
-      pills.push(html`
-        <div class="pill pill-humid" @click=${() => this._fireMoreInfo(humidityEntity!)}>
-          <ha-icon icon="mdi:water-percent"></ha-icon>
-          <span>${display}${unit}</span>
-        </div>
-      `);
+      pills.push(this._renderPill(
+        "pill-humid",
+        `Humidity ${isNaN(val) ? "unknown" : `${display}${unit}`}`,
+        humidityEntity!,
+        "mdi:water-percent",
+        `${display}${unit}`,
+      ));
     }
 
     if (pills.length === 0) return html``;
     return html`<div class="overlay-top">${pills}</div>`;
+  }
+
+  // A pill opens its entity's more-info dialog, by mouse or keyboard.
+  private _renderPill(
+    classes: string,
+    label: string,
+    entityId: string,
+    icon: string,
+    text: string,
+  ): TemplateResult {
+    const open = () => this._fireMoreInfo(entityId);
+    return html`
+      <div
+        class="pill ${classes}"
+        role="button"
+        tabindex="0"
+        aria-label=${label}
+        @click=${open}
+        @keydown=${(ev: KeyboardEvent) => this._onButtonKey(ev, open)}
+        @keyup=${(ev: KeyboardEvent) => this._onButtonKey(ev, open)}
+      >
+        <ha-icon icon=${icon}></ha-icon>
+        <span>${text}</span>
+      </div>
+    `;
   }
 
   private _renderDetectionOverlays(entities: NanitEntities): TemplateResult {
@@ -702,26 +876,22 @@ export class NanitCard extends LitElement {
     return html`
       <div class="overlay-bottom">
         ${hasMotion
-          ? html`
-              <div
-                class="pill ${motionOn ? "active motion-active" : ""}"
-                @click=${() => this._fireMoreInfo(entities.motion!)}
-              >
-                <ha-icon icon="mdi:motion-sensor"></ha-icon>
-                <span>${motionOn ? "Motion" : "Clear"}</span>
-              </div>
-            `
+          ? this._renderPill(
+              motionOn ? "active motion-active" : "",
+              motionOn ? "Motion detected" : "Motion clear",
+              entities.motion!,
+              "mdi:motion-sensor",
+              motionOn ? "Motion" : "Clear",
+            )
           : html`<div></div>`}
         ${hasSound
-          ? html`
-              <div
-                class="pill ${soundOn ? "active sound-active" : ""}"
-                @click=${() => this._fireMoreInfo(entities.sound!)}
-              >
-                <ha-icon icon="mdi:ear-hearing"></ha-icon>
-                <span>${soundOn ? "Sound" : "Quiet"}</span>
-              </div>
-            `
+          ? this._renderPill(
+              soundOn ? "active sound-active" : "",
+              soundOn ? "Sound detected" : "Sound quiet",
+              entities.sound!,
+              "mdi:ear-hearing",
+              soundOn ? "Sound" : "Quiet",
+            )
           : nothing}
       </div>
     `;
@@ -742,6 +912,14 @@ export class NanitCard extends LitElement {
     `;
   }
 
+  // Dragging moves the fill and the value read out with the thumb.
+  private _onSliderInput = (ev: Event): void => {
+    const input = ev.target as HTMLInputElement;
+    const slider = input.closest(".nanit-slider") as HTMLElement | null;
+    if (slider) slider.style.setProperty("--slider-pct", `${input.value}%`);
+    input.setAttribute("aria-valuetext", `${input.value}%`);
+  };
+
   private _renderNightLight(entityId: string): TemplateResult {
     const state = this.hass.states[entityId];
     const isOn = state?.state === "on";
@@ -754,6 +932,8 @@ export class NanitCard extends LitElement {
         <div class="control-row">
           <button
             class="icon-btn ${isOn ? "active" : ""}"
+            aria-label="Night light"
+            aria-pressed=${isOn ? "true" : "false"}
             @click=${() => this._toggleService("light", "toggle", entityId)}
           >
             <ha-icon icon="mdi:lightbulb${isOn ? "" : "-outline"}"></ha-icon>
@@ -764,11 +944,10 @@ export class NanitCard extends LitElement {
                 type="range"
                 min="0"
                 max="100"
+                aria-label="Night light brightness"
+                aria-valuetext="${brightnessPercent}%"
                 .value=${String(brightnessPercent)}
-                @input=${(ev: Event) => {
-                  const slider = (ev.target as HTMLInputElement).closest(".nanit-slider") as HTMLElement;
-                  if (slider) slider.style.setProperty("--slider-pct", `${(ev.target as HTMLInputElement).value}%`);
-                }}
+                @input=${this._onSliderInput}
                 @change=${(ev: Event) => {
                   const val = Number((ev.target as HTMLInputElement).value);
                   if (val === 0) {
@@ -810,6 +989,7 @@ export class NanitCard extends LitElement {
                       <button
                         class="source-icon ${source === currentSource ? "active" : ""}"
                         title=${this._formatSourceName(source)}
+                        aria-pressed=${source === currentSource ? "true" : "false"}
                         @click=${() =>
                           this.hass.callService("media_player", "select_source", {
                             entity_id: entityId,
@@ -827,6 +1007,8 @@ export class NanitCard extends LitElement {
         <div class="control-row">
           <button
             class="icon-btn ${isPlaying ? "active" : ""}"
+            aria-label="Sound machine"
+            aria-pressed=${isPlaying ? "true" : "false"}
             @click=${() =>
               this._toggleService(
                 "media_player",
@@ -845,11 +1027,10 @@ export class NanitCard extends LitElement {
                 type="range"
                 min="0"
                 max="100"
+                aria-label="Sound machine volume"
+                aria-valuetext="${volumePercent}%"
                 .value=${String(volumePercent)}
-                @input=${(ev: Event) => {
-                  const slider = (ev.target as HTMLInputElement).closest(".nanit-slider") as HTMLElement;
-                  if (slider) slider.style.setProperty("--slider-pct", `${(ev.target as HTMLInputElement).value}%`);
-                }}
+                @input=${this._onSliderInput}
                 @change=${(ev: Event) => {
                   const val = Number((ev.target as HTMLInputElement).value);
                   this.hass.callService("media_player", "volume_set", {
@@ -901,10 +1082,19 @@ declare global {
   }
 }
 
+// Another copy of the bundle (an old resource URL) may have loaded already.
+if (customElements.get("nanit-card")) {
+  console.info("nanit-card: another copy of the card loaded first, check the dashboard resources");
+} else {
+  customElements.define("nanit-card", NanitCard);
+}
+
 window.customCards = window.customCards || [];
-window.customCards.push({
-  type: "nanit-card",
-  name: "Nanit Camera",
-  description: "Camera stream with controls for Nanit baby cameras",
-  preview: true,
-});
+if (!window.customCards.some((card) => card.type === "nanit-card")) {
+  window.customCards.push({
+    type: "nanit-card",
+    name: "Nanit Camera",
+    description: "Camera stream with controls for Nanit baby cameras",
+    preview: true,
+  });
+}

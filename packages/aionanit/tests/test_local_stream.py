@@ -1054,7 +1054,9 @@ class TestServerLimits:
 def _demux(url: str, packets: int) -> tuple[list[str], list[tuple[str, int]]]:
     import av
 
-    container = av.open(url, timeout=10)
+    # The test SPS has no picture size, so FFmpeg's default probing never finishes
+    # and runs into the open timeout. Probe from the first packet instead.
+    container = av.open(url, options={"probesize": "32", "analyzeduration": "1"}, timeout=5)
     try:
         codecs = sorted(stream.codec_context.name for stream in container.streams)
         seen: list[tuple[str, int]] = []
@@ -1079,27 +1081,37 @@ class TestRealDemuxer:
             loop = asyncio.get_running_loop()
             url = server.flv_url("cam1")
 
+            done = asyncio.Event()
+
             async def feed() -> None:
-                # Keep media flowing so both readers get packets.
+                # Keep media flowing until both readers are done, like a live camera.
                 while not publishers:
+                    if done.is_set():
+                        return  # a reader failed before the camera was asked to start
                     await asyncio.sleep(0.01)
+                assert await ch.wait_for_publish(5)
                 pub = publishers[0]
-                for i in range(1, 40):
+                i = 0
+                while not done.is_set():
+                    i += 1
                     pub.media(8, BASE_TS + 23 * i, AAC_FRAME)
                     if i % 4 == 0:
                         pub.media(9, BASE_TS + 100 * (i // 4), INTERFRAME)
                     await asyncio.sleep(0.02)
 
             feeder = asyncio.ensure_future(feed())
-            codecs, seen = await loop.run_in_executor(None, _demux, url, 6)
-            assert codecs == ["aac", "h264"]
-            video = [dts for kind, dts in seen if kind == "video"]
-            assert video == sorted(video)
-            # A second reader joins live, primed from the GOP cache.
-            codecs, seen = await loop.run_in_executor(None, _demux, url, 3)
-            assert codecs == ["aac", "h264"]
-            assert seen[0][0] == "video"
-            await feeder
+            try:
+                codecs, seen = await loop.run_in_executor(None, _demux, url, 6)
+                assert codecs == ["aac", "h264"]
+                video = [dts for kind, dts in seen if kind == "video"]
+                assert video == sorted(video)
+                # A second reader joins live, primed from the GOP cache.
+                codecs, seen = await loop.run_in_executor(None, _demux, url, 3)
+                assert codecs == ["aac", "h264"]
+                assert seen[0][0] == "video"
+            finally:
+                done.set()
+                await feeder
             assert len(publishers) == 1
         finally:
             await server.async_stop()
@@ -1365,6 +1377,16 @@ async def test_failing_publish_callback_keeps_the_connection() -> None:
         ("8.8.8.8", False),
         ("2001:4860:4860::8888", False),
         ("100.64.0.1", False),
+        # 6to4 and Teredo reach a host from the internet through public relays.
+        ("2002:808:808::1", False),
+        ("2001:0:4136:e378:8000:63bf:3fff:fdd2", False),
+        ("::", False),
+        ("0.0.0.0", False),
+        ("2001:db8::1", False),
+        ("192.0.2.1", False),
+        ("172.32.0.1", False),
+        ("fe80::1", True),
+        ("127.0.0.2", True),
         ("not-an-address", False),
         ("", False),
         (None, False),

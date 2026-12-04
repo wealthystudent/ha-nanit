@@ -22,13 +22,25 @@
 
 - Home Assistant **2025.12** or newer
 - A Nanit account with email/password
-- [HACS](https://hacs.xyz/) (recommended)
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
 
-### HACS (recommended)
+Nanit isn't in the Marketplace catalog yet, so you add it as a custom repository. The button below does that for you: it opens Nanit in the Marketplace on Home Assistant 2026.11 and later, and in HACS before that. Or follow the steps for your version.
 
-1. Open **HACS → Integrations → ⋮ → Custom repositories**.
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=wealthystudent&repository=ha-nanit&category=integration)
+
+### Marketplace (Home Assistant 2026.11 and later)
+
+1. Go to **Settings → Marketplace** and select **Add from link** in the upper right corner.
+2. Enter `wealthystudent/ha-nanit` and select **Add**. The Marketplace asks you to connect GitHub first if you haven't yet.
+3. Open **Nanit** and select **Install**. The setup page opens when it's done, or a repair asks you to restart Home Assistant first.
+
+If you installed Nanit with HACS, the Marketplace takes it over when you update to 2026.11, so there's nothing to do.
+
+### HACS (Home Assistant 2026.10 and earlier)
+
+1. Open **HACS → ⋮ → Custom repositories**.
 2. Add `https://github.com/wealthystudent/ha-nanit` as **Integration**.
 3. Install **Nanit**, then restart Home Assistant.
 
@@ -40,33 +52,44 @@
 
 Use the release zip, not a copy of the repository: the source on `main` carries a placeholder version that release builds replace.
 
+<!-- ha-marketplace:exclude-end -->
+
 ## Setup
 
 1. Go to **Settings → Devices & Services → Add Integration → Nanit**.
 2. Enter your Nanit email and password.
-3. Enter the MFA code sent to your device (use the latest code — they expire quickly).
+3. If Nanit asks for a verification code, enter the one it sends you (use the latest one, since they expire quickly).
 4. Done — all devices on your account (cameras and Sound & Light Machines) are discovered automatically.
 
 A Sound & Light Machine that isn't paired to any baby in the Nanit app is picked up too, as its own device named after the machine. That includes one set up only in the **Nanit Sound + Light** app (the standard Nanit app no longer lets you pair a Sound & Light Machine), even on an account with no baby or camera. This is new, so please open an issue if one shows up but doesn't respond.
 
 If a machine still isn't found, add it by hand under **Settings → Devices & Services → Nanit → Configure → Add Sound & Light Machine by ID**. The ID is the part after `Nanit-` in the machine's network name (for example `L151ABC1234567`, shown in your router's client list), and the IP address is optional. To remove it again, delete its device on the device page. A machine you added by hand that is later found automatically stays one device.
 
+A camera, a baby or a Sound & Light Machine paired to a baby that you add to the Nanit account later shows up within about 5 minutes, without a reload. A machine paired to no baby shows up within about an hour, or at once if you reload. A baby that gets a camera later keeps its care log sensors and calendar apart from the camera until the next reload or restart, and a machine you pair to a baby later stays where it was until then too.
+
 ## What you get
 
 **Per camera:**
 - 📷 Live camera stream (RTMPS)
 - 🌡️ Temperature & humidity sensors
-- 👁️ Motion & sound detection
-- 💡 Night light switch
-- 🔌 Camera power switch
+- ☀️ Illuminance (light level) sensor, disabled by default
+- 👁️ Motion & sound detection, and a notification event for each new alert from Nanit (see [Notifications](#notifications))
+- 💡 Night light (a dimmable light)
+- 🔌 Camera power switch, which puts the camera to sleep and wakes it (`camera.turn_off` and `camera.turn_on` do the same)
+- 🎵 Sound machine: the camera's built-in white noise, with play/stop, track and volume
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
+- 📶 WiFi name, signal strength and frequency, and a connectivity sensor (diagnostic; connectivity is disabled by default)
+- 🫁 Breathing rate, breathing and breathing alert with Nanit Breathing Wear, read only and disabled by default (see [Breathing monitoring](#breathing-monitoring))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
+- ℹ️ Firmware and hardware version on the camera's device page
 
 **Sound & Light Machine** (works standalone or paired with a camera):
-- Power, sound, and light switches
-- Sound track selector, volume & brightness controls
+- Power and sound switches
+- A color light with brightness
+- Sound track selector and volume
 - Temperature & humidity sensors
-- Battery level & charging status
+- Battery level (in five steps, shown as 10, 25, 50, 75 or 90%) & charging status
+- Connectivity and connection mode, local or cloud (diagnostic)
 - Firmware version (diagnostic)
 - WiFi signal strength (diagnostic, disabled by default)
 - Clock display switch & clock brightness
@@ -74,6 +97,47 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 Some entities are disabled by default. Enable them in **Settings → Devices & Services → Nanit → Entities**.
 
 > Coming from [nanit-sound-light](https://github.com/com6056/nanit-sound-light)? That integration has merged into this one. Its [migration guide](https://github.com/com6056/nanit-sound-light/blob/main/MIGRATION.md) maps every entity id.
+
+## Notifications
+
+The Motion and Sound sensors and the Notification event come from the alerts Nanit sends the app for each baby, which the integration reads from the Nanit cloud every 30 seconds.
+
+- **Motion** and **Sound** turn on when Nanit sent a motion or sound alert in the last 5 minutes.
+- **Notification** (such as `event.nursery_notification`) fires once for each new alert. Its event type is `motion`, `sound`, `temperature` or `humidity`, or `other` for any other kind, with Nanit's own name for it in the `nanit_type` attribute (such as `BABY_STANDING`). It carries nothing else: no baby, camera or account details.
+
+Nanit only creates an alert of a kind that is switched on in the Nanit app's notification settings for that baby. With motion or sound alerts switched off there, the sensors stay off and the event doesn't fire for them.
+
+A few limits to know about:
+
+- Alerts arrive up to about 30 seconds late.
+- Alerts Nanit sent while Home Assistant was off, or before the first poll after a restart or reload, don't fire. So an alert never fires twice after a restart.
+- Several alerts of the same kind in one poll fire one event.
+- An alert that is more than 5 minutes old by Home Assistant's clock when it is first seen doesn't fire. The Motion and Sound sensors compare the same clocks, so a Home Assistant clock that is ahead by minutes hides both, and one that is behind keeps the sensors on longer.
+- Each poll reads Nanit's 20 newest alerts, so more than 20 within 30 seconds would drop some.
+- Only motion and sound alerts are confirmed with this integration so far. `temperature` and `humidity` are the names other Nanit projects use for those alerts. Others (standing, left the bed, alert zone, breathing, camera offline) are reported by other projects but not confirmed, so they fire as `other`. If one shows up for you, please open an issue with its `nanit_type`.
+
+To act on an alert, trigger on the event entity changing, but not on it going to or coming back from unavailable, and check the event type:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.nursery_notification
+    not_from: unavailable
+    not_to: unavailable
+conditions:
+  - condition: state
+    entity_id: event.nursery_notification
+    attribute: event_type
+    state: sound
+actions:
+  - action: light.turn_on
+    target:
+      entity_id: light.hallway
+```
+
+For a kind that fires as `other`, check `nanit_type` instead, with `attribute: nanit_type` and `state: BABY_STANDING`.
+
+On Home Assistant 2026.4 and later, the automation editor's **Event received** trigger does the same in one step: pick the Notification entity and the event types to act on.
 
 ## Care Logs
 
@@ -150,6 +214,24 @@ Privacy and control:
 - To delete them for good, in this order: turn the import off on every Nanit sign-in that sees the baby, restart Home Assistant, then in **Developer tools → Statistics** search for the baby's name, select the statistics and choose **Delete selected statistics**. The restart makes sure no write of the import is still on its way to the recorder.
 - With debug logging turned on for Home Assistant's recorder, the log shows each write in full: the statistic names with the baby's name, the ids, and every hour's numbers (never notes or caregiver names). Check such a log before you share it.
 
+## Breathing monitoring
+
+> **Not a medical device.** These entities copy what the camera reports during a Breathing Wear session. They are not a safety alarm and don't replace the Nanit app's alerts. Keep the Nanit app's breathing alerts on and rely on them. Home Assistant, your network or Nanit's cloud can fail or lag without warning, and the integration doesn't check that its readings match the app.
+
+With Nanit Breathing Wear on the baby and breathing monitoring started in the Nanit app, the camera reports a status every 4 to 5 seconds. Each camera gets three entities from it, disabled by default since they stay unavailable without the wear. Enable them in **Settings → Devices & Services → Nanit → Entities**.
+
+- **Breathing rate**: breaths per minute, as the app shows it. Unknown while the camera has no reading yet.
+- **Breathing**: what the camera sees, such as `normal`, `wiggling`, `no_breathing`, `low_bpm`, `high_bpm` or `baby_not_in_bed`.
+- **Breathing alert**: `Red alert` while the camera's alert level is red, the level the app treats as a breathing alert, and `No red alert` otherwise. Yellow counts as `No red alert`.
+
+Good to know:
+
+- They are only available while a session is running and its last status is under 20 seconds old. They go unavailable when the session ends or pauses, when the camera stops reporting, and when Home Assistant loses the camera. Unavailable means Home Assistant can't tell, not that all is well.
+- Home Assistant only reads. Start and stop sessions in the Nanit app. When Home Assistant connects or reconnects, it asks the camera once for a session that's already running.
+- The status format was decoded from the camera's messages by other projects ([AlexAbraham1/ha-nanit](https://github.com/AlexAbraham1/ha-nanit) and [eyalmichon/nanit-bridge](https://github.com/eyalmichon/nanit-bridge)). Only the breathing rate has been compared with the app, so the other values may not match what the app shows in every case.
+- Diagnostics leave the breathing reading out, and the breathing rate keeps no long-term statistics. Home Assistant's recorder still keeps its normal history (10 days by default); exclude the three entities in the recorder settings to keep none.
+- Not tested yet with a camera in this integration. Please open an issue if the values don't match the app. If the app ever shows yellow or red, note whether the three entities stayed available and, with **Enable debug logging** on from the integration's menu, the last `Breathing session state` line in the log: the entities only show values while the session state is `running`.
+
 ## Restarting the camera
 
 Each camera has a **Restart camera** button in its device's Configuration section. It sends the same restart as **Settings → camera → Advanced → Reboot camera** in the Nanit app. The camera goes offline while it restarts, and the app allows it about two minutes to come back.
@@ -164,12 +246,12 @@ Each camera has a **Restart camera** button in its device's Configuration sectio
 
 Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
 
-- You get the camera stream, temperature and humidity, motion and sound detection, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
+- You keep every sensor: the camera stream, temperature, humidity and light level, motion and sound detection, breathing monitoring, the notification event, the Sound & Light Machine's temperature, humidity and battery, the diagnostic sensors, the Care Logs sensors and calendar, and the care log statistics if they are switched on. (Viewing the stream still asks the camera to stream, as it always does.)
 - There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
 
-Turning it on removes the control entities, so **automations and scripts that use them stop working** while it's on. Turning it off brings them back with the same names and entity IDs, so those automations work again. **Turning it off also removes the Camera Power sensor, so automations that use it stop working**; switch them to the power switch. The dashboard card stays available and still shows "Camera Off" while the camera is asleep, but its controls do nothing in this mode. The setting applies to every device on the account.
+Turning it on removes the control entities, so **automations and scripts that use them stop working** while it's on. Turning it off brings them back with the same names and entity IDs, so those automations work again. **Turning it off also removes the Camera Power sensor, so automations that use it stop working**; switch them to the power switch. The dashboard card stays available and still shows "Camera Off" while the camera is asleep, and hides its power button, night light and sound machine controls in this mode. The setting applies to every device on the account.
 
 ## Stills from the live stream (optional)
 
@@ -185,7 +267,7 @@ How it works:
 
 What it costs:
 
-- The camera keeps streaming for about 20 minutes after each still. Something that keeps asking for a picture, like HomeKit or a dashboard that is always on screen, therefore keeps the camera streaming all the time.
+- After each still the camera keeps streaming for about 90 seconds when it streams locally (the default), or about 20 minutes when it streams through the Nanit cloud. Something that keeps asking for a picture, like HomeKit or a dashboard that is always on screen, therefore keeps the camera streaming all the time.
 - While it streams, it holds one of the camera's stream slots (it allows about two), so one fewer phone can watch live in the Nanit app.
 - It needs FFmpeg. Home Assistant OS and Container include it. On a Core install without FFmpeg, nothing is sent to the camera and one warning is logged. Install FFmpeg, then restart Home Assistant. Without it, Home Assistant's FFmpeg integration, which Nanit depends on, also logs an error at startup, whether or not this option is on.
 
@@ -197,6 +279,8 @@ A companion Lovelace card is **bundled with the integration** — no HACS fronte
 
 **To add it:** Open any dashboard → **Add Card** → search for **Nanit** → select your camera.
 
+The card finds the camera's other entities through its device, so it keeps working after you rename their entity IDs.
+
 The card provides:
 - Live camera stream with loading indicator
 - Temperature & humidity overlays, with optional semantic entity overrides for the displayed sensors
@@ -204,15 +288,15 @@ The card provides:
 - Optional baby name and connectivity status display
 - Header power button (can be hidden in card settings)
 - Night light slider (drag to adjust brightness, 0% = off; can be hidden in card settings)
-- Sound machine controls with icon-based track selection (can be hidden in card settings)
-- Volume slider
+- Camera sound machine controls: play/stop, icon-based track selection and a volume slider (the camera's built-in sound, not a Sound & Light Machine; can be hidden in card settings)
 - Network info popup (WiFi name, frequency, signal strength)
+- Keyboard and screen reader support: named controls, Enter or Space on the stream and the sensor pills, Escape closes the network popup
 
 Optional sensor overrides can be set in the visual editor or YAML when you want the overlay to display another Home Assistant sensor instead of the Nanit-discovered sensor:
 
 ```yaml
 type: custom:nanit-card
-camera_entity_id: camera.nursery
+camera_entity_id: camera.nursery_camera
 temperature_entity_id: sensor.nursery_temperature
 humidity_entity_id: sensor.nursery_humidity
 ```
@@ -229,28 +313,111 @@ humidity_entity_id: sensor.nursery_humidity
 
 The integration provides one action:
 
-**`nanit.reset_stream`** targets a Nanit camera entity and discards Home Assistant's cached camera stream, so the next viewer gets a freshly negotiated stream from the Nanit cloud. The bundled dashboard card calls it automatically when it detects a stalled stream, and it is useful in automations or scripts when a stream shows a stale or frozen picture. It has no parameters beyond the target.
+**`nanit.reset_stream`** targets a Nanit camera entity and discards Home Assistant's cached camera stream, so the next viewer gets a fresh stream (local or cloud, as the camera's `stream_route` attribute shows). The bundled dashboard card calls it automatically when its stream stays stalled after it reloads its player, but not while the page is hidden or the card is scrolled out of view. Its resets back off from 45 seconds apart to 15 minutes apart until the stream plays again. It is also useful in automations or scripts when a stream shows a stale or frozen picture. Its one optional field, `skip_if_recent`, skips the reset when the stream started or was reset less than a minute ago. The card sets it, so several open cards can't restart the stream together, while a manual call or an automation without it always resets.
 
 ```yaml
 action: nanit.reset_stream
 target:
-  entity_id: camera.nursery
+  entity_id: camera.nursery_camera
 ```
+
+## Use cases
+
+- See the nursery's temperature and humidity next to the rest of your home, and get told when it's too warm or too cold.
+- Turn on the night light or start the sound machine as part of a bedtime routine, together with your other lights and blinds.
+- React to sound or motion in the nursery, such as dimming the hallway lights when the baby stirs.
+- Keep an eye on care logs, such as the time since the last feeding, on a dashboard or in a notification.
+
+## Automation examples
+
+The entity IDs below are for a baby named Nursery in the Nanit app. Replace `nursery` with your baby's name, or pick the entities in the automation editor. The examples that control a device don't work in [read-only mode](#read-only-mode-optional).
+
+### Night light on when the baby makes noise at night
+
+Sound is polled from Nanit's cloud, so it can take up to 30 seconds to turn on.
+
+```yaml
+automation:
+  - alias: "Nursery night light on sound at night"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.nursery_sound
+        to: "on"
+    conditions:
+      - condition: time
+        after: "19:00:00"
+        before: "07:00:00"
+    actions:
+      - action: light.turn_on
+        target:
+          entity_id: light.nursery_night_light
+        data:
+          brightness_pct: 20
+```
+
+### Tell me when the nursery is too warm
+
+Set `above` in the unit your Home Assistant shows temperatures in.
+
+```yaml
+automation:
+  - alias: "Nursery too warm"
+    triggers:
+      - trigger: numeric_state
+        entity_id: sensor.nursery_temperature
+        above: 24
+        for: "00:10:00"
+    actions:
+      - action: notify.mobile_app_your_phone  # your phone's notify action
+        data:
+          message: >-
+            The nursery is at {{ trigger.to_state.state }}
+            {{ trigger.to_state.attributes.unit_of_measurement }}.
+```
+
+### Bedtime: sound machine on, night light dimmed
+
+```yaml
+automation:
+  - alias: "Nursery bedtime"
+    triggers:
+      - trigger: time
+        at: "19:00:00"
+    actions:
+      - action: media_player.volume_set
+        target:
+          entity_id: media_player.nursery_sound_machine
+        data:
+          volume_level: 0.3
+      - action: media_player.media_play
+        target:
+          entity_id: media_player.nursery_sound_machine
+      - action: light.turn_on
+        target:
+          entity_id: light.nursery_night_light
+        data:
+          brightness_pct: 10
+```
+
+For a Sound & Light Machine, use its entities instead, such as `switch.nursery_sound_light_sound`, `number.nursery_sound_light_volume` and `light.nursery_sound_light_light`.
 
 ## Data updates
 
 How each piece of data reaches Home Assistant:
 
 - **Camera sensors** (temperature, humidity, night light, connectivity) arrive as push updates over the camera's WebSocket, so they update in real time.
-- **Motion and sound events** come from the Nanit cloud API, polled every 30 seconds.
+- **Motion and sound sensors and the notification event** come from the Nanit cloud API, polled every 30 seconds.
+- **Breathing** (with Breathing Wear) arrives as push updates over the camera's WebSocket, every 4 to 5 seconds while a session runs.
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
+- **Light level and the camera's sound machine** aren't pushed by the camera, so they are asked for over the same WebSocket: light level every 2 minutes, the sound machine every 30 seconds.
+- **New devices** come from the same list of babies the network diagnostics poll fetches. Without that poll (an account with no camera set up, or its WiFi sensors disabled), the integration fetches the list itself every 5 minutes. Sound & Light Machines paired to no baby are in no baby's row, so the integration also asks Nanit for the account's machines once an hour. With polling turned off for the entry, it does neither.
 - **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours. A poll looks back 7 days again after more than 24 hours without a successful one. The care log calendar fetches the range it is asked for, in pieces of up to 90 days, and keeps the answer for up to 5 minutes.
 - **Sound & Light state** (power, sound, light, volume) arrives as push updates over the speaker's WebSocket, local or relay. A light 30 second poll reconciles state and refreshes battery and WiFi diagnostics. The firmware version is requested with the poll until known, then left alone.
 - **Video** streams on demand when a viewer opens the camera: straight from the camera over your network with [local streaming](#local-streaming), or through the Nanit cloud over RTMPS.
 
 ## Local connection
 
-The Sound & Light Machine is controlled over your network when it can be. It is discovered on the LAN automatically (mDNS), and the local connection is preferred whenever the speaker is reachable, with the cloud relay as fallback. If discovery doesn't find a machine that's paired with a baby, set its IP under **Settings → Devices & Services → Nanit → Configure → Sound & Light IP address**, which takes precedence over discovery.
+The Sound & Light Machine is controlled over your network when it can be. It is discovered on the LAN automatically (mDNS), and the local connection is preferred whenever the speaker is reachable, with the cloud relay as fallback. If discovery doesn't find a machine that's paired with a baby, set its IP under **Settings → Devices & Services → Nanit → Configure → Sound & Light IP address**, which takes precedence over discovery. For a machine you added by ID, enter its ID again under **Add Sound & Light Machine by ID** to change its IP. A machine found automatically without a baby has no IP option and relies on discovery.
 
 The camera is always controlled through Nanit's relay. Current camera firmware doesn't accept the integration on its local port, so there is no camera IP option.
 
@@ -262,7 +429,7 @@ Local streaming is on by default, unless Home Assistant's go2rtc uses an externa
 
 The camera has to be able to reach Home Assistant on TCP port 1935. Home Assistant only accepts connections on it from local addresses (private, link-local or loopback), so even a host with a public IPv6 address doesn't take them from the internet.
 
-On Home Assistant OS there is nothing to do. On Container or Core with host networking, allow TCP 1935 if the host runs a firewall (firewalld, ufw), for example `sudo firewall-cmd --permanent --add-port=1935/tcp && sudo firewall-cmd --reload`. With Docker bridge networking, publish the port (`-p 1935:1935`) and set **Advertised address** to the host's LAN IP in the options. If the camera is on another network or VLAN, allow it to reach Home Assistant on TCP 1935 in your router. If Home Assistant has its own address on the camera's network, set **Advertised address** to that address instead.
+On Home Assistant OS there is nothing to do. On Container or Core with host networking, allow TCP 1935 if the host runs a firewall (firewalld, ufw), for example `sudo firewall-cmd --permanent --add-port=1935/tcp && sudo firewall-cmd --reload`. With Docker bridge networking, publish the port (`-p 1935:1935`) and set **Advertised address** to the host's LAN IP in the options. In some Docker setups (rootless Docker, or its userland proxy, for example for IPv6 when ip6tables is off) connections arrive from Docker's own address, and then Home Assistant can't tell local from internet connections, so don't forward or open port 1935 to the host in your router, IPv6 firewall included. If the camera is on another network or VLAN, allow it to reach Home Assistant on TCP 1935 in your router. If Home Assistant has its own address on the camera's network, set **Advertised address** to that address instead.
 
 If the camera can't reach Home Assistant, nothing breaks: the integration falls back to the cloud stream. After two misses in a row it pauses local streaming, retries it automatically once a day, and shows a repair in **Settings → System → Repairs** with the exact address the camera was given and a button to retry once you've fixed it.
 
@@ -272,7 +439,7 @@ Good to know:
 
 - The camera only streams to a few Nanit apps or devices at a time (two in testing), and Home Assistant counts as one. When other apps already use them all, Home Assistant falls back to the cloud stream and tries local again later, waiting longer each time the camera is still busy, up to six hours.
 - In testing, Nanit's cloud stream kept playing even while the camera refused Home Assistant's own stream for being busy. When Home Assistant falls back to it, or moves back to local, the Nanit card reloads its player right away, and keeps its loader up meanwhile instead of showing the player's error, so the first view isn't left on an error. The camera entity's `stream_route` attribute says which one a new view gets (`local` or `cloud`).
-- The camera keeps sending video to Home Assistant until it's told to stop, so Home Assistant stops it about two minutes after the last viewer leaves. Opening the camera again starts it again within a few seconds.
+- The camera keeps sending video to Home Assistant until it's told to stop, so Home Assistant stops it about two minutes after the last viewer leaves, and when the integration is reloaded, turned off or removed. Opening the camera again starts it again within a few seconds.
 - If your go2rtc server's URL (`go2rtc: url:` in your configuration) isn't `localhost` or a loopback address, it can't reach the local stream, so WebRTC would fall back to HLS. Local streaming therefore starts off on those setups. You can still turn it on in the options.
 - A camera that falls back to the cloud tries local again when the wait is over, even while it's being watched, preloaded, or asked for stills. Home Assistant first tells the camera to stop its own cloud stream, which would otherwise hold one of the camera's slots. While someone's watching, the stream only moves once the camera is actually streaming locally. If it doesn't get there, the stream stays on the cloud and Home Assistant tries again later.
 - Home Assistant offers WebRTC only while a camera is on the local stream, because go2rtc crashes on Nanit's cloud stream ([AlexxIT/go2rtc#2061](https://github.com/AlexxIT/go2rtc/issues/2061)) and takes WebRTC down for every camera. So a camera that's on the cloud stream plays over HLS, and that includes local streaming being turned off or paused, and setups where it starts off because go2rtc uses an external server. When a camera falls back to the cloud, or local streaming pauses, its open WebRTC views are closed and the Nanit card reloads its player over HLS. On Home Assistant before 2026.8.3 they aren't closed, so the picture freezes until the card notices, about 8 seconds or more. A camera dialog left open across that may need reopening.
@@ -285,28 +452,34 @@ Good to know:
 | MFA code rejected | Codes expire fast — use the latest one. |
 | Stream not playing | Verify HA can reach `rtmps://media-secured.nanit.com`. The Stream integration is pulled in automatically; on installs without `default_config:` an older version left it out, and the picture silently fell back to still images. |
 | Local streaming not used | Check **Settings → System → Repairs** for a Nanit repair, which names the address the camera was told to use. Allow TCP 1935 to Home Assistant in the host firewall or your router. In a container or with a second network, you may also need the advertised address. See [Local streaming](#local-streaming). |
+| Repair: Nanit local streaming could not start | Home Assistant couldn't listen on the local streaming port, so the cloud stream is used. Pick another port under **Configure → Local streaming**, or turn local streaming off there. |
+| Repair: Nanit local streaming keeps failing | The camera reached Home Assistant but the connection kept failing, so local streaming is paused and retried every 24 hours. This is probably a bug: please open an issue with a debug log. The repair can retry local streaming now or turn it off. |
 | Local streaming keeps getting declined with nothing else streaming | The camera can get stuck refusing new streams even when nothing else is watching. To confirm, turn on **Enable debug logging** from the integration's menu. A stuck camera answers `403 Forbidden: Number of Mobile App connections above limit` with no other Nanit app or device in use. Unplug it for about 30 seconds and plug it back in. |
 | FFmpeg error at startup (Home Assistant Core) | Nanit depends on Home Assistant's FFmpeg integration (for stills from the live stream), which logs an error at startup when no ffmpeg binary is installed, whether or not that option is on. Install FFmpeg and restart Home Assistant. Home Assistant OS and Container include it. |
-| Stream frozen or stale | Run the `nanit.reset_stream` action on the camera entity (the dashboard card does this automatically when it detects a stall). |
+| Stream frozen or stale | Run the `nanit.reset_stream` action on the camera entity (the dashboard card does this automatically when its stream stays stalled after it reloads its player, but not while the page is hidden or the card is scrolled out of view). |
 | Sensors unavailable | WebSocket reconnects automatically. Try reloading the integration if it persists. |
+| A camera command (power, night light, sound machine) fails with "The camera isn't connected right now" or "The command couldn't be sent to the camera" | Home Assistant couldn't reach the camera, or got no answer in time, and the control went back to its old state. Try again once the camera is back online. When it only timed out, the camera may still have applied the change, and the control updates when the camera reports it. |
 | Temperature or humidity shows unknown (`--` on the card) | The camera isn't reporting a reading. The Nanit app shows dashes for it too. |
-| Sound & Light not using the local connection | Check that it's on the same network as HA, or set its IP in the options. The Nanit app on the same network can hold the speaker's only local slot. |
+| Sound & Light not using the local connection | Check that it's on the same network as HA. For a machine paired with a baby or added by ID, you can also set its IP in the options (see [Local connection](#local-connection)). The Nanit app on the same network can hold the speaker's only local slot. |
+| Sound & Light Machine entities unavailable after startup, and the log says it failed to start | It couldn't start within a minute when the integration loaded, for example while Nanit's cloud was slow. It is stopped and isn't tried again on its own. Reload the integration once Nanit is reachable. |
 | Re-authentication required | Session expired — click the notification to re-enter credentials. |
 | Warning that part of Nanit's list of babies could not be read | An entry in the list couldn't be read when the integration started, so it removed no device that has left your Nanit account. Reload the integration to read the list again. If you've confirmed in the Nanit app that a device is gone, you can also remove it from its Home Assistant device page. |
+| Repair: Nanit camera failed to connect | The camera couldn't be reached when the integration started, so its entities weren't set up. Home Assistant checks Nanit every 5 minutes and reloads the integration once by itself when Nanit reports the camera online. If that doesn't bring it back, reload the integration once the camera works in the Nanit app. |
+| Motion and Sound, or the WiFi sensors, missing or unavailable since startup | Nanit's cloud couldn't be reached for them when the integration started, so they weren't set up. Reload the integration. |
 | Other issues | Check **Settings → System → Logs** (filter for `nanit`) or download diagnostics from the integration page. |
 
 ## Known limitations
 
 - Authentication, motion/sound events and camera control always require the Nanit cloud, so there is no fully offline mode. Video stays on your network with [local streaming](#local-streaming).
-- Motion and sound detection is polled every 30 seconds (up to ~30s delay).
+- Motion and sound detection and the notification event are polled every 30 seconds (up to ~30s delay).
 - Without local streaming, live video requires your HA instance to reach `rtmps://media-secured.nanit.com`.
 
 ## Removing the integration
 
 1. Go to **Settings → Devices & Services → Nanit**, open the three dot menu on the entry, and choose **Delete**. This removes all Nanit devices and entities and deletes the stored account tokens.
-2. If you installed through HACS, also remove the repository there: **HACS → Nanit → three dot menu → Remove**, then restart Home Assistant.
+2. If you installed it from the Marketplace, open **Settings → Marketplace → Nanit** and select **Uninstall** in the three dot menu. Restart Home Assistant if a repair asks you to. With HACS (Home Assistant 2026.10 and earlier), use **HACS → Nanit → three dot menu → Remove**, then restart Home Assistant.
 
-The integration keeps no other state on disk. If you use the bundled dashboard card in YAML mode, remove its resource entry as well. Care log statistics, if the import was on, stay in the recorder until you delete them: restart Home Assistant after removing the integration, then delete them in **Developer tools → Statistics** (see [Care log statistics](#care-log-statistics)).
+Home Assistant keeps a few files after removal: `.storage/nanit_sl_state_*` (the last state of each Sound & Light Machine) and the `.storage/nanit_local_stream/` folder (the local streaming certificate and key). Delete them by hand if you want. The card's dashboard resource stays too: remove `/nanit-card/nanit-card.js` under **Settings → Dashboards → ⋮ → Resources**, or from your resources list in YAML mode. Care log statistics, if the import was on, stay in the recorder until you delete them: restart Home Assistant after removing the integration, then delete them in **Developer tools → Statistics** (see [Care log statistics](#care-log-statistics)).
 
 ## Contributing
 

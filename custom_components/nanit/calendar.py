@@ -18,6 +18,7 @@ import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.components.sensor import SensorDeviceClass
@@ -45,6 +46,7 @@ from .coordinator import (
     CARE_LOG_PUMPING,
     NanitCareLogCoordinator,
 )
+from .hub import NanitDevices, async_add_device_entities
 from .sanitize import display_name
 
 _LOGGER = logging.getLogger(__name__)
@@ -123,9 +125,14 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up one care log calendar per baby that has a care log reader."""
+    # Called once even with no readers, like every other platform.
+    async_add_device_entities(hass, entry, async_add_entities, partial(_entities, entry))
+
+
+def _entities(entry: NanitConfigEntry, devices: NanitDevices) -> list[NanitCareLogCalendar]:
     cameras = entry.runtime_data.cameras
     entities: list[NanitCareLogCalendar] = []
-    for coordinator in entry.runtime_data.hub.care_log_coordinators.values():
+    for coordinator in devices.care_logs:
         # On the camera's device only when that camera was set up; a baby
         # without one, or whose camera failed, gets a calendar of its own.
         camera_uid = coordinator.baby.camera_uid
@@ -136,8 +143,7 @@ async def async_setup_entry(
                 camera_uid=camera_uid if camera_uid and camera_uid in cameras else None,
             )
         )
-    # Called once even with no readers, like every other platform.
-    async_add_entities(entities)
+    return entities
 
 
 @dataclass(frozen=True)
@@ -552,6 +558,11 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
         the entity's state, its attributes or Home Assistant's history.
         """
         return None
+
+    async def async_added_to_hass(self) -> None:
+        """Answer again after a rename, which removes the entity and adds it back."""
+        await super().async_added_to_hass()
+        self._removed = False
 
     async def async_will_remove_from_hass(self) -> None:
         """Drop everything kept in memory and stop fetches still running."""

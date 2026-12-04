@@ -36,6 +36,10 @@ FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 NONE_VALUES = {"none", "n/a", "-", "no"}
 USER_FACING_TYPES = {"feat", "fix", "perf"}
+# #144 and #172 have their Changelog only in the PR, not in the squash commit.
+# Newer PRs never read the live description: a PR merged without the section
+# could gain one afterwards, unreviewed.
+LIVE_CHANGELOG_LAST_PR = 172
 
 SECTIONS = {
     "breaking": "Breaking changes",
@@ -120,6 +124,27 @@ def changelog_section(body: str | None) -> str | None:
     return _raw_changelog(body) if changelog_state(body) == "text" else None
 
 
+def _words(text: str | None) -> str:
+    """Return text with every run of whitespace made one space."""
+    return " ".join((text or "").split())
+
+
+def merged_changelog(number: int, commit_body: str, live_body: str | None) -> str | None:
+    """Return the Changelog text as it was merged.
+
+    The squash commit holds the PR description from merge time, so editing the
+    PR later can't change the notes. GitHub wraps that body at 72 columns, so
+    the live text is kept when it only differs in whitespace. A commit with no
+    Changelog section falls back to the live description only up to
+    LIVE_CHANGELOG_LAST_PR; a newer one has no entry.
+    """
+    merged = changelog_section(commit_body)
+    live = changelog_section(live_body)
+    if changelog_state(commit_body) == "missing":
+        return live if number <= LIVE_CHANGELOG_LAST_PR else None
+    return live if _words(merged) == _words(live) else merged
+
+
 def section_for(title: str) -> str:
     """Map a conventional commit title to a notes section."""
     match = TITLE_RE.match(title)
@@ -167,25 +192,30 @@ def previous_stable(ref: str) -> str | None:
 
 
 def fetch_entries(since: str | None, ref: str) -> list[Entry]:
-    """Collect entries from PRs squash-merged in (since, ref]."""
+    """Collect entries from PRs squash-merged in (since, ref].
+
+    The title comes from the squash commit subject and the Changelog from
+    merged_changelog, so editing a PR after merge doesn't change the notes.
+    """
     rev_range = f"{since}..{ref}" if since else ref
     entries: list[Entry] = []
-    for subject in git("log", "--format=%s", rev_range).splitlines():
+    for line in git("log", "--format=%H %s", rev_range).splitlines():
+        sha, _, subject = line.partition(" ")
         match = PR_REF_RE.search(subject)
         if not match:
             continue
         number = int(match.group(1))
         pr = json.loads(
             subprocess.run(
-                ["gh", "pr", "view", str(number), "--json", "title,body,author"],
+                ["gh", "pr", "view", str(number), "--json", "body,author"],
                 check=True,
                 capture_output=True,
                 text=True,
             ).stdout
         )
-        text = changelog_section(pr["body"])
+        text = merged_changelog(number, git("log", "-1", "--format=%b", sha), pr["body"])
         if text:
-            entries.append(Entry(number, section_for(pr["title"]), text, pr["author"]["login"]))
+            entries.append(Entry(number, section_for(subject), text, pr["author"]["login"]))
     return entries
 
 

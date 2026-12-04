@@ -2,7 +2,7 @@
 
 The speaker advertises an `_http._tcp.local.` mDNS service whose instance
 name contains its uid and whose TXT properties carry `UID=<speaker_uid>`
-(e.g. "Nanit Light and Sound (L151AMN2434018)" on port 442). A containerized
+(e.g. "Nanit Light and Sound (L151ABC1234567)" on port 442). A containerized
 Home Assistant usually can't resolve `.local` names through libc (no
 nss-mdns), so instead of resolving the deterministic `Nanit-<uid>.local`
 hostname we browse for the service on HA's shared zeroconf instance and read
@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 
 from homeassistant.core import HomeAssistant
 
@@ -31,6 +31,13 @@ _BROWSE_POLL_INTERVAL = 0.1  # seconds
 # for seconds on a half-dead advertisement (PTR answered, SRV/A never), and
 # the resolver runs inside the transport's connect path.
 _RESOLVE_TIMEOUT = 8.0  # seconds
+# Where a speaker on the home network can be. ipaddress's is_private also
+# takes 0.0.0.0/8, loopback, 198.18.0.0/15, 240.0.0.0/4 and the
+# documentation ranges, none of which is a speaker on the LAN.
+_LAN_NETWORKS = tuple(
+    ipaddress.IPv4Network(net)
+    for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16")
+)
 
 # One-shot flag so a broken zeroconf import warns once, not per connect.
 _zeroconf_import_warned = False
@@ -50,6 +57,39 @@ def make_local_host_resolver(
             return None
 
     return _resolve
+
+
+def _is_lan_ipv4(addr: str) -> bool:
+    """Return True if addr is an IPv4 address in a private LAN range."""
+    try:
+        ip = ipaddress.IPv4Address(addr)
+    except ValueError:
+        return False
+    return any(ip in net for net in _LAN_NETWORKS)
+
+
+def _pick_lan_ipv4(addrs: Iterable[str], speaker_uid: str) -> str | None:
+    """Return the first LAN IPv4 in addrs, preferring a routable one.
+
+    A 169.254 address is used only when nothing else fits: a record can still
+    list a cached AutoIP address next to the one DHCP gave later.
+    """
+    link_local: str | None = None
+    for addr in addrs:
+        if "." not in addr or ":" in addr:  # IPv4 only
+            continue
+        if not _is_lan_ipv4(addr):
+            # The resolved address receives the per-device token over
+            # trust-all TLS; a spoofed record must not be able to route that
+            # off the local network.
+            _LOGGER.debug("Ignoring non-LAN mDNS address %s for S&L %s", addr, speaker_uid)
+            continue
+        if ipaddress.IPv4Address(addr).is_link_local:
+            if link_local is None:
+                link_local = addr
+            continue
+        return addr
+    return link_local
 
 
 async def _resolve_local_host(hass: HomeAssistant, speaker_uid: str) -> str | None:
@@ -92,22 +132,10 @@ async def _resolve_local_host(hass: HomeAssistant, speaker_uid: str) -> str | No
             txt_uid = (info.properties or {}).get(b"UID")
             if txt_uid is not None and txt_uid.decode("utf-8", "replace").lower() != uid:
                 return None
-            for addr in info.parsed_addresses():
-                if "." not in addr or ":" in addr:  # IPv4 only
-                    continue
-                if not ipaddress.ip_address(addr).is_private:
-                    # The resolved address receives the per-device token over
-                    # trust-all TLS; a spoofed record must not be able to
-                    # route that off the local network.
-                    _LOGGER.debug(
-                        "Ignoring non-private mDNS address %s for S&L %s",
-                        addr,
-                        speaker_uid,
-                    )
-                    continue
+            addr = _pick_lan_ipv4(info.parsed_addresses(), speaker_uid)
+            if addr is not None:
                 _LOGGER.debug("Resolved S&L %s -> %s via mDNS", speaker_uid, addr)
-                return addr
-            return None
+            return addr
 
         # Fast path: a matching service already in HA's zeroconf cache.
         for rec in zc.cache.get_all_by_details(_SERVICE_TYPE, _TYPE_PTR, _CLASS_IN):

@@ -244,6 +244,36 @@ class TestAsyncClose:
         await client.async_close()
         await client.async_close()
 
+    async def test_waits_for_a_refresh_a_stopped_camera_left_running(self) -> None:
+        client, _ = _make_client()
+        client.restore_tokens("at", "rt")
+        tm = client.token_manager
+        assert tm is not None
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def gated(*_args: object) -> dict[str, str]:
+            started.set()
+            await release.wait()
+            return {"access_token": "new_at", "refresh_token": "new_rt"}
+
+        published = MagicMock()
+        tm.on_tokens_refreshed(published)
+        with patch.object(client.rest_client, "async_refresh_token", side_effect=gated):
+            caller = asyncio.create_task(tm.async_get_access_token())
+            await started.wait()
+            caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await caller
+
+            close = asyncio.create_task(client.async_close())
+            await asyncio.sleep(0)
+            assert not close.done()
+            release.set()
+            await close
+
+        published.assert_called_once_with("new_at", "new_rt")
+
 
 def _make_authenticated_client() -> NanitClient:
     """Create a NanitClient with a mocked session and a non-expired token."""

@@ -10,7 +10,8 @@ export default {
     sourcemap: false,
   },
   plugins: [
-    typescript(),
+    // Fail the build on a type error instead of only warning.
+    typescript({ noEmitOnError: true }),
     resolve(),
     terser({
       format: { comments: false },

@@ -16,13 +16,15 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 
 from aionanit import NanitCamera
+from aionanit.exceptions import NanitError
 from aionanit.models import CameraState
 
 from . import NanitConfigEntry
 from .aionanit_sl.exceptions import NanitTransportError
 from .const import DOMAIN
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
-from .entity import NanitEntity, NanitSoundLightEntity, camera_power_on
+from .entity import NanitEntity, NanitSoundLightEntity, camera_command_error, camera_power_on
+from .hub import NanitDevices, async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -47,7 +49,6 @@ SWITCHES: tuple[NanitSwitchEntityDescription, ...] = (
     NanitSwitchEntityDescription(
         key="camera_power",
         translation_key="camera_power",
-        icon="mdi:power",
         entity_registry_enabled_default=True,
         device_class=SwitchDeviceClass.SWITCH,
         value_fn=camera_power_on,
@@ -63,18 +64,22 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit switches for all devices on the account."""
+    async_add_device_entities(hass, entry, async_add_entities, _entities)
+
+
+def _entities(devices: NanitDevices) -> list[SwitchEntity]:
     entities: list[SwitchEntity] = []
-    for cam_data in entry.runtime_data.cameras.values():
+    for cam_data in devices.cameras:
         for description in SWITCHES:
             entities.append(NanitSwitch(cam_data.push_coordinator, cam_data.camera, description))
 
     # Sound & Light Machine switches
-    for speaker_data in entry.runtime_data.speakers.values():
+    for speaker_data in devices.speakers:
         entities.append(NanitSLPowerSwitch(speaker_data.coordinator))
         entities.append(NanitSLSoundSwitch(speaker_data.coordinator))
         entities.append(NanitSLClockDisplaySwitch(speaker_data.coordinator))
 
-    async_add_entities(entities)
+    return entities
 
 
 class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
@@ -170,11 +175,12 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
         self.async_write_ha_state()
         try:
             await self.entity_description.turn_on_fn(self._camera)
-        except Exception:
-            _LOGGER.warning("Failed to turn on %s, reverting state", self.entity_description.key)
+        except Exception as err:
             self._attr_is_on = previous
             self._command_state = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -186,11 +192,12 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
         self.async_write_ha_state()
         try:
             await self.entity_description.turn_off_fn(self._camera)
-        except Exception:
-            _LOGGER.warning("Failed to turn off %s, reverting state", self.entity_description.key)
+        except Exception as err:
             self._attr_is_on = previous
             self._command_state = None
             self.async_write_ha_state()
+            if isinstance(err, NanitError):
+                raise camera_command_error(err) from err
             raise
 
 
@@ -201,7 +208,6 @@ class NanitSLPowerSwitch(NanitSoundLightEntity, SwitchEntity):
     """Power switch for the Nanit Sound & Light Machine."""
 
     _attr_translation_key = "sound_machine_switch"
-    _attr_icon = "mdi:power"
     _attr_device_class = SwitchDeviceClass.SWITCH
 
     def __init__(
@@ -247,7 +253,6 @@ class NanitSLSoundSwitch(NanitSoundLightEntity, SwitchEntity):
     """Sound on/off switch for the Nanit Sound & Light Machine."""
 
     _attr_translation_key = "sl_sound_switch"
-    _attr_icon = "mdi:music-note"
     _attr_device_class = SwitchDeviceClass.SWITCH
 
     def __init__(

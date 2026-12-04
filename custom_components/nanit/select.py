@@ -14,6 +14,7 @@ from .aionanit_sl.exceptions import NanitTransportError
 from .const import DEFAULT_SOUND_MACHINE_SOUNDS, DOMAIN
 from .coordinator import NanitSoundLightCoordinator
 from .entity import NanitSoundLightEntity
+from .hub import async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -26,17 +27,18 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit select entities for all devices on the account."""
-    entities: list[SelectEntity] = []
-    for speaker_data in entry.runtime_data.speakers.values():
-        entities.append(NanitSoundSelect(speaker_data.coordinator))
-    async_add_entities(entities)
+    async_add_device_entities(
+        hass,
+        entry,
+        async_add_entities,
+        lambda devices: [NanitSoundSelect(speaker.coordinator) for speaker in devices.speakers],
+    )
 
 
 class NanitSoundSelect(NanitSoundLightEntity, SelectEntity):
     """Select entity to choose which sound the Sound & Light Machine plays."""
 
     _attr_translation_key = "sound_machine_sound"
-    _attr_icon = "mdi:playlist-music"
 
     def __init__(
         self,

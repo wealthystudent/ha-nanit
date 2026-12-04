@@ -1,0 +1,10 @@
+# The CI leg for Home Assistant 2025.12.0 (test-integration-min in
+# .github/workflows/ci.yaml). av and ha-ffmpeg are the stream and ffmpeg
+# integrations' pins in 2025.12.0. Regenerate the hashed .txt with the
+# command at its top.
+pytest-homeassistant-custom-component==0.13.298
+av==16.0.1
+ha-ffmpeg==3.2.2
+protobuf>=6,<8
+websockets
+rich

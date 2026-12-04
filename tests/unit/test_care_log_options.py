@@ -10,7 +10,6 @@ import pytest
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_EMAIL, CONF_PASSWORD
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.nanit import _make_options_update_listener
 from custom_components.nanit import config_flow as nanit_config_flow
@@ -33,10 +32,7 @@ from .conftest import (
     MOCK_PASSWORD,
     mock_entry_data_v2,
 )
-
-pytestmark = [
-    pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
-]
+from .harness import MockConfigEntry
 
 _CREDENTIALS = {CONF_EMAIL: MOCK_EMAIL, CONF_PASSWORD: MOCK_PASSWORD}
 

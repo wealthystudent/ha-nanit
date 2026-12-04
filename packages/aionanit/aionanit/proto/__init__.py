@@ -25,6 +25,7 @@ from .nanit_pb2 import (
     Settings,
     Soundtrack,
     Status,
+    StingStatus,
     Stream,
     StreamIdentifier,
     Streaming,
@@ -87,6 +88,45 @@ class SoundtrackType:
     """Soundtrack.type enum-like constants."""
 
     BUILT_IN: int = 0
+
+
+class StingStatusState:
+    """StingStatus.State enum values (the breathing session)."""
+
+    OFF: int = StingStatus.OFF
+    INITING: int = StingStatus.INITING
+    RUNNING: int = StingStatus.RUNNING
+    PAUSED: int = StingStatus.PAUSED
+    RESUMING: int = StingStatus.RESUMING
+    INIT_FAILED: int = StingStatus.INIT_FAILED
+    COMPLETED: int = StingStatus.COMPLETED
+    ABORTED: int = StingStatus.ABORTED
+    STALE: int = StingStatus.STALE
+    COMPLETED_AFTER_INIT_FAILED: int = StingStatus.COMPLETED_AFTER_INIT_FAILED
+    COMPLETED_AFTER_BABY_NOT_IN_BED: int = StingStatus.COMPLETED_AFTER_BABY_NOT_IN_BED
+
+
+class StingStatusBreathing:
+    """StingStatus.Breathing enum values."""
+
+    LACK_TEXTURE: int = StingStatus.LACK_TEXTURE
+    NORMAL: int = StingStatus.NORMAL
+    WIGGLING: int = StingStatus.WIGGLING
+    NO_PATTERN: int = StingStatus.NO_PATTERN
+    NO_BREATHING: int = StingStatus.NO_BREATHING
+    LOW_BPM: int = StingStatus.LOW_BPM
+    HIGH_BPM: int = StingStatus.HIGH_BPM
+    INIT: int = StingStatus.INIT
+    PATTERN_FOUND: int = StingStatus.PATTERN_FOUND
+    BABY_NOT_IN_BED: int = StingStatus.BABY_NOT_IN_BED
+
+
+class StingStatusMode:
+    """StingStatus.Mode enum values (the app's alert level)."""
+
+    GREEN: int = StingStatus.GREEN
+    YELLOW: int = StingStatus.YELLOW
+    RED: int = StingStatus.RED
 
 
 class StreamType:
@@ -165,6 +205,10 @@ __all__ = [
     "SoundtrackType",
     "Status",
     "StatusConnectionToServer",
+    "StingStatus",
+    "StingStatusBreathing",
+    "StingStatusMode",
+    "StingStatusState",
     "Stream",
     "StreamIdentifier",
     "StreamType",

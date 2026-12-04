@@ -15,6 +15,7 @@ from .aionanit_sl.exceptions import NanitTransportError
 from .const import DOMAIN
 from .coordinator import NanitSoundLightCoordinator
 from .entity import NanitSoundLightEntity
+from .hub import NanitDevices, async_add_device_entities
 
 PARALLEL_UPDATES = 0
 
@@ -27,19 +28,21 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up Nanit number entities for all devices on the account."""
+    async_add_device_entities(hass, entry, async_add_entities, _entities)
+
+
+def _entities(devices: NanitDevices) -> list[NumberEntity]:
     entities: list[NumberEntity] = []
-    for speaker_data in entry.runtime_data.speakers.values():
+    for speaker_data in devices.speakers:
         entities.append(NanitSoundMachineVolume(speaker_data.coordinator))
         entities.append(NanitSLClockBrightness(speaker_data.coordinator))
-
-    async_add_entities(entities)
+    return entities
 
 
 class NanitSoundMachineVolume(NanitSoundLightEntity, NumberEntity):
     """Volume number entity for the Nanit Sound & Light Machine."""
 
     _attr_translation_key = "sound_machine_volume"
-    _attr_icon = "mdi:volume-high"
     _attr_native_min_value = 0
     _attr_native_max_value = 100
     _attr_native_step = 1

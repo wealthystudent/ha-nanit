@@ -202,6 +202,7 @@ def mock_nanit_client():
                 async_shutdown=AsyncMock(),
                 async_request=through_the_hold,
                 refusals=0,
+                refused_for_long=False,
                 baby=baby,
                 data=CareLogData(
                     latest={},

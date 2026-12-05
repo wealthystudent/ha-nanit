@@ -2763,7 +2763,7 @@ async def test_care_log_entities_of_babies_no_longer_listed_are_removed(
     fake = FakeNanit()
     entry = await _set_up(hass, client, fake, babies=[BABY, no_camera])
     old = {**_care_rows(hass, entry, BABY_MARKER), **_care_rows(hass, entry, "baby_4")}
-    assert len(old) == 18
+    assert len(old) == 28
     assert await hass.config_entries.async_unload(entry.entry_id)
 
     # The camera now belongs to a sibling of the same name; the other two are gone.
@@ -2777,7 +2777,7 @@ async def test_care_log_entities_of_babies_no_longer_listed_are_removed(
         assert registry.async_get(entity_id) is None
         assert hass.states.get(entity_id) is None
     new = _care_rows(hass, entry, sibling.uid)
-    assert len(new) == 9
+    assert len(new) == 14
     # The sibling took none of the first baby's entity ids, the calendar's included.
     assert not set(new.values()) & set(old.values())
     calendar = _calendar(hass, entry)

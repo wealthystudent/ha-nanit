@@ -12,7 +12,7 @@ NanitCloudCoordinator: Polls the Nanit cloud API for motion/sound events every
     CLOUD_POLL_INTERVAL seconds.
 
 NanitCareLogCoordinator: Polls a baby's Care Logs (diaper changes, feedings,
-    pumping) every CARE_LOG_POLL_INTERVAL seconds.
+    pumping, sleep) every CARE_LOG_POLL_INTERVAL seconds.
 
 NanitSoundLightCoordinator: Push-based coordinator wrapping NanitSoundLight.subscribe().
     Receives state updates from the S&L device's local WebSocket.
@@ -48,6 +48,14 @@ from aionanit.models import Baby, CameraEvent, CameraState, CareLog, CloudEvent,
 from .aionanit_sl.models import SoundLightEvent, SoundLightEventKind, SoundLightFullState
 from .aionanit_sl.sound_light import NanitSoundLight
 from .baby_code import baby_code
+from .care_log_sleep import (
+    NO_SLEEP,
+    SleepRead,
+    SleepRecord,
+    SleepSummary,
+    day_bounds,
+    read_sleep,
+)
 from .const import (
     CARE_LOG_POLL_INTERVAL,
     CARE_LOG_SEED_DAYS,
@@ -306,9 +314,9 @@ class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):
         return None
 
 
-# Care Log types the sensors summarise. The calendar also returns naps
-# ("sleep") and the camera's own sleep sessions ("auto_sleep"), which no
-# sensor uses yet.
+# Care Log types the care sensors summarise. The calendar also returns naps
+# ("sleep") and the camera's own sleep sessions ("auto_sleep",
+# "semi_auto_sleep"), which the sleep sensors use (see care_log_sleep).
 CARE_LOG_DIAPER = "diaper_change"
 CARE_LOG_BOTTLE = "bottle_feed"
 CARE_LOG_NURSING = "nursing"
@@ -391,6 +399,11 @@ class CareLogData:
     known, every row, of any kind, is checked against it before a copy is
     chosen per uid: one dated outside it is left out, so it never displaces
     a copy inside the range.
+
+    ``sleep`` is what the sleep sensors show, and ``sleep_records`` the
+    sleep records it was worked out from, kept for the next summary. They
+    come from the same answer in a step of their own, with their own rules
+    for the range (``care_log_sleep.read_sleep``), and change nothing above.
     """
 
     latest: Mapping[str, CareLog]
@@ -400,6 +413,8 @@ class CareLogData:
     before_window: Mapping[str, CareLog] = field(default_factory=dict)
     needs_seed: bool = False
     request_coverage: CareLogRequestCoverage | None = None
+    sleep: SleepSummary = NO_SLEEP
+    sleep_records: tuple[SleepRecord, ...] = ()
 
 
 def _order(log: CareLog) -> tuple[float, str]:
@@ -431,6 +446,7 @@ def build_care_log_data(
     day_start: datetime,
     previous: CareLogData | None,
     request_coverage: CareLogRequestCoverage | None = None,
+    now: datetime | None = None,
 ) -> CareLogData:
     """Summarise one calendar fetch covering ``window_start`` up to now.
 
@@ -438,8 +454,12 @@ def build_care_log_data(
     entry since ``window_start`` falls back to the newest older entry an
     earlier fetch returned. An entry inside the window that the API no
     longer returns was deleted in the app, so it no longer counts.
+
+    Sleep needs the bounds the fetch sent and when it was made: without
+    ``request_coverage`` and ``now`` there is none.
     """
     logs = tuple(logs)
+    sleep = _read_sleep(logs, request_coverage, now, day_start, previous)
     if request_coverage is not None:
         # Every row is checked against the range asked for before one copy
         # per uid is chosen (see ``CareLogData``).
@@ -486,6 +506,30 @@ def build_care_log_data(
         before_window=before_window,
         needs_seed=needs_seed,
         request_coverage=request_coverage,
+        sleep=sleep.summary if sleep is not None else NO_SLEEP,
+        sleep_records=sleep.records if sleep is not None else (),
+    )
+
+
+def _read_sleep(
+    logs: tuple[CareLog, ...],
+    request_coverage: CareLogRequestCoverage | None,
+    now: datetime | None,
+    day_start: datetime,
+    previous: CareLogData | None,
+) -> SleepRead | None:
+    """Pick the sleep out of one fetch's whole answer, with the records the last summary kept."""
+    if request_coverage is None or now is None:
+        return None
+    day_start_ts, day_end_ts = day_bounds(day_start)
+    return read_sleep(
+        logs,
+        request_start=request_coverage.start,
+        request_end=request_coverage.end,
+        now=now.timestamp(),
+        kept=previous.sleep_records if previous is not None else (),
+        day_start=day_start_ts,
+        day_end=day_end_ts,
     )
 
 
@@ -716,6 +760,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             day_start=day_start,
             previous=self.data,
             request_coverage=coverage,
+            now=now,
         )
 
 

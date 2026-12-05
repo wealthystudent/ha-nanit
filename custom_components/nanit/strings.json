@@ -379,6 +379,21 @@
       "pumped_volume_today": {
         "name": "Pumped volume today"
       },
+      "last_fell_asleep": {
+        "name": "Last fell asleep"
+      },
+      "last_woke_up": {
+        "name": "Last woke up"
+      },
+      "last_sleep_length": {
+        "name": "Last sleep length"
+      },
+      "sleep_today": {
+        "name": "Sleep today"
+      },
+      "sleep_sessions_today": {
+        "name": "Sleep sessions today"
+      },
       "last_diaper_change_baby": {
         "name": "{baby_name} last diaper change",
         "state_attributes": {
@@ -461,6 +476,21 @@
       },
       "pumped_volume_today_baby": {
         "name": "{baby_name} pumped volume today"
+      },
+      "last_fell_asleep_baby": {
+        "name": "{baby_name} last fell asleep"
+      },
+      "last_woke_up_baby": {
+        "name": "{baby_name} last woke up"
+      },
+      "last_sleep_length_baby": {
+        "name": "{baby_name} last sleep length"
+      },
+      "sleep_today_baby": {
+        "name": "{baby_name} sleep today"
+      },
+      "sleep_sessions_today_baby": {
+        "name": "{baby_name} sleep sessions today"
       }
     },
     "binary_sensor": {

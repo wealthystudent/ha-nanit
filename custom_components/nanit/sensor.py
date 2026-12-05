@@ -173,16 +173,33 @@ type CareLogAttributes = dict[str, str | float | int | None]
 DIAPER_CHANGE_TYPES = ("pee", "poo", "mixed", "dry")
 
 
+def _has_care_logs(data: CareLogData) -> bool:
+    return bool(data.latest)
+
+
+def _has_sleep(data: CareLogData) -> bool:
+    return bool(data.sleep_records)
+
+
 @dataclass(frozen=True, kw_only=True)
 class NanitCareLogSensorDescription(SensorEntityDescription):
-    """Description for Care Log sensors."""
+    """Description for Care Log sensors.
+
+    ``in_use_fn`` says whether a first fetch shows the account uses what
+    the sensor reports, which decides whether it is enabled by default.
+    """
 
     value_fn: Callable[[CareLogData], datetime | float | int | None]
     attrs_fn: Callable[[CareLogData], CareLogAttributes] | None = None
+    in_use_fn: Callable[[CareLogData], bool] = _has_care_logs
 
 
 def _time(log: CareLog | None) -> datetime | None:
     return dt_util.utc_from_timestamp(log.timestamp) if log is not None else None
+
+
+def _moment(timestamp: float | None) -> datetime | None:
+    return dt_util.utc_from_timestamp(timestamp) if timestamp is not None else None
 
 
 def _minutes(seconds: float | None) -> float | None:
@@ -315,6 +332,48 @@ CARE_LOG_SENSORS: tuple[NanitCareLogSensorDescription, ...] = (
         value_fn=lambda data: round(
             sum(_pumped_ml(log) or 0.0 for log in _today(data, CARE_LOG_PUMPING)), 1
         ),
+    ),
+    # Sleep, from the camera's sessions and the naps logged by hand (see
+    # care_log_sleep). The last length is in minutes, as most of a day's
+    # sleeps are naps; the day's total is in hours. Both are durations, so a
+    # user can show them in another unit.
+    NanitCareLogSensorDescription(
+        key="last_fell_asleep",
+        translation_key="last_fell_asleep",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda data: _moment(data.sleep.last_fell_asleep),
+        in_use_fn=_has_sleep,
+    ),
+    NanitCareLogSensorDescription(
+        key="last_woke_up",
+        translation_key="last_woke_up",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda data: _moment(data.sleep.last_woke_up),
+        in_use_fn=_has_sleep,
+    ),
+    NanitCareLogSensorDescription(
+        key="last_sleep_length",
+        translation_key="last_sleep_length",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        suggested_display_precision=0,
+        value_fn=lambda data: _minutes(data.sleep.last_sleep_length),
+        in_use_fn=_has_sleep,
+    ),
+    NanitCareLogSensorDescription(
+        key="sleep_today",
+        translation_key="sleep_today",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.HOURS,
+        suggested_display_precision=1,
+        value_fn=lambda data: round(data.sleep.sleep_today / 3600, 2),
+        in_use_fn=_has_sleep,
+    ),
+    NanitCareLogSensorDescription(
+        key="sleep_sessions_today",
+        translation_key="sleep_sessions_today",
+        value_fn=lambda data: data.sleep.sleep_sessions_today,
+        in_use_fn=_has_sleep,
     ),
 )
 
@@ -531,15 +590,17 @@ class NanitCareLogSensor(NanitCareLogEntity, SensorEntity):
             self._attr_translation_placeholders = {
                 "baby_name": baby_display_name(baby.name, baby.uid)
             }
-        # Not every family uses Care Logs. An account with no entries
-        # in the first fetch's lookback gets these registered disabled, so
-        # it isn't handed a set of sensors that never change. No data at all
-        # means the first fetch failed, which says nothing about the account,
-        # so they are registered enabled and stay unavailable until a fetch
-        # succeeds. This is only the default for a new registry entry: one
-        # already registered keeps whatever it was set to.
+        # Not every family uses Care Logs, or has sleep the camera may show.
+        # An account whose first fetch found nothing this sensor reports (no
+        # care entry, or no usable sleep record, in its lookback) gets it
+        # registered disabled, so it isn't handed a sensor that never
+        # changes. No data at all means the first fetch failed, which says
+        # nothing about the account, so it is registered enabled and stays
+        # unavailable until a fetch succeeds. This is only the default for a
+        # new registry entry: one already registered keeps whatever it was
+        # set to.
         data = coordinator.data
-        self._attr_entity_registry_enabled_default = data is None or bool(data.latest)
+        self._attr_entity_registry_enabled_default = data is None or description.in_use_fn(data)
 
     @property
     def native_value(self) -> datetime | float | int | None:

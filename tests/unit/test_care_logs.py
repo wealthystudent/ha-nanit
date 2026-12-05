@@ -36,7 +36,14 @@ from aionanit.exceptions import (
 from aionanit.models import BabiesFetch, Baby, CareLog, CareLogFetch
 from custom_components.nanit import sensor as sensor_module
 from custom_components.nanit.baby_code import baby_code
-from custom_components.nanit.const import CARE_LOG_POLL_INTERVAL, CARE_LOG_SEED_DAYS, DOMAIN
+from custom_components.nanit.care_log_sleep import NO_SLEEP
+from custom_components.nanit.const import (
+    CARE_LOG_POLL_INTERVAL,
+    CARE_LOG_SEED_DAYS,
+    CONF_READ_ONLY,
+    DOMAIN,
+    READ_ONLY_PLATFORMS,
+)
 from custom_components.nanit.coordinator import (
     CareLogData,
     CareLogRequestCoverage,
@@ -359,6 +366,186 @@ def test_other_kinds_and_the_request_coverage_do_not_change_what_the_sensors_sho
 
 
 # ---------------------------------------------------------------------------
+# Sleep, read from the same answer
+# ---------------------------------------------------------------------------
+
+SLEEP_KEYS = (
+    "last_fell_asleep",
+    "last_woke_up",
+    "last_sleep_length",
+    "sleep_today",
+    "sleep_sessions_today",
+)
+HOUR = 3600
+# A read at noon local, as the reader makes one: the last 24 hours, up to an hour ahead.
+NOON = MIDNIGHT + 12 * HOUR
+
+
+def _read(
+    logs: list[CareLog],
+    *,
+    start: float = NOON - 24 * HOUR,
+    at: float = NOON,
+    previous: CareLogData | None = None,
+) -> CareLogData:
+    """Summarise a fetch made at ``at``, which asked from ``start`` to an hour after ``at``."""
+    return build_care_log_data(
+        logs,
+        window_start=start,
+        day_start=DAY_START,
+        previous=previous,
+        request_coverage=CareLogRequestCoverage(start=int(start), end=int(at + HOUR)),
+        now=dt_util.utc_from_timestamp(at),
+    )
+
+
+def _nap(uid: str, start_s: float, end_s: float) -> CareLog:
+    """A nap logged by hand, from and to seconds after midnight."""
+    return _log(uid, "sleep", start_s, end_timestamp=MIDNIGHT + end_s)
+
+
+def _session(uid: str, start_s: float, end_s: float, status: str = "eligible") -> CareLog:
+    """A sleep session the camera saw, from and to seconds after midnight."""
+    return _log(uid, "auto_sleep", start_s, end_timestamp=MIDNIGHT + end_s, status=status)
+
+
+def test_reading_sleep_leaves_every_care_field_as_it_was() -> None:
+    """Two reads of an answer with sleep in it: the care fields are those of a summary without."""
+    answer = [
+        *DAY.entries,
+        _session("c1", -3 * HOUR, 6.5 * HOUR),
+        _nap("s1", 9 * HOUR, 10.5 * HOUR),
+        _nap("s2", -13 * HOUR, -11 * HOUR),  # dated before the later read's range
+    ]
+    later = NOON + 300
+    first = _read(answer, start=SEED_START)
+    second = _read(answer, start=later - 24 * HOUR, at=later, previous=first)
+    care_first = build_care_log_data(
+        answer,
+        window_start=SEED_START,
+        day_start=DAY_START,
+        previous=None,
+        request_coverage=first.request_coverage,
+    )
+    care_second = build_care_log_data(
+        answer,
+        window_start=later - 24 * HOUR,
+        day_start=DAY_START,
+        previous=care_first,
+        request_coverage=second.request_coverage,
+    )
+
+    for read, care_only in ((first, care_first), (second, care_second)):
+        assert read.sleep_records
+        assert read.sleep != NO_SLEEP
+        assert dataclasses.replace(read, sleep=NO_SLEEP, sleep_records=()) == care_only
+
+
+def test_a_redated_entry_is_judged_as_on_main_with_sleep_in_the_answer() -> None:
+    """Pinned outright, so a rule the care and sleep steps shared couldn't change it unseen.
+
+    A bottle from before the later read's range turns up inside it: the
+    next read looks back 7 days again, and the new copy counts.
+    """
+    bottle = _log("b1", "bottle_feed", -13 * HOUR, feed_amount_ml=90.0)
+    redated = _log("b1", "bottle_feed", 600, feed_amount_ml=90.0)
+    sleep = [_session("c1", -3 * HOUR, 6.5 * HOUR), _nap("s1", 9 * HOUR, 10.5 * HOUR)]
+    later = NOON + 300
+
+    first = _read([bottle, *sleep], start=SEED_START)
+    second = _read([redated, *sleep], start=later - 24 * HOUR, at=later, previous=first)
+
+    assert first.entries == (bottle,)
+    assert second.needs_seed is True
+    assert second.entries == (redated,)
+    assert second.before_window == {}
+    assert second.latest == {"bottle_feed": redated}
+    assert second.today == (redated,)
+    assert second.sleep_records
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["bottle_first", "session_first"])
+def test_a_camera_session_from_before_the_range_leaves_a_bottle_with_its_uid_in_place(
+    reverse: bool,
+) -> None:
+    """Nanit returns a session begun before the range whole: the care sensors leave it out."""
+    bottle = _log("x1", "bottle_feed", 600, feed_amount_ml=90.0)
+    session = _session("x1", -13 * HOUR, -11 * HOUR)  # the range starts at -12 hours
+
+    data = _read([bottle, session][:: -1 if reverse else 1])
+
+    assert data.entries == (bottle,)
+    assert data.latest == {"bottle_feed": bottle}
+    assert len(data.sleep_records) == 1
+    assert data.sleep.last_woke_up == MIDNIGHT - 11 * HOUR
+    # Its start may be where Nanit cut it.
+    assert data.sleep.last_fell_asleep is None
+    assert data.sleep.last_sleep_length is None
+
+
+def test_a_nap_dated_outside_the_range_is_left_out_and_displaces_nothing() -> None:
+    nap = _nap("s1", 2 * HOUR, 3 * HOUR)
+    # Begun before the range (which starts at -12 hours), though it ends inside it.
+    begun_before = _nap("s2", -12.5 * HOUR, -11 * HOUR)
+    # A copy of the first dated after the range (which ends at 13 hours): as
+    # the copy that starts later, it would be the one chosen.
+    later_copy = _nap("s1", 13.5 * HOUR, 14 * HOUR)
+
+    data = _read([nap, begun_before, later_copy])
+
+    assert len(data.sleep_records) == 1
+    assert data.sleep.last_sleep_length == HOUR
+    assert data.sleep.sleep_today == HOUR
+    assert data.sleep.sleep_sessions_today == 1
+
+
+def test_a_camera_session_that_does_not_reach_into_the_range_is_left_out() -> None:
+    data = _read([_session("c1", -14 * HOUR, -12.5 * HOUR)])
+
+    assert data.sleep_records == ()
+    assert data.sleep == NO_SLEEP
+
+
+def test_a_camera_session_begun_before_the_range_counts_since_midnight() -> None:
+    """The care sensors leave it out; its time since midnight counts, but not as a session."""
+    coverage = CareLogRequestCoverage(start=int(MIDNIGHT), end=int(MIDNIGHT + 3600))
+    session = _log("s1", "auto_sleep", -96, end_timestamp=MIDNIGHT + 1884, status="eligible")
+    bottle = _log("b1", "bottle_feed", 600, feed_amount_ml=90.0)
+
+    data = build_care_log_data(
+        [session, bottle],
+        window_start=MIDNIGHT,
+        day_start=DAY_START,
+        previous=None,
+        request_coverage=coverage,
+        now=dt_util.utc_from_timestamp(MIDNIGHT + 2400),
+    )
+
+    assert data.entries == (bottle,)
+    assert data.sleep.sleep_today == 1884
+    assert data.sleep.sleep_sessions_today == 0
+    assert data.sleep.last_woke_up == MIDNIGHT + 1884
+    assert data.sleep.last_fell_asleep is None
+
+
+@pytest.mark.parametrize("given", ["bounds", "time"])
+def test_no_sleep_without_both_the_bounds_and_the_time_of_the_fetch(given: str) -> None:
+    coverage = CareLogRequestCoverage(start=int(SEED_START), end=int(NOON + HOUR))
+
+    data = build_care_log_data(
+        [_nap("s1", 2 * HOUR, 3 * HOUR)],
+        window_start=SEED_START,
+        day_start=DAY_START,
+        previous=None,
+        request_coverage=coverage if given == "bounds" else None,
+        now=dt_util.utc_from_timestamp(NOON) if given == "time" else None,
+    )
+
+    assert data.sleep == NO_SLEEP
+    assert data.sleep_records == ()
+
+
+# ---------------------------------------------------------------------------
 # NanitCareLogCoordinator
 # ---------------------------------------------------------------------------
 
@@ -623,6 +810,88 @@ async def test_auth_error_starts_reauth(hass: HomeAssistant) -> None:
     assert fetch.await_count == 1
 
 
+def _sleep_readings(coordinator: NanitCareLogCoordinator) -> dict[str, Any]:
+    """What the five sleep sensors of the reader's baby show."""
+    return {
+        description.key: NanitCareLogSensor(
+            coordinator, description, entry_id="entry_1", camera_uid="cam_1"
+        ).native_value
+        for description in CARE_LOG_SENSORS
+        if description.key in SLEEP_KEYS
+    }
+
+
+async def test_a_nap_begun_before_a_later_reads_range_keeps_its_length(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Nanit finds a nap logged by hand by its start: one begun before the range is kept."""
+    local = dt_util.get_default_time_zone()
+    nap = CareLog(
+        uid="s1",
+        log_type="sleep",
+        timestamp=datetime(2026, 11, 19, 13, 0, tzinfo=local).timestamp(),
+        end_timestamp=datetime(2026, 11, 19, 15, 0, tzinfo=local).timestamp(),
+        baby_uid="baby_1",
+    )
+    freezer.move_to(datetime(2026, 11, 19, 16, 0, tzinfo=local))
+    fetch = _calendar([nap])
+    coordinator = _coordinator(hass, fetch)
+    await coordinator.async_refresh()
+    assert _sleep_readings(coordinator) == {
+        "last_fell_asleep": None,  # a nap logged by hand gives no times
+        "last_woke_up": None,
+        "last_sleep_length": 120.0,
+        "sleep_today": 2.0,
+        "sleep_sessions_today": 1,
+    }
+
+    # The next afternoon the read asks for the last 24 hours, which begin
+    # after the nap began and before it ended: Nanit no longer returns it.
+    freezer.move_to(datetime(2026, 11, 20, 14, 0, tzinfo=local))
+    await coordinator.async_refresh()
+
+    assert nap.timestamp < _requested_start(fetch) < (nap.end_timestamp or 0)
+    assert _sleep_readings(coordinator) == {
+        "last_fell_asleep": None,
+        "last_woke_up": None,
+        "last_sleep_length": 120.0,
+        "sleep_today": 0.0,
+        "sleep_sessions_today": 0,
+    }
+
+
+async def test_a_night_logged_by_hand_still_counts_since_midnight_in_the_evening(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """24 hours after the night began, the read no longer reaches its start."""
+    local = dt_util.get_default_time_zone()
+    night = CareLog(
+        uid="s1",
+        log_type="sleep",
+        timestamp=datetime(2026, 11, 19, 20, 0, tzinfo=local).timestamp(),
+        end_timestamp=datetime(2026, 11, 20, 6, 30, tzinfo=local).timestamp(),
+        baby_uid="baby_1",
+    )
+    freezer.move_to(datetime(2026, 11, 20, 7, 0, tzinfo=local))
+    fetch = _calendar([night])
+    coordinator = _coordinator(hass, fetch)
+    await coordinator.async_refresh()
+    morning = _sleep_readings(coordinator)
+    assert morning == {
+        "last_fell_asleep": None,
+        "last_woke_up": None,
+        "last_sleep_length": 630.0,
+        "sleep_today": 6.5,  # since midnight
+        "sleep_sessions_today": 0,  # it began yesterday
+    }
+
+    freezer.move_to(datetime(2026, 11, 20, 21, 0, tzinfo=local))
+    await coordinator.async_refresh()
+
+    assert _requested_start(fetch) > night.timestamp
+    assert _sleep_readings(coordinator) == morning
+
+
 # ---------------------------------------------------------------------------
 # Sensors
 # ---------------------------------------------------------------------------
@@ -826,6 +1095,77 @@ def test_sensors_are_enabled_for_an_account_with_care_logs() -> None:
 
 def test_sensors_are_disabled_for_an_account_without_care_logs() -> None:
     assert _sensor("last_diaper_change", _summary([])).entity_registry_enabled_default is False
+
+
+def test_the_sleep_sensors_are_five_more_in_the_one_list() -> None:
+    """One list of 13: the clean-up of a departed baby's sensors reads the same keys."""
+    assert len(CARE_LOG_SENSORS) == 13
+    assert tuple(description.key for description in CARE_LOG_SENSORS[8:]) == SLEEP_KEYS
+
+
+def test_sleep_sensor_values_units_and_classes() -> None:
+    # A morning: a night the camera saw, then a nap logged by hand.
+    sleepy = _read([_session("c1", -3 * HOUR, 6.5 * HOUR), _nap("s1", 9 * HOUR, 10.5 * HOUR)])
+    fell = _sensor("last_fell_asleep", sleepy)
+    woke = _sensor("last_woke_up", sleepy)
+    length = _sensor("last_sleep_length", sleepy)
+    today = _sensor("sleep_today", sleepy)
+    sessions = _sensor("sleep_sessions_today", sleepy)
+
+    # The times are the camera's; the nap is the last sleep.
+    assert fell.native_value == dt_util.utc_from_timestamp(MIDNIGHT - 3 * HOUR)
+    assert woke.native_value == dt_util.utc_from_timestamp(MIDNIGHT + 6.5 * HOUR)
+    assert length.native_value == 90.0
+    assert today.native_value == 8.0  # 6.5 hours since midnight, and the nap
+    assert sessions.native_value == 1  # the night began yesterday
+    for sensor in (fell, woke):
+        assert sensor.entity_description.device_class == SensorDeviceClass.TIMESTAMP
+        assert sensor.entity_description.native_unit_of_measurement is None
+    assert length.entity_description.device_class == SensorDeviceClass.DURATION
+    assert length.entity_description.native_unit_of_measurement == UnitOfTime.MINUTES
+    assert length.entity_description.suggested_display_precision == 0
+    assert today.entity_description.device_class == SensorDeviceClass.DURATION
+    assert today.entity_description.native_unit_of_measurement == UnitOfTime.HOURS
+    assert today.entity_description.suggested_display_precision == 1
+    assert sessions.entity_description.device_class is None
+    assert sessions.entity_description.native_unit_of_measurement is None
+    for key in SLEEP_KEYS:
+        sensor = _sensor(key, sleepy)
+        assert sensor.unique_id == f"entry_1_{baby_code('baby_1')}_{key}"
+        assert sensor.entity_description.translation_key == key
+        assert sensor.extra_state_attributes is None
+        assert sensor.last_reset is None
+
+
+def test_sleep_sensors_without_sleep_read_zero_and_unknown() -> None:
+    data = _read([_log("d1", "diaper_change", 600)])
+
+    assert {key: _sensor(key, data).native_value for key in SLEEP_KEYS} == {
+        "last_fell_asleep": None,
+        "last_woke_up": None,
+        "last_sleep_length": None,
+        "sleep_today": 0.0,
+        "sleep_sessions_today": 0,
+    }
+
+
+@pytest.mark.parametrize("key", SLEEP_KEYS)
+def test_sleep_sensors_are_enabled_by_usable_sleep_alone(key: str) -> None:
+    """The care sensors keep their own rule."""
+    sleep_only = _read([_nap("s1", 2 * HOUR, 3 * HOUR)])
+    # A care entry, a session Nanit doesn't mark eligible, and a nap without an end.
+    no_usable_sleep = _read(
+        [
+            _log("d1", "diaper_change", 600),
+            _session("c1", -3 * HOUR, 6 * HOUR, status="not_eligible"),
+            _log("s2", "sleep", 7 * HOUR),
+        ]
+    )
+
+    assert _sensor(key, sleep_only).entity_registry_enabled_default is True
+    assert _sensor(key, no_usable_sleep).entity_registry_enabled_default is False
+    assert _sensor("last_diaper_change", sleep_only).entity_registry_enabled_default is False
+    assert _sensor("last_diaper_change", no_usable_sleep).entity_registry_enabled_default is True
 
 
 # ---------------------------------------------------------------------------
@@ -1594,7 +1934,9 @@ async def test_two_sign_ins_seeing_one_baby_each_keep_working_sensors(
 ) -> None:
     freezer.move_to("2026-11-20T18:00:00+00:00")
     diaper = _diaper("baby_1")
-    answers: dict[str, list[Any]] = {"baby_1": [[diaper]]}
+    # With sleep too, so that every care sensor is switched on.
+    night = _night()
+    answers: dict[str, list[Any]] = {"baby_1": [[diaper, night]]}
     calendar = _answers(answers)
     first = _hub_entry(hass)
     second = MockConfigEntry(
@@ -1618,7 +1960,7 @@ async def test_two_sign_ins_seeing_one_baby_each_keep_working_sensors(
 
     assert await hass.config_entries.async_unload(first.entry_id)
     newer = dataclasses.replace(diaper, uid="d9", timestamp=diaper.timestamp + 30)
-    answers["baby_1"] = [[diaper, newer]]
+    answers["baby_1"] = [[diaper, newer, night]]
     await _next_poll(hass, freezer)
 
     assert hass.states.get(last_two.entity_id).state == (
@@ -1635,10 +1977,11 @@ async def test_no_care_sensor_id_or_name_holds_the_baby_uid(
     with_camera = Baby(uid="zqcamerababy5521", name="Nursery", camera_uid="cam_1")
     unnamed = Baby(uid="zqunnamedbaby8834", name="", camera_uid="")
     mock_nanit_client.async_get_babies.return_value = [with_camera, unnamed]
+    # With sleep too, so that every care sensor is switched on and shown.
     calendar = _answers(
         {
-            with_camera.uid: [[_diaper(with_camera.uid)]],
-            unnamed.uid: [[_diaper(unnamed.uid, uid="d2")]],
+            with_camera.uid: [[_diaper(with_camera.uid), _night(with_camera.uid)]],
+            unnamed.uid: [[_diaper(unnamed.uid, uid="d2"), _night(unnamed.uid)]],
         }
     )
     entry = _hub_entry(hass)
@@ -1684,8 +2027,300 @@ async def test_unload_stops_every_reader(
     assert hub.care_log_coordinators == {}
 
 
+def _night(baby_uid: str = "baby_1") -> CareLog:
+    """A night the camera saw: ten hours, ended an hour ago."""
+    now = dt_util.utcnow().timestamp()
+    return CareLog(
+        uid="c1",
+        log_type="auto_sleep",
+        timestamp=now - 11 * 3600,
+        baby_uid=baby_uid,
+        end_timestamp=now - 3600,
+        status="eligible",
+    )
+
+
+async def test_sleep_sensors_are_unavailable_after_a_failed_first_fetch_until_a_poll_succeeds(
+    hass: HomeAssistant, mock_nanit_client, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to("2026-11-20T18:00:00+00:00")  # 10:00 local
+    night = _night()
+    calendar = _answers({"baby_1": [NanitConnectionError("Calendar fetch failed"), [night]]})
+    entry = _hub_entry(hass)
+
+    assert await _set_up(hass, entry, mock_nanit_client, calendar)
+
+    registry = er.async_get(hass)
+    for key in SLEEP_KEYS:
+        entity_id = _care_entity_id(hass, "baby_1", key)
+        registry_entry = registry.async_get(entity_id)
+        assert registry_entry is not None
+        assert registry_entry.disabled_by is None, key
+        assert hass.states.get(entity_id).state == STATE_UNAVAILABLE, key
+
+    await _next_poll(hass, freezer)
+
+    def state(key: str) -> Any:
+        return hass.states.get(_care_entity_id(hass, "baby_1", key))
+
+    assert state("last_fell_asleep").state == (
+        dt_util.utc_from_timestamp(night.timestamp).isoformat()
+    )
+    assert state("last_woke_up").state == (
+        dt_util.utc_from_timestamp(night.end_timestamp or 0).isoformat()
+    )
+    length = state("last_sleep_length")
+    assert float(length.state) == 600.0
+    assert length.attributes["unit_of_measurement"] == UnitOfTime.MINUTES
+    assert length.attributes["device_class"] == SensorDeviceClass.DURATION
+    today = state("sleep_today")
+    # From local midnight (08:00 UTC) until the night ended at 17:00 UTC.
+    assert float(today.state) == 9.0
+    assert today.attributes["unit_of_measurement"] == UnitOfTime.HOURS
+    assert state("sleep_sessions_today").state == "0"
+    for key in SLEEP_KEYS:
+        assert "state_class" not in state(key).attributes, key
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("found", ["care_entries_only", "sleep_only"])
+async def test_sleep_sensors_are_registered_enabled_only_when_the_first_fetch_has_sleep(
+    hass: HomeAssistant, mock_nanit_client, freezer: FrozenDateTimeFactory, found: str
+) -> None:
+    """A session Nanit doesn't mark eligible is no sleep; the care sensors keep their own rule."""
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    if found == "sleep_only":
+        answer = [_night()]
+    else:
+        answer = [_diaper("baby_1"), dataclasses.replace(_night(), status="not_eligible")]
+    entry = _hub_entry(hass)
+
+    assert await _set_up(hass, entry, mock_nanit_client, _answers({"baby_1": [answer]}))
+
+    off = er.RegistryEntryDisabler.INTEGRATION
+    sleep_disabled = None if found == "sleep_only" else off
+    care_disabled = off if found == "sleep_only" else None
+    registry = er.async_get(hass)
+    care_keys = [d.key for d in CARE_LOG_SENSORS if d.key not in SLEEP_KEYS]
+    for key in (*SLEEP_KEYS, *care_keys):
+        registry_entry = registry.async_get(_care_entity_id(hass, "baby_1", key))
+        assert registry_entry is not None
+        expected = sleep_disabled if key in SLEEP_KEYS else care_disabled
+        assert registry_entry.disabled_by is expected, key
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_sleep_sensors_exist_in_read_only_mode(
+    hass: HomeAssistant, mock_nanit_client, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data=mock_entry_data_v2(),
+        options={CONF_READ_ONLY: True},
+        version=2,
+        unique_id=MOCK_EMAIL,
+    )
+    entry.add_to_hass(hass)
+    # Read-only mode keeps the sensor platform; only that one is set up here.
+    assert Platform.SENSOR in READ_ONLY_PLATFORMS
+
+    with patch("custom_components.nanit.READ_ONLY_PLATFORMS", [Platform.SENSOR]):
+        assert await _set_up(hass, entry, mock_nanit_client, _answers({"baby_1": [[_night()]]}))
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.runtime_data.platforms == [Platform.SENSOR]
+    length = hass.states.get(_care_entity_id(hass, "baby_1", "last_sleep_length"))
+    assert float(length.state) == 600.0
+    for key in SLEEP_KEYS:
+        state = hass.states.get(_care_entity_id(hass, "baby_1", key))
+        assert state is not None, key
+        assert state.state != STATE_UNAVAILABLE, key
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_baby_without_a_camera_gets_sleep_sensors_named_after_it(
+    hass: HomeAssistant, mock_nanit_client, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    no_camera = Baby(uid="baby_4", name="Spare room", camera_uid="")
+    mock_nanit_client.async_get_babies.return_value = [MOCK_BABY_1, no_camera]
+    calendar = _answers({"baby_1": [[]], "baby_4": [[_night("baby_4")]]})
+    entry = _hub_entry(hass)
+
+    assert await _set_up(hass, entry, mock_nanit_client, calendar)
+
+    names = {
+        "last_fell_asleep": "Spare room last fell asleep",
+        "last_woke_up": "Spare room last woke up",
+        "last_sleep_length": "Spare room last sleep length",
+        "sleep_today": "Spare room sleep today",
+        "sleep_sessions_today": "Spare room sleep sessions today",
+    }
+    registry = er.async_get(hass)
+    for key, name in names.items():
+        entity_id = _care_entity_id(hass, "baby_4", key)
+        assert entity_id == "sensor." + name.lower().replace(" ", "_")
+        registry_entry = registry.async_get(entity_id)
+        assert registry_entry is not None
+        assert registry_entry.device_id is None
+        state = hass.states.get(entity_id)
+        assert state.name == name
+        assert state.state != STATE_UNAVAILABLE
+    length = hass.states.get(_care_entity_id(hass, "baby_4", "last_sleep_length"))
+    assert float(length.state) == 600.0
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_two_sign_ins_seeing_one_baby_each_get_its_sleep_sensors(
+    hass: HomeAssistant, mock_nanit_client, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    calendar = _answers({"baby_1": [[_night()]]})
+    first = _hub_entry(hass)
+    second = MockConfigEntry(
+        domain=DOMAIN,
+        data={**mock_entry_data_v2(), "email": "other@example.com"},
+        version=2,
+        unique_id="other@example.com",
+    )
+    second.add_to_hass(hass)
+    # Setting the integration up loads both entries.
+    assert await _set_up(hass, first, mock_nanit_client, calendar)
+    assert first.state is second.state is ConfigEntryState.LOADED
+
+    ones = _care_registry_entries(hass, first, "baby_1")
+    twos = _care_registry_entries(hass, second, "baby_1")
+    assert not set(ones) & set(twos)
+    for registered in (ones, twos):
+        assert len(registered) == len(CARE_LOG_SENSORS)
+        (length,) = (reg for uid, reg in registered.items() if uid.endswith("_last_sleep_length"))
+        assert float(hass.states.get(length.entity_id).state) == 600.0
+    assert await hass.config_entries.async_unload(first.entry_id)
+    assert await hass.config_entries.async_unload(second.entry_id)
+
+
+@pytest.mark.parametrize(
+    ("held", "quiet_polls"),
+    [
+        (NanitRequestRefused("Calendar fetch", 403), 11),
+        (NanitRateLimited("Calendar fetch", 1200), 3),
+    ],
+    ids=["refused", "throttled"],
+)
+async def test_a_refusal_or_throttling_holds_the_sleep_sensors_like_the_others(
+    hass: HomeAssistant,
+    mock_nanit_client,
+    freezer: FrozenDateTimeFactory,
+    held: NanitRequestRefused,
+    quiet_polls: int,
+) -> None:
+    """Unavailable, with no extra request; the next answer gives them back."""
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    night = _night()
+    calendar = _scripted([[_diaper("baby_1"), night], held, [_diaper("baby_1"), night]])
+    entry = _hub_entry(hass)
+    assert await _set_up(hass, entry, mock_nanit_client, calendar)
+    length = _care_entity_id(hass, "baby_1", "last_sleep_length")
+    assert float(hass.states.get(length).state) == 600.0
+
+    await _next_poll(hass, freezer)
+    assert calendar.await_count == 2
+    for description in CARE_LOG_SENSORS:
+        state = hass.states.get(_care_entity_id(hass, "baby_1", description.key))
+        assert state.state == STATE_UNAVAILABLE, description.key
+
+    await _polls(hass, freezer, quiet_polls)
+    assert calendar.await_count == 2
+    await _next_poll(hass, freezer)
+    assert calendar.await_count == 3
+    assert float(hass.states.get(length).state) == 600.0
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+def _care_unique_id(entry: MockConfigEntry, baby_uid: str, key: str) -> str:
+    return f"{entry.entry_id}_{baby_code(baby_uid)}_{key}"
+
+
+def _register_the_eight(
+    hass: HomeAssistant, entry: MockConfigEntry, baby_uid: str
+) -> dict[str, str]:
+    """Register the care sensors a release before sleep gave a baby: key -> entity id."""
+    registry = er.async_get(hass)
+    return {
+        description.key: registry.async_get_or_create(
+            "sensor", DOMAIN, _care_unique_id(entry, baby_uid, description.key), config_entry=entry
+        ).entity_id
+        for description in CARE_LOG_SENSORS
+        if description.key not in SLEEP_KEYS
+    }
+
+
+@pytest.mark.parametrize("sleep_found", [True, False], ids=["sleep_found", "no_sleep_found"])
+async def test_an_upgrade_adds_the_sleep_sensors_and_removes_a_departed_babys_sensors(
+    hass: HomeAssistant, mock_nanit_client, freezer: FrozenDateTimeFactory, sleep_found: bool
+) -> None:
+    """From a release before sleep: eight for the listed baby, eight of one no longer listed."""
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    entry = _hub_entry(hass)
+    listed = _register_the_eight(hass, entry, "baby_1")
+    departed = _register_the_eight(hass, entry, "baby_2")
+    assert len(listed) == len(departed) == 8
+    answer = [_diaper("baby_1"), _night()] if sleep_found else [_diaper("baby_1")]
+
+    assert await _set_up(hass, entry, mock_nanit_client, _answers({"baby_1": [answer]}))
+
+    registry = er.async_get(hass)
+    registered = _care_registry_entries(hass, entry, "baby_1")
+    assert len(registered) == 13
+    # The eight keep their entity ids.
+    for key, entity_id in listed.items():
+        assert registered[_care_unique_id(entry, "baby_1", key)].entity_id == entity_id
+    # Five more, switched on only when the first read found sleep.
+    for key in SLEEP_KEYS:
+        added = registered[_care_unique_id(entry, "baby_1", key)]
+        assert added.disabled_by is (None if sleep_found else er.RegistryEntryDisabler.INTEGRATION)
+    # The departed baby's are removed.
+    for key, entity_id in departed.items():
+        unique_id = _care_unique_id(entry, "baby_2", key)
+        assert registry.async_get_entity_id("sensor", DOMAIN, unique_id) is None
+        assert hass.states.get(entity_id) is None
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_departed_babys_sensors_wait_while_a_listed_baby_lacks_one(
+    hass: HomeAssistant, mock_nanit_client, freezer: FrozenDateTimeFactory
+) -> None:
+    """A start that registers fewer than the clean-up's list removes nothing yet."""
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    entry = _hub_entry(hass)
+    _register_the_eight(hass, entry, "baby_1")
+    departed = _register_the_eight(hass, entry, "baby_2")
+    calendar = _answers({"baby_1": [[_diaper("baby_1"), _night()]]})
+    registry = er.async_get(hass)
+
+    def left() -> int:
+        return sum(
+            registry.async_get_entity_id("sensor", DOMAIN, _care_unique_id(entry, "baby_2", key))
+            is not None
+            for key in departed
+        )
+
+    fewer = tuple(d for d in CARE_LOG_SENSORS if d.key != "sleep_today")
+    with patch("custom_components.nanit.sensor.CARE_LOG_SENSORS", fewer):
+        assert await _set_up(hass, entry, mock_nanit_client, calendar)
+    assert len(_care_registry_entries(hass, entry, "baby_1")) == 12
+    assert left() == 8
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    assert await _set_up(hass, entry, mock_nanit_client, calendar)
+    assert len(_care_registry_entries(hass, entry, "baby_1")) == 13
+    assert left() == 0
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
 _WITH_DROPPED_ROWS = build_care_log_data(
-    [_log("s1", "sleep", 60), _log("d1", "diaper_change", 600)],
+    [_nap("s1", 60, 1800), _log("d1", "diaper_change", 600)],
     window_start=SEED_START,
     day_start=DAY_START,
     previous=None,
@@ -1693,6 +2328,8 @@ _WITH_DROPPED_ROWS = build_care_log_data(
     request_coverage=CareLogRequestCoverage(
         start=int(SEED_START), end=int(MIDNIGHT + 3600), dropped=4
     ),
+    # Read after the nap ended, so it is a sleep record kept for the next read.
+    now=dt_util.utc_from_timestamp(MIDNIGHT + 3000),
 )
 
 
@@ -1721,6 +2358,9 @@ async def test_diagnostics_report_only_whether_there_are_care_logs(
 
     result = await async_get_config_entry_diagnostics(MagicMock(), entry)
 
+    # One answer holds sleep: none of it is in the diagnostics.
+    assert _WITH_DROPPED_ROWS.sleep_records
+    assert _WITH_DROPPED_ROWS.sleep != NO_SLEEP
     assert result["cameras"]["camera_0"]["care_log_coordinator"] == {
         "last_update_success": True,
         "last_exception": None,

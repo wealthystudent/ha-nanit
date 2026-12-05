@@ -1,10 +1,10 @@
 # Testing: Care Logs
 
-Step-by-step guide to check the care log sensors, calendar and long-term statistics against the Nanit app, with the dev HA instance.
+Step-by-step guide to check the care log and sleep sensors, the calendar and the long-term statistics against the Nanit app, with the dev HA instance.
 
 **Related:** PR #220, Issue #49
 
-You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed) and some entries from the last few days. Part 6 logs one test entry in the Nanit app and deletes it again; nothing else changes your data.
+You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed), some entries from the last few days, and a night the camera saw, ideally last night. Part 6 logs a test diaper change and a test nap in the Nanit app and deletes them again; nothing else changes your data.
 
 ---
 
@@ -49,6 +49,16 @@ Open the baby's camera device. A baby without a camera has no device: find its s
 
 The app's own list rounds some amounts and drops seconds from nursing times, so a difference of a few mL or a minute is expected. If the account has no Care Logs from the last 7 days, the sensors are added disabled: enable them under **Entities**.
 
+Then the sleep sensors, against the app's sleep list:
+
+- [ ] Five sleep sensors: Last fell asleep, Last woke up, Last sleep length, Sleep today, Sleep sessions today
+- [ ] Last fell asleep matches the newest trusted start of a camera sleep that Nanit marks eligible (on the tested account, those of the last few days; the README says when a start isn't trusted)
+- [ ] Last woke up matches the newest end of an eligible camera sleep that the camera also ended (not one someone ended in the app)
+- [ ] Last sleep length matches the newest finished sleep's length (sleeps that overlap or touch count as one)
+- [ ] Sleep today and Sleep sessions today match today's sleep, counted from local midnight: a night that began before midnight adds only its part after midnight to the total, and counts as a session of the day it began
+
+The app groups a night its own way, so work today's total and count out from its list. If the account had no usable sleep from the last 7 days, the sleep sensors are added disabled: enable them under **Entities**.
+
 ---
 
 ## Part 4 — Calendar
@@ -58,6 +68,8 @@ Open **Calendar** and tick the baby's **Care log** calendar.
 - [ ] Today's entries match the app by kind, time and amount, such as "Bottle, 90 mL" or "Nursing, 15 min"
 - [ ] Opening a bottle shows when it was logged, but no note and no "Logged by"
 - [ ] With **Show notes and who logged each entry** ticked in the options, the bottle also shows its note and "Logged by" the person's name and relation
+- [ ] Last night's sleep, if Nanit marks it eligible, shows as "Sleep" with its length, such as "Sleep, 10 h 45 min", from when the camera saw the baby fall asleep to when it woke, described as "Detected by the camera" (or "Started by the camera, ended by hand" if someone ended it in the app)
+- [ ] For an eligible night the camera ended that crosses midnight: yesterday's day view, today's day view and the week view each show it once, with the same start and end
 
 ---
 
@@ -82,6 +94,16 @@ The first import reads the whole history in the background, a few seconds for a 
 - [ ] Within about 5 minutes: the sensor and the calendar drop it
 - [ ] By about 15 minutes past the next full hour: the bar drops it too (a lowered number waits for a second read, 5 minutes after the first, that agrees)
 
+3. In the app, log a finished nap dated earlier today, with a gap before and after it to any other sleep (a nap that starts as another sleep ends counts as part of it)
+
+- [ ] Within about 5 minutes, at the next poll: **Sleep today** and **Sleep sessions today** go up by the nap, **Last sleep length** shows its length if it is the newest sleep, and **Last fell asleep** and **Last woke up** don't change
+- [ ] Once 5 minutes have passed since the calendar last fetched today, reopen it: it shows "Nap" with its length and when it was logged
+
+4. Delete that nap in the app
+
+- [ ] Within about 5 minutes, at the next poll: the sleep sensors drop it
+- [ ] Once 5 minutes have passed since the calendar last fetched today, reopen it: the nap is gone
+
 ---
 
 ## Part 7 — Restart
@@ -90,7 +112,7 @@ The first import reads the whole history in the background, a few seconds for a 
 just dev restart
 ```
 
-- [ ] The sensors come back with the same values
+- [ ] On the same day, the sensors come back with the same values, unless the 7 days read after the restart no longer returns a sleep the integration remembered, whole and eligible (see the README)
 - [ ] The charts are unchanged
 
 ---

@@ -61,6 +61,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
+- 😴 Sleep: when the baby last fell asleep and woke up, how long the last sleep lasted, and today's sleep and sleep count, from the camera's sleep sessions and the naps logged in the app, which the care log calendar shows too (see [Sleep](#sleep))
 
 **Sound & Light Machine** (works standalone or paired with a camera):
 - Power, sound, and light switches
@@ -77,7 +78,7 @@ Some entities are disabled by default. Enable them in **Settings → Devices & S
 
 ## Care Logs
 
-The diaper changes, bottles, nursing and pumping sessions you log in the Nanit app's Care Logs show up as sensors for each baby: on the baby's camera device when that camera is set up, and otherwise on their own, named after the baby (such as "Spare room last diaper change"). A baby without a camera gets them too, once at least one camera or Sound & Light Machine on the account has set up. The sensors belong to the baby and to the sign-in: two sign-ins that see the same baby each get their own set, and a camera moved to another baby doesn't carry the first baby's sensors over. On startup or reload, if Nanit returns a complete, non-empty list of babies, the integration removes the care log sensors of babies no longer on that list, once every listed baby's own sensors are registered. Calendars follow the same rule separately. Care Logs don't need an Insights plan; Nanit offers them to Owner and Admin accounts. Naps, solids and medications aren't exposed yet.
+The diaper changes, bottles, nursing and pumping sessions you log in the Nanit app's Care Logs show up as sensors for each baby: on the baby's camera device when that camera is set up, and otherwise on their own, named after the baby (such as "Spare room last diaper change"). A baby without a camera gets them too, once at least one camera or Sound & Light Machine on the account has set up. The sensors belong to the baby and to the sign-in: two sign-ins that see the same baby each get their own set, and a camera moved to another baby doesn't carry the first baby's sensors over. On startup or reload, if Nanit returns a complete, non-empty list of babies, the integration removes the care log sensors of babies no longer on that list, once every listed baby's own sensors are registered. Calendars follow the same rule separately. Care Logs don't need an Insights plan; Nanit offers them to Owner and Admin accounts. Sleep has five sensors of its own (see [Sleep](#sleep)). Solids and medications aren't exposed yet.
 
 | Sensor | Shows |
 |---|---|
@@ -106,17 +107,44 @@ Like any sensor, these are kept in Home Assistant's history, visible to everyone
 
 **Settings → Devices & Services → Nanit → Configure → Care logs** has two choices: **Save diaper, feeding and pumping totals for long-term charts**, for the [care log statistics](#care-log-statistics), and **Show notes and who logged each entry**, for the [care log calendar](#care-log-calendar). Both are off until you turn them on, and setup doesn't ask about them. Changing either reloads the integration.
 
+### Sleep
+
+Five more sensors for each baby, next to the care log sensors, show sleep: the sessions the camera detects, and the naps logged by hand in the app.
+
+| Sensor | Shows |
+|---|---|
+| Last fell asleep | When the camera last saw the baby fall asleep |
+| Last woke up | When the camera last saw the baby wake up |
+| Last sleep length | How long the most recent finished sleep lasted, in minutes |
+| Sleep today | Hours asleep since midnight |
+| Sleep sessions today | How many sleeps began since midnight |
+
+Sleeps that overlap or touch, such as a camera session inside a nap you logged, count as one sleep for the length, the day's total and the count. Two camera sessions with a gap between them stay two sleeps, the way Nanit lists them, and the gap doesn't count toward the total, unless a nap you logged covers it. A night that began before midnight adds only its part after midnight to today's total, and counts as a session of the day it began. The two length sensors are durations, so you can show them in another unit in the entity's settings.
+
+What to know:
+
+- Nanit marks some camera sessions "eligible", and the integration uses only those, in the sensors and the calendar alike; it never checks the account's plan. On the account this was tested with, the eligible sessions were those of the last few days. Naps logged by hand are used whatever their mark.
+- A sleep counts once it has ended: a camera session shows up a few minutes after it ends, once Nanit has finished it and the next 5-minute poll reads it. There is no "asleep right now" sensor, and these can't stand in for one.
+- "Last fell asleep" and "Last woke up" come from the camera only. A nap logged by hand gives neither, and a camera session that someone ended in the app gives a fell asleep time but no woke up time, so the two can come from different sessions. Both kinds count toward the length, the day's total and the count.
+- After a restart or reload the sensors look back 7 days, and they remember a sleep for at most 7 days after it ended. A "last" sensor with no sleep in that time shows unknown.
+- Nanit can cut short a camera session that began before what the integration asked it for, so a session that began before, or within 30 minutes after, the start of what a poll asked for gives no fell asleep time or length. Polls after the first look back 24 hours, so once the latest camera session began more than 23½ hours ago, "Last fell asleep" shows the start of an earlier one and "Last sleep length" shows unknown until the next sleep. In practice that is a child who sleeps once a day, in the half hour or so before bedtime. After a restart it also applies to a session from the first half hour of the 7 days read.
+- Polls after the first look back 24 hours, or to midnight if that is further back. A nap logged, or moved to a time, further back than that shows up the next time a poll looks back 7 days, if it falls within them, as after a reload or after more than 24 hours without a successful poll. A sleep deleted in the app once the polls no longer see it (a nap that began before what they look back to, or a camera session that ended before it) stays in the sensors until a poll that can see it again (one that looks back 7 days), or until 7 days after it ended.
+- If the account had no usable sleep from the last 7 days when the sensors are first added, they are added disabled, like the other care log sensors. If Nanit can't be reached then, they are added enabled and show unavailable until a poll succeeds.
+- Sleep isn't in the long-term statistics. Home Assistant's history keeps the sensors' states like any sensor's.
+
 ### Care log calendar
 
-Each baby gets a read-only **Care log** calendar, on the camera's device (a baby without a camera gets one of its own, named after the baby). It shows the diaper changes, bottles, nursing and pumping sessions logged in the app, and any other kind of entry by its name. Sleep entries are not shown yet.
+Each baby gets a read-only **Care log** calendar, on the camera's device (a baby without a camera gets one of its own, named after the baby). It shows the diaper changes, bottles, nursing and pumping sessions logged in the app, sleep, and any other kind of entry by its name.
 
 - Each event's title is the kind and its main number, such as "Bottle, 30 mL" or "Nursing, 15 min". Volumes follow your unit system. The description has the rest: each side's minutes or amounts, and when the entry was logged.
 - Nursing runs for both sides' minutes together and pumping for its duration. A diaper change, a bottle, or an entry without a length is shown as a one-minute event from the moment it happened, cut short at midnight so it stays on its day, and just before the clocks go back. A range includes it when it happened inside the range. A session that crosses a backward clock change and is shorter than the amount the clocks go back would end before it started on the clock, which Home Assistant rejects, so it is shown the same way, with its real length still in its title (for pumping and other kinds, in its description).
 - Entries are fetched from Nanit when the calendar is opened or asked for a range, and kept in memory for up to 5 minutes, then dropped. Nothing is stored. A range of more than 25,000 entries is shown but not kept. Depending on the Home Assistant version, an open calendar view refreshes at each Care Logs poll, or only when you change the view or reload the page; an answer fetched less than 5 minutes earlier can be reused for it. If Nanit can't be reached, the calendar shows an error for that range. After Nanit refuses or throttles a request for the baby's Care Logs, the calendar shows that error without asking Nanit until the wait described above for the sensors is over. After a refusal it also stops showing what it kept or was still fetching. While Nanit throttles, an answer fetched less than 5 minutes earlier is still shown.
 - Nanit finds entries by when they started, so the calendar also asks for the 24 hours before the range, to catch a session that began earlier. A session that began more than 24 hours earlier can be missed. Nothing before 2014 or more than a year ahead is asked for, so a range outside those dates is empty.
+- Sleep runs from when it began to when it ended, except across the clocks going back, as above. A camera session is titled with its length, such as "Sleep, 7 h 30 min", and its description says "Detected by the camera", or "Started by the camera, ended by hand" when someone ended it in the app. A nap logged by hand is titled like "Nap, 45 min", and its description says when it was logged, when Nanit gives that time. A sleep still going on isn't shown, and neither is one longer than 24 hours.
+- Nanit cuts a camera session short at the edges of the time it is asked for, so each request the calendar sends (a long range is asked for in parts) also asks for up to 25 hours past its part of the range, but no further than an hour from now unless its part itself reaches further. The calendar shows a camera session only when Nanit returned it whole. A camera session that began more than 23 and a half hours before the range starts isn't shown.
 - The calendar never has a current event: its state is always off, so nothing from an entry reaches Home Assistant's history that way.
 
-With **Show notes and who logged each entry** on (it is off by default), each event's description also shows its note and "Logged by" the person's name and relation to the baby. Anyone who can read the calendar can see them, automations that use the calendar can copy them, and a voice assistant you expose the calendar to can receive them. On current Home Assistant versions a user needs read permission for the calendar; on 2025.12 any signed-in user can read calendar events. Home Assistant's debug logs and backups can hold copies of what an automation did with them. Home Assistant can also write a calendar answer, notes and names included, to its own log without any automation: with debug logging on for `homeassistant.components.websocket_api`, it logs every message it sends to an open calendar view, and when a browser can't keep up it logs an error that includes the last message waiting to be sent. Check the log before you share it. Even when this is off, the calendar shows care routines, times and amounts. Changing the choice reloads the integration and drops everything the calendar kept in memory.
+With **Show notes and who logged each entry** on (it is off by default), each event's description also shows its note and "Logged by" the person's name and relation to the baby (a camera session shows only its note: nobody logged it). Anyone who can read the calendar can see them, automations that use the calendar can copy them, and a voice assistant you expose the calendar to can receive them. On current Home Assistant versions a user needs read permission for the calendar; on 2025.12 any signed-in user can read calendar events. Home Assistant's debug logs and backups can hold copies of what an automation did with them. Home Assistant can also write a calendar answer, notes and names included, to its own log without any automation: with debug logging on for `homeassistant.components.websocket_api`, it logs every message it sends to an open calendar view, and when a browser can't keep up it logs an error that includes the last message waiting to be sent. Check the log before you share it. Even when this is off, the calendar shows care routines, times and amounts. Changing the choice reloads the integration and drops everything the calendar kept in memory.
 
 ### Care log statistics
 
@@ -164,7 +192,7 @@ Each camera has a **Restart camera** button in its device's Configuration sectio
 
 Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
 
-- You get the camera stream, temperature and humidity, motion and sound detection, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
+- You get the camera stream, temperature and humidity, motion and sound detection, the Care Logs and sleep sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
 - There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
@@ -244,7 +272,7 @@ How each piece of data reaches Home Assistant:
 - **Camera sensors** (temperature, humidity, night light, connectivity) arrive as push updates over the camera's WebSocket, so they update in real time.
 - **Motion and sound events** come from the Nanit cloud API, polled every 30 seconds.
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
-- **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours. A poll looks back 7 days again after more than 24 hours without a successful one. The care log calendar fetches the range it is asked for, in pieces of up to 90 days, and keeps the answer for up to 5 minutes.
+- **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours, or since midnight if that is longer. A poll looks back 7 days again after more than 24 hours without a successful one. The sleep sensors use the same polls. The care log calendar fetches the range it is asked for, from 24 hours before it, in requests of up to 90 days that each ask for up to 25 hours past their part of the range (but not past an hour from now, unless that part reaches further), and keeps the answer for up to 5 minutes.
 - **Sound & Light state** (power, sound, light, volume) arrives as push updates over the speaker's WebSocket, local or relay. A light 30 second poll reconciles state and refreshes battery and WiFi diagnostics. The firmware version is requested with the poll until known, then left alone.
 - **Video** streams on demand when a viewer opens the camera: straight from the camera over your network with [local streaming](#local-streaming), or through the Nanit cloud over RTMPS.
 

@@ -570,7 +570,9 @@
               "diaper_change": "Diaper",
               "bottle_feed": "Bottle",
               "nursing": "Nursing",
-              "pumping": "Pumping"
+              "pumping": "Pumping",
+              "sleep": "Sleep",
+              "nap": "Nap"
             }
           },
           "event_detail": {
@@ -581,7 +583,9 @@
               "duration": "Duration",
               "logged_at": "Logged at",
               "note": "Note",
-              "logged_by": "Logged by"
+              "logged_by": "Logged by",
+              "sleep_by_camera": "Detected by the camera",
+              "sleep_ended_by_hand": "Started by the camera, ended by hand"
             }
           },
           "diaper_type": {
@@ -598,7 +602,8 @@
             "state": {
               "milliliters": "mL",
               "fluid_ounces": "fl oz",
-              "minutes": "min"
+              "minutes": "min",
+              "hours": "h"
             }
           },
           "statistic_name": {

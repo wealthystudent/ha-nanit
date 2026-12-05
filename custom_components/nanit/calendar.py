@@ -7,6 +7,11 @@ current event, so nothing from an entry reaches its state or Home
 Assistant's history. Nanit's answer always holds each entry's note and who
 logged it; they are kept and shown only when the entry's "Show notes and
 who logged each entry" option is on.
+
+Sleep is shown too, as care_log_sleep allows: a nap logged by hand as it
+was logged, and a camera session marked eligible only as some request
+returned it whole. Each kind has its own list, so sleep never takes part in
+choosing one copy of a care entry.
 """
 
 from __future__ import annotations
@@ -37,6 +42,16 @@ from aionanit.models import CareLog, CareLogDetail
 
 from . import NanitConfigEntry
 from .baby_code import baby_code, baby_display_name
+from .care_log_sleep import (
+    SLEEP_EDGE_MARGIN,
+    SLEEP_KINDS,
+    SLEEP_MANUAL,
+    SleepRecord,
+    SleepSource,
+    camera_record,
+    canonical_naps,
+    nap_record,
+)
 from .const import DOMAIN, is_show_care_log_notes
 from .coordinator import (
     CARE_LOG_BOTTLE,
@@ -50,9 +65,6 @@ from .sanitize import display_name
 _LOGGER = logging.getLogger(__name__)
 
 PARALLEL_UPDATES = 0
-
-# Sleep entries are not shown yet: these kinds are skipped entirely.
-CARE_LOG_SLEEP_KINDS = frozenset({"sleep", "auto_sleep", "semi_auto_sleep"})
 
 # How long an entry without a usable length (a moment) is shown for, cut
 # short at the next local midnight so it never reaches into the next day,
@@ -78,7 +90,8 @@ CARE_LOG_AHEAD = timedelta(days=366)
 
 # The longest single request, and how many requests may run at once. A
 # range is fetched by this many workers taking its pieces in turn, so a
-# long range adds no more tasks than a short one.
+# long range adds no more tasks than a short one. A piece is shorter by
+# CARE_LOG_SLEEP_PAD, so that a request with it is no longer than this.
 CARE_LOG_MAX_PIECE = timedelta(days=90)
 CARE_LOG_MAX_IN_FLIGHT = 2
 
@@ -104,8 +117,22 @@ CARE_LOG_ROWS_PER_TURN = 200
 CARE_LOG_MAX_RANGES_IN_FLIGHT = CARE_LOG_CACHE_SIZE
 
 # A stated length longer than the reach-back can't be trusted to be shown
-# whole, and could overflow a date: such an entry is shown as a moment.
+# whole, and could overflow a date: such an entry is shown as a moment. A
+# sleep longer than this is not shown.
 _MAX_LENGTH = CARE_LOG_REACH_BACK
+
+# Nanit can cut a camera sleep session short near the edges of the range a
+# request asks for, so a session is shown only from a request that returned
+# it whole: starting at least SLEEP_EDGE_MARGIN after the request's start,
+# and ending at least that long before its end (see care_log_sleep). One
+# that starts less than the margin into a piece is taken from the request
+# before, so each request asks this much past the end of its piece: the
+# margin, the longest sleep shown, and the margin again. Never further than
+# CARE_LOG_SLEEP_PAD_LIMIT past now, where no sleep can have ended yet, nor
+# past the last second the range may ask for (_fetch_bounds), unless the
+# piece itself runs further.
+CARE_LOG_SLEEP_PAD = SLEEP_EDGE_MARGIN + _MAX_LENGTH + SLEEP_EDGE_MARGIN
+CARE_LOG_SLEEP_PAD_LIMIT = timedelta(hours=1)
 
 _DIAPER_TYPES = ("pee", "poo", "mixed", "dry")
 
@@ -140,12 +167,20 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class _Row:
-    """One fetched entry: its numbers, and its personal text when that was asked for."""
+    """One fetched entry: its numbers, and its personal text when that was asked for.
+
+    ``sleep`` is set on a sleep entry that may be shown, and only on one
+    (see _naps and _whole_sessions). Its printed form shows only its kind.
+    """
 
     log: CareLog
     detail: CareLogDetail | None
+    sleep: SleepRecord | None = None
+
+    def __repr__(self) -> str:
+        return f"<care log row: {self.log.log_type}>"
 
 
 class _Cached:
@@ -208,6 +243,11 @@ def _measured(value: str, unit: str) -> str:
 def _with_relation(name: str, relation: str) -> str:
     """Return a person's name with their relation to the baby: "Sam (dad)"."""
     return f"{name} ({relation})"
+
+
+def _hours_and_minutes(hours: str, minutes: str) -> str:
+    """Return a length in hours and minutes, each with its unit: "7 h 30 min"."""
+    return f"{hours} {minutes}"
 
 
 def _number(value: float, decimals: int = 1) -> str:
@@ -318,19 +358,66 @@ class _Formatter:
             and (seconds := _valid(log, "duration_s")) is not None
         ):
             lines.append(_field(texts.get("event_detail", "duration"), self.duration(seconds)))
-        if (logged_at := _moment(log.logged_at)) is not None:
-            time = dt_util.as_local(logged_at).strftime("%Y-%m-%d %H:%M")
-            lines.append(_phrase(texts.get("event_detail", "logged_at"), time))
-        detail = row.detail
-        if show_notes and detail is not None:
-            if detail.comment:
-                lines.append(_field(texts.get("event_detail", "note"), detail.comment))
-            if detail.user_name:
-                name = detail.user_name
-                if detail.user_relation:
-                    name = _with_relation(name, detail.user_relation)
-                lines.append(_phrase(texts.get("event_detail", "logged_by"), name))
+        lines.extend(self._logged_at(log))
+        if show_notes:
+            lines.extend(self._personal(row.detail, logged_by=True))
         return "\n".join(lines) if lines else None
+
+    def sleep_length(self, seconds: float) -> str:
+        """Return a sleep's length in whole minutes, as hours and minutes from an hour on.
+
+        A sleep of any length shows at least a minute.
+        """
+        hours, minutes = divmod(max(1, round(seconds / 60)), 60)
+        shown_minutes = _measured(str(minutes), self._texts.get("measurement", "minutes"))
+        if not hours:
+            return shown_minutes
+        shown_hours = _measured(str(hours), self._texts.get("measurement", "hours"))
+        return _hours_and_minutes(shown_hours, shown_minutes) if minutes else shown_hours
+
+    def sleep_summary(self, sleep: SleepRecord) -> str:
+        """Return a sleep's title: "Sleep" for the camera's, "Nap" for one logged by hand."""
+        key = "nap" if sleep.source is SleepSource.MANUAL else "sleep"
+        return _with_detail(self._texts.get("event_title", key), self.sleep_length(sleep.length))
+
+    def sleep_description(self, row: _Row, sleep: SleepRecord, show_notes: bool) -> str | None:
+        """Return how a sleep was recorded, and its note when notes are shown.
+
+        Who logged it only for a nap: nobody logged a camera session.
+        """
+        texts = self._texts
+        lines: list[str] = []
+        if sleep.source is SleepSource.CAMERA:
+            lines.append(texts.get("event_detail", "sleep_by_camera"))
+        elif sleep.source is SleepSource.CAMERA_STARTED:
+            lines.append(texts.get("event_detail", "sleep_ended_by_hand"))
+        else:
+            lines.extend(self._logged_at(row.log))
+        if show_notes:
+            lines.extend(self._personal(row.detail, logged_by=sleep.source is SleepSource.MANUAL))
+        return "\n".join(lines) if lines else None
+
+    def _logged_at(self, log: CareLog) -> list[str]:
+        """Return the line with when an entry was logged, or none when that isn't known."""
+        if (logged_at := _moment(log.logged_at)) is None:
+            return []
+        time = dt_util.as_local(logged_at).strftime("%Y-%m-%d %H:%M")
+        return [_phrase(self._texts.get("event_detail", "logged_at"), time)]
+
+    def _personal(self, detail: CareLogDetail | None, *, logged_by: bool) -> list[str]:
+        """Return the lines with an entry's note and, if asked, who logged it."""
+        texts = self._texts
+        lines: list[str] = []
+        if detail is None:
+            return lines
+        if detail.comment:
+            lines.append(_field(texts.get("event_detail", "note"), detail.comment))
+        if logged_by and detail.user_name:
+            name = detail.user_name
+            if detail.user_relation:
+                name = _with_relation(name, detail.user_relation)
+            lines.append(_phrase(texts.get("event_detail", "logged_by"), name))
+        return lines
 
 
 def _moment(timestamp: float | None) -> datetime | None:
@@ -450,8 +537,12 @@ def _fetch_bounds() -> tuple[int, int]:
 
 
 def _pieces(start: int, end: int) -> Iterator[tuple[int, int]]:
-    """Split an inclusive range into requests of at most CARE_LOG_MAX_PIECE, in order."""
-    step = int(CARE_LOG_MAX_PIECE.total_seconds())
+    """Split an inclusive range into pieces, in order.
+
+    Each is short enough to be requested with CARE_LOG_SLEEP_PAD added and
+    still be no longer than CARE_LOG_MAX_PIECE (see _ask_to).
+    """
+    step = int((CARE_LOG_MAX_PIECE - CARE_LOG_SLEEP_PAD).total_seconds())
     low = start
     while True:
         high = min(low + step, end)
@@ -463,16 +554,27 @@ def _pieces(start: int, end: int) -> Iterator[tuple[int, int]]:
         low = high
 
 
-def _asked(rows: Iterable[_Row], low: int, high: int) -> list[_Row]:
-    """Keep the rows of one request that are dated inside its inclusive bounds.
+def _ask_to(high: int, limit: int) -> int:
+    """Return where the request for a piece ending at ``high`` ends.
 
-    Every kind: a row dated outside is not what was asked for.
+    CARE_LOG_SLEEP_PAD past the piece, but not past ``limit`` (an hour from
+    now, or the last second the range may ask for if that is sooner), and
+    never before the piece's own end.
+    """
+    return max(high, min(high + int(CARE_LOG_SLEEP_PAD.total_seconds()), limit))
+
+
+def _asked(rows: Iterable[_Row], low: int, high: int) -> list[_Row]:
+    """Keep the rows of one request that are dated inside its piece's inclusive bounds.
+
+    Every kind: a row dated outside is not what was asked for, nor is one in
+    the hours the request asks past its piece (the next piece's).
     """
     return [row for row in rows if low <= row.log.timestamp <= high]
 
 
 def _unique(rows: Iterable[_Row]) -> tuple[_Row, ...]:
-    """Keep one row per entry uid, sleep kinds left out.
+    """Keep one row per entry uid, sleep kinds left out (see _naps and _whole_sessions).
 
     Each piece's rows are first checked against its bounds (see _asked), so
     a copy dated outside the request that returned it never displaces one
@@ -480,12 +582,63 @@ def _unique(rows: Iterable[_Row]) -> tuple[_Row, ...]:
     """
     unique: dict[str, _Row] = {}
     for row in rows:
-        if row.log.log_type in CARE_LOG_SLEEP_KINDS:
+        if row.log.log_type in SLEEP_KINDS:
             continue
         current = unique.get(row.log.uid)
         if current is None or row.log.timestamp > current.log.timestamp:
             unique[row.log.uid] = row
     return tuple(unique.values())
+
+
+def _naps(rows: Iterable[_Row], now: float) -> list[_Row]:
+    """Return the naps logged by hand that can be shown, each once, with its record.
+
+    ``rows`` were each checked against their piece's bounds (see _asked).
+    One copy per uid, chosen as the care log reader chooses it, and shown
+    only when that copy can be used and is no longer than _MAX_LENGTH.
+    """
+    naps = [row for row in rows if row.log.log_type == SLEEP_MANUAL]
+    chosen = canonical_naps((row.log for row in naps), now=now)
+    shown: list[_Row] = []
+    for row in naps:
+        if chosen.get(row.log.uid) is not row.log:
+            continue
+        record = nap_record(row.log, now=now)
+        if record is not None and record.length <= _MAX_LENGTH.total_seconds():
+            shown.append(dataclasses.replace(row, sleep=record))
+    return shown
+
+
+def _whole_sessions(rows: Iterable[_Row], low: int, ask_to: int, now: float) -> list[_Row]:
+    """Return the eligible camera sessions one request returned whole, with their records.
+
+    ``low`` and ``ask_to`` are the bounds the request was sent with. A
+    session cut at either of them comes back whole from the request before
+    or after, and one longer than _MAX_LENGTH is not shown.
+    """
+    whole: list[_Row] = []
+    for row in rows:
+        record = camera_record(row.log, request_start=low, request_end=ask_to, now=now)
+        if record is not None and record.whole and record.length <= _MAX_LENGTH.total_seconds():
+            whole.append(dataclasses.replace(row, sleep=record))
+    return whole
+
+
+def _each_session_once(rows: Iterable[_Row]) -> list[_Row]:
+    """Keep one row per camera session (kind, start and end) among the rows _whole_sessions returned.
+
+    Neighbouring requests can both return a session whole, under two uids
+    or one. The copy with the lowest uid is kept, and between copies with
+    one uid the first: ``rows`` come in the order of their pieces.
+    """
+    once: dict[tuple[SleepSource, float, float], _Row] = {}
+    for row in rows:
+        if (sleep := row.sleep) is not None:
+            key = (sleep.source, sleep.start, sleep.end)
+            current = once.get(key)
+            if current is None or row.log.uid < current.log.uid:
+                once[key] = row
+    return list(once.values())
 
 
 class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarEntity):
@@ -586,7 +739,9 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             fetch_start = max(math.floor(reach_back.timestamp()), earliest)
         fetch_end = min(fetch_end, latest)
         refusals = self.coordinator.refusals
-        rows = await self._async_rows((fetch_start, max(fetch_start, fetch_end), show_notes))
+        rows = await self._async_rows(
+            (fetch_start, max(fetch_start, fetch_end), show_notes), latest
+        )
         texts = await _async_texts(hass)
 
         formatter = _Formatter(hass, texts)
@@ -596,18 +751,25 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
                 # A long range has thousands of rows: let the loop run between
                 # batches rather than hold it for the whole answer.
                 await asyncio.sleep(0)
-            if (span := _span(row.log)) is None:
+            if (sleep := row.sleep) is not None:
+                # Its start and end were checked when it was fetched, and lie
+                # within the bounds of the request that returned it.
+                start = dt_util.utc_from_timestamp(sleep.start)
+                end = dt_util.utc_from_timestamp(sleep.end)
+                moment = False
+            elif (span := _span(row.log)) is not None:
+                start, end, moment = span
+            else:
                 continue
-            start, end, moment = span
             if not _overlaps(start, end, moment, start_date, end_date):
                 continue
-            built = _event(
-                start,
-                end,
-                moment,
-                formatter.summary(row.log),
-                formatter.description(row, show_notes),
-            )
+            if sleep is not None:
+                summary = formatter.sleep_summary(sleep)
+                description = formatter.sleep_description(row, sleep, show_notes)
+            else:
+                summary = formatter.summary(row.log)
+                description = formatter.description(row, show_notes)
+            built = _event(start, end, moment, summary, description)
             if built is None:
                 continue
             event, shown_end, shown_as_moment = built
@@ -628,8 +790,12 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
         found.sort(key=lambda item: (item[0], item[1]))
         return [event for _start, _uid, event in found]
 
-    async def _async_rows(self, key: _CacheKey) -> tuple[_Row, ...]:
-        """Return a fetched range from memory, a fetch already running, or a new fetch."""
+    async def _async_rows(self, key: _CacheKey, latest: int) -> tuple[_Row, ...]:
+        """Return a fetched range from memory, a fetch already running, or a new fetch.
+
+        ``latest`` is the last second the range was checked against
+        (_fetch_bounds), which no request of a new fetch asks past.
+        """
         if self._kept_refusals != self.coordinator.refusals:
             # Nanit refused this baby's care logs since these were kept: none
             # of them is shown again. Throttling keeps them (they stay their
@@ -650,7 +816,9 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             if len(self._in_flight) >= CARE_LOG_MAX_RANGES_IN_FLIGHT:
                 raise _unavailable()
             task = self.coordinator.config_entry.async_create_background_task(
-                self.hass, self._async_fetch_and_keep(key), f"{DOMAIN} care log calendar fetch"
+                self.hass,
+                self._async_fetch_and_keep(key, latest),
+                f"{DOMAIN} care log calendar fetch",
             )
             self._in_flight[key] = task
             task.add_done_callback(lambda done: self._fetch_done(key, done))
@@ -702,14 +870,14 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             # Marks a failure as seen when every caller has already gone.
             task.exception()
 
-    async def _async_fetch_and_keep(self, key: _CacheKey) -> tuple[_Row, ...]:
+    async def _async_fetch_and_keep(self, key: _CacheKey, latest: int) -> tuple[_Row, ...]:
         """Fetch a range and keep it in memory, unless the calendar is gone.
 
         A fetch during which Nanit refused this baby's care logs (to this or
         another request) fails: what it got is neither kept nor returned.
         """
         refusals = self.coordinator.refusals
-        rows = await self._async_fetch(*key)
+        rows = await self._async_fetch(*key, latest)
         if self.coordinator.refusals != refusals:
             raise _unavailable()
         if not self._removed and len(rows) <= CARE_LOG_CACHE_MAX_ROWS:
@@ -758,37 +926,43 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             del self._cache[key]
         self._schedule_expiry()
 
-    async def _async_fetch(self, start: int, end: int, show_notes: bool) -> tuple[_Row, ...]:
-        """Fetch an inclusive range from Nanit, in pieces."""
+    async def _async_fetch(
+        self, start: int, end: int, show_notes: bool, latest: int
+    ) -> tuple[_Row, ...]:
+        """Fetch an inclusive range from Nanit, in pieces, none asked past ``latest``."""
         coordinator = self.coordinator
         client = coordinator.config_entry.runtime_data.hub.client
         baby_uid = coordinator.baby.uid
+        now = dt_util.utcnow().timestamp()
+        limit = min(math.ceil(now + CARE_LOG_SLEEP_PAD_LIMIT.total_seconds()), latest)
 
-        async def piece(low: int, high: int) -> list[_Row]:
+        async def piece(low: int, high: int) -> tuple[list[_Row], list[_Row]]:
+            ask_to = _ask_to(high, limit)
             # Through the reader's hold once a permit is had, just before the
             # request: a piece that waited is held back by a refusal meanwhile.
             async with self._requests:
                 if show_notes:
                     detail_fetch = await coordinator.async_request(
-                        lambda: client.async_get_calendar_details(baby_uid, low, high)
+                        lambda: client.async_get_calendar_details(baby_uid, low, ask_to)
                     )
                     fetched = [_Row(_stripped(e.log), e.detail) for e in detail_fetch.entries]
                 else:
                     fetch = await coordinator.async_request(
-                        lambda: client.async_get_calendar_result(baby_uid, low, high)
+                        lambda: client.async_get_calendar_result(baby_uid, low, ask_to)
                     )
                     fetched = [_Row(_stripped(log), None) for log in fetch.logs]
             # Checked here, against this piece's own bounds, before a copy
-            # is chosen per uid across the pieces.
-            return _asked(fetched, low, high)
+            # is chosen per uid across the pieces. Camera sessions against
+            # the bounds sent.
+            return _asked(fetched, low, high), _whole_sessions(fetched, low, ask_to, now)
 
-        pieces = _pieces(start, end)
-        rows: list[_Row] = []
+        pieces = enumerate(_pieces(start, end))
+        found: dict[int, tuple[list[_Row], list[_Row]]] = {}
 
         async def worker() -> None:
             # The workers share one iterator, so each piece is fetched once.
-            for low, high in pieces:
-                rows.extend(await piece(low, high))
+            for index, (low, high) in pieces:
+                found[index] = await piece(low, high)
 
         failure: str | None = None
         try:
@@ -804,7 +978,12 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             # here needs more, and the baby's uid never goes in a log line.
             _LOGGER.debug("Care log calendar fetch failed (%s)", failure)
             raise _unavailable()
-        return _unique(rows)
+        # In the order of the pieces, whichever answer came first: where two
+        # pieces return one entry differently, the same copy wins every time.
+        in_order = [found[index] for index in sorted(found)]
+        rows = [row for asked, _ in in_order for row in asked]
+        sessions = [row for _, whole in in_order for row in whole]
+        return (*_unique(rows), *_naps(rows, now), *_each_session_once(sessions))
 
 
 def _stripped(log: CareLog) -> CareLog:

@@ -30,6 +30,8 @@ from aionanit.exceptions import (
     NanitCameraUnavailable,
     NanitConnectionError,
     NanitError,
+    NanitRateLimited,
+    NanitRequestRefused,
 )
 from aionanit.models import BabiesFetch, Baby
 
@@ -864,20 +866,34 @@ class NanitHub:
             network_coordinator = None
 
         # Sleep state coordinator (optional — polls the activity timeline).
-        # An account Nanit refuses it to gets no sleep sensors.
-        activity_coordinator: NanitActivityCoordinator | None = None
+        activity = NanitActivityCoordinator(self._hass, self._entry, self, baby)
+        activity_coordinator: NanitActivityCoordinator | None = activity
         try:
-            activity_coordinator = NanitActivityCoordinator(self._hass, self._entry, self, baby)
-            await activity_coordinator.async_config_entry_first_refresh()
+            await activity.async_config_entry_first_refresh()
         except ConfigEntryAuthFailed:
             raise
         except ConfigEntryNotReady as err:
-            _LOGGER.warning(
-                "Activity coordinator for %s failed to start; sleep sensors disabled (%s)",
-                baby.name,
-                err,
-            )
-            activity_coordinator = None
+            refused = activity.last_exception
+            cause = refused.__cause__ if refused is not None else None
+            if isinstance(cause, NanitRequestRefused) and not isinstance(cause, NanitRateLimited):
+                # An account Nanit refuses the timeline to (HTTP 403) gets no
+                # sleep sensors.
+                _LOGGER.warning(
+                    "Nanit refused the activity timeline for baby %s; no sleep sensors (%s)",
+                    baby_code(baby.uid),
+                    err,
+                )
+                activity_coordinator = None
+            else:
+                # As for the Care Logs, a fetch that fails for another reason
+                # keeps the coordinator: the sensors show unavailable and fill
+                # in at the next poll that succeeds.
+                _LOGGER.warning(
+                    "Activity fetch for baby %s failed at setup; retrying on the "
+                    "normal schedule (%s)",
+                    baby_code(baby.uid),
+                    err,
+                )
 
         self._camera_data[baby.camera_uid] = CameraData(
             camera=camera,

@@ -78,7 +78,8 @@ from custom_components.nanit import (
     switch as switch_platform,
 )
 from custom_components.nanit.aionanit_sl.models import SoundLightFullState
-from custom_components.nanit.coordinator import CareLogData, SleepStatus
+from custom_components.nanit.coordinator import CareLogData
+from custom_components.nanit.sleep_state import SleepStatus
 
 # ---------------------------------------------------------------------------
 # Helpers

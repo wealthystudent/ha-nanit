@@ -62,12 +62,14 @@ from .baby_code import baby_code
 from .const import (
     ACTIVITY_EVENT_LIMIT,
     ACTIVITY_POLL_INTERVAL,
+    ACTIVITY_SEED_LIMIT,
     CARE_LOG_POLL_INTERVAL,
     CARE_LOG_SEED_DAYS,
     CLOUD_POLL_INTERVAL,
     DOMAIN,
     NETWORK_POLL_INTERVAL,
 )
+from .sleep_state import SleepStatus, sleep_status, update_sleep_log
 
 if TYPE_CHECKING:
     from aionanit import NanitCamera
@@ -266,88 +268,15 @@ class NanitCloudCoordinator(DataUpdateCoordinator[list[CloudEvent]]):
             ) from err
 
 
-# The sleep states the activity timeline shows, and the events that start
-# each. A visit only changes the state when the baby fell asleep or woke up
-# during it, which Nanit's finer kind (``ActivityEvent.detail_key``) tells.
-SLEEP_STATE_ASLEEP = "asleep"
-SLEEP_STATE_AWAKE = "awake"
-SLEEP_STATE_OUT_OF_BED = "out_of_bed"
-SLEEP_STATES = (SLEEP_STATE_ASLEEP, SLEEP_STATE_AWAKE, SLEEP_STATE_OUT_OF_BED)
-_SLEEP_STATE_BY_EVENT: dict[str, str] = {
-    "FELL_ASLEEP": SLEEP_STATE_ASLEEP,
-    "PUT_TO_SLEEP": SLEEP_STATE_ASLEEP,
-    "VISIT_FELL_ASLEEP": SLEEP_STATE_ASLEEP,
-    "WOKE_UP": SLEEP_STATE_AWAKE,
-    "PUT_IN_BED": SLEEP_STATE_AWAKE,
-    "VISIT_WOKE_UP": SLEEP_STATE_AWAKE,
-    "REMOVED": SLEEP_STATE_OUT_OF_BED,
-    "REMOVED_ASLEEP": SLEEP_STATE_OUT_OF_BED,
-}
-
-
-def sleep_state_of(event: ActivityEvent) -> str | None:
-    """Return the sleep state an event starts, or None when it starts none."""
-    return _SLEEP_STATE_BY_EVENT.get(event.detail_key) or _SLEEP_STATE_BY_EVENT.get(event.key)
-
-
-@dataclass(frozen=True)
-class SleepStatus:
-    """A baby's sleep state, and the timeline event that started it.
-
-    ``event`` is None (and the state unknown) until a fetch has returned an
-    event that starts a state.
-    """
-
-    event: ActivityEvent | None = None
-
-    @property
-    def state(self) -> str | None:
-        """Return the sleep state, or None when it is not known yet."""
-        return sleep_state_of(self.event) if self.event is not None else None
-
-    @property
-    def since(self) -> datetime | None:
-        """Return when the current state started."""
-        return dt_util.utc_from_timestamp(self.event.timestamp) if self.event else None
-
-
-def _order_event(event: ActivityEvent) -> tuple[float, str]:
-    return (event.timestamp, event.uid)
-
-
-def build_sleep_status(
-    events: Iterable[ActivityEvent], previous: SleepStatus | None
-) -> SleepStatus:
-    """Return the sleep status the newest state-changing event gives.
-
-    A fetch covers only the newest few entries, and motion and sound can
-    fill it, so a fetch without a state-changing event keeps the previous
-    status. Nanit picks the newest entries by their own time, not by when
-    it recorded them, so a fetch that reaches back past the previous event
-    and no longer has it means Nanit withdrew it: it is dropped.
-    """
-    events = tuple(events)
-    changes = [event for event in events if sleep_state_of(event) is not None]
-    newest = max(changes, key=_order_event, default=None)
-    kept = previous.event if previous is not None else None
-    if kept is not None and events:
-        oldest = min(events, key=_order_event)
-        withdrawn = _order_event(kept) >= _order_event(oldest) and all(
-            event.uid != kept.uid for event in events
-        )
-        if withdrawn:
-            kept = None
-    if kept is not None and (newest is None or _order_event(kept) > _order_event(newest)):
-        return SleepStatus(event=kept)
-    return SleepStatus(event=newest)
-
-
 class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
     """Polling coordinator for a baby's sleep state.
 
     Polls GET /babies/{uid}/events every ACTIVITY_POLL_INTERVAL seconds for
-    the newest ACTIVITY_EVENT_LIMIT timeline entries, and keeps the state
-    the newest sleep event gives (``build_sleep_status``). After Nanit
+    the newest ACTIVITY_EVENT_LIMIT timeline entries. Their state changes go
+    into a log of the last SLEEP_LOG_HOURS (``update_sleep_log``), and the
+    state is the newest one in it (``sleep_status``). The first poll, and a
+    poll whose window no longer reaches the previous one's, asks for
+    ACTIVITY_SEED_LIMIT entries to fill the log. After Nanit
     refuses or throttles the request it waits as the Care Log reader does
     (``care_log_hold``): an account without the feature is asked hourly,
     not every poll.
@@ -374,16 +303,31 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         )
         self._hub = hub
         self.baby = baby
+        self._log: dict[str, ActivityEvent] = {}
+        # The newest entry any poll has returned, to notice a gap.
+        self._newest_seen: float | None = None
 
     async def _async_update_data(self) -> SleepStatus:
         """Fetch the newest timeline entries and work out the sleep state."""
         normal = timedelta(seconds=ACTIVITY_POLL_INTERVAL)
         try:
             client = self._hub.client
+            newest_seen = self._newest_seen
+            limit = ACTIVITY_EVENT_LIMIT if newest_seen is not None else ACTIVITY_SEED_LIMIT
             events = await _async_fetch_with_retries(
-                self,
-                lambda: client.async_get_activity_events(self.baby.uid, ACTIVITY_EVENT_LIMIT),
+                self, lambda: client.async_get_activity_events(self.baby.uid, limit)
             )
+            if (
+                newest_seen is not None
+                and events
+                and min(event.timestamp for event in events) > newest_seen
+            ):
+                # The window no longer reaches the last poll's: events between
+                # them would be missing from the log.
+                events = await _async_fetch_with_retries(
+                    self,
+                    lambda: client.async_get_activity_events(self.baby.uid, ACTIVITY_SEED_LIMIT),
+                )
         except NanitAuthError as err:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN,
@@ -404,7 +348,11 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 translation_placeholders={"error": str(err)},
             ) from err
         self.update_interval = normal
-        return build_sleep_status(events, self.data)
+        if events:
+            newest = max(event.timestamp for event in events)
+            self._newest_seen = max(newest, self._newest_seen or newest)
+        self._log = update_sleep_log(self._log, events, dt_util.utcnow().timestamp())
+        return sleep_status(self._log.values())
 
 
 class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):

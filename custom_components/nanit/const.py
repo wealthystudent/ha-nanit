@@ -53,13 +53,22 @@ CARE_LOG_POLL_INTERVAL = 300
 # How many days the first Care Logs fetch looks back for each type's latest entry
 CARE_LOG_SEED_DAYS = 7
 
-# Activity timeline (sleep state) poll interval (seconds). Nanit adds each
-# sleep event some minutes after it happens, so polling faster gains nothing.
-ACTIVITY_POLL_INTERVAL = 120
+# Activity timeline (sleep state) poll interval (seconds), as for the Care
+# Logs. Nanit adds each sleep event 4 to 22 minutes after it happens, so
+# polling faster gains little.
+ACTIVITY_POLL_INTERVAL = 300
 
 # How many of the newest timeline entries each poll asks for. Motion and
 # sound share the timeline and Nanit cannot filter it; an entry is ~5 KB.
 ACTIVITY_EVENT_LIMIT = 25
+
+# How many entries the first poll, and a poll after a gap, asks for, to fill
+# the sleep log. The timeline holds roughly 15 entries a day, so this reaches
+# back days; at ~5 KB an entry it is about 0.5 MB, once.
+ACTIVITY_SEED_LIMIT = 100
+
+# How far back the sleep log keeps events.
+SLEEP_LOG_HOURS = 48
 
 # Config Keys
 CONF_MFA_CODE = "mfa_code"

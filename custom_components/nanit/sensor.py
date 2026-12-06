@@ -36,7 +36,6 @@ from .coordinator import (
     CARE_LOG_DIAPER,
     CARE_LOG_NURSING,
     CARE_LOG_PUMPING,
-    SLEEP_STATES,
     CareLogData,
     NanitActivityCoordinator,
     NanitCareLogCoordinator,
@@ -51,6 +50,7 @@ from .entity import (
     NanitNetworkEntity,
     NanitSoundLightEntity,
 )
+from .sleep_state import SLEEP_STATES
 
 PARALLEL_UPDATES = 0
 

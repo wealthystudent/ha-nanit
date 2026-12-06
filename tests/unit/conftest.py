@@ -21,7 +21,8 @@ from custom_components.nanit.const import (
     CONF_REFRESH_TOKEN,
     CONF_STORE_CREDENTIALS,
 )
-from custom_components.nanit.coordinator import CareLogData, CareLogRequestCoverage, SleepStatus
+from custom_components.nanit.coordinator import CareLogData, CareLogRequestCoverage
+from custom_components.nanit.sleep_state import SleepStatus
 
 MOCK_EMAIL = "test@example.com"
 MOCK_PASSWORD = "secret123"

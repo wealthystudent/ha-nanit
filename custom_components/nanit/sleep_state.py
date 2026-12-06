@@ -226,7 +226,11 @@ def _rejoin_seconds(at: datetime) -> float:
     return 0
 
 
-def build_sleep_day(events: Iterable[ActivityEvent], now: datetime) -> SleepDay:
+def build_sleep_day(
+    events: Iterable[ActivityEvent],
+    now: datetime,
+    logged: Iterable[tuple[float, float, float]] = (),
+) -> SleepDay:
     """Return the sleep summary the timeline's state changes give at ``now``.
 
     ``now`` is timezone-aware, and its zone decides "today" and the night
@@ -248,6 +252,12 @@ def build_sleep_day(events: Iterable[ActivityEvent], now: datetime) -> SleepDay:
       woke for the day, so that time is never shown and then taken back.
     - Naps are the blocks that start today after the baby woke for the day
       (or after NIGHT_END_HOUR before then).
+    - ``logged`` is sleep a parent logged by hand (start, end and time
+      asleep, Unix times): naps outside the crib, which the camera doesn't
+      see. One that overlaps sleep the camera saw is left out, since the
+      camera's times are the exact ones. The others count as naps by the
+      same rule, and one that ended later than the camera's last wake moves
+      *Last woke up*.
     """
     tz = now.tzinfo
     events = tuple(events)
@@ -324,6 +334,19 @@ def build_sleep_day(events: Iterable[ActivityEvent], now: datetime) -> SleepDay:
         # In the morning, being taken out of bed after waking ends it too;
         # at night it is often a feed.
         return out_of_bed and not _in_night_window(local(night.end))
+
+    seen = [*blocks]
+    for start, end, asleep in logged:
+        overlaps = any(
+            start < (block.end if block.end is not None else now.timestamp()) and block.start < end
+            for block in seen
+        )
+        if overlaps or end > now.timestamp():
+            continue
+        others.append(_Block(start, end, asleep, 1))
+        if last_woke is None or end > last_woke:
+            last_woke = end
+    others.sort(key=lambda block: block.start)
 
     today = now.date()
     ended = [night for night in nights if over(night)]

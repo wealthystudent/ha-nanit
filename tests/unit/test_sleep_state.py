@@ -60,6 +60,7 @@ _models = importlib.import_module("aionanit.models")
 ActivityEvent = _models.ActivityEvent
 ActivityFeed = _models.ActivityFeed
 Baby = _models.Baby
+CareLog = _models.CareLog
 
 
 def _feed(events: list[Any], rows: int | None = None) -> Any:
@@ -93,6 +94,7 @@ def _coordinator(
     hub = MagicMock()
     hub.client.async_get_activity_events = fetch
     hub.client.async_get_activity_feed = feed or AsyncMock(return_value=_feed([]))
+    hub.care_log_coordinators = {}
     baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     return NanitActivityCoordinator(hass, _entry(hass), hub, baby)
 
@@ -845,6 +847,65 @@ def test_out_of_bed_in_the_morning_ends_the_night_at_once() -> None:
     events = [*REAL_MORNING[:10], _event("out", "REMOVED", _at(6, 7, 52).timestamp())]
 
     assert build_sleep_day(events, _at(6, 7, 55)).woke_for_day == _at(6, 7, 49)
+
+
+def test_naps_logged_by_hand_count_beside_the_cameras() -> None:
+    """The day the camera saw one nap and my wife logged two more outside the crib."""
+    events = [
+        *REAL_MORNING,
+        *_timeline((_at(6, 12, 53), "FELL_ASLEEP"), (_at(6, 13, 20), "WOKE_UP")),
+    ]
+    events = [_event(f"l{i}", e.key, e.timestamp) for i, e in enumerate(events)]
+    logged = [
+        (_at(6, 9, 50).timestamp(), _at(6, 11, 0).timestamp(), 70 * 60.0),
+        (_at(6, 15, 0).timestamp(), _at(6, 16, 25).timestamp(), 85 * 60.0),
+    ]
+
+    day = build_sleep_day(events, _at(6, 17, 0), logged)
+
+    assert [(n.start, n.end) for n in day.naps] == [
+        (_at(6, 9, 50), _at(6, 11, 0)),
+        (_at(6, 12, 53), _at(6, 13, 20)),
+        (_at(6, 15, 0), _at(6, 16, 25)),
+    ]
+    assert day.nap_sleep == timedelta(minutes=70 + 27 + 85)
+    assert day.last_woke == _at(6, 16, 25)
+    assert day.woke_for_day == _at(6, 7, 49)
+
+
+def test_a_logged_nap_the_camera_also_saw_counts_once() -> None:
+    events = [
+        *REAL_MORNING,
+        *_timeline((_at(6, 12, 53), "FELL_ASLEEP"), (_at(6, 13, 20), "WOKE_UP")),
+    ]
+    events = [_event(f"o{i}", e.key, e.timestamp) for i, e in enumerate(events)]
+    logged = [(_at(6, 12, 45).timestamp(), _at(6, 13, 25).timestamp(), 40 * 60.0)]
+
+    day = build_sleep_day(events, _at(6, 17, 0), logged)
+
+    assert [(n.start, n.end) for n in day.naps] == [(_at(6, 12, 53), _at(6, 13, 20))]
+    assert day.last_woke == _at(6, 13, 20)
+
+
+async def test_poll_counts_naps_from_the_care_logs(hass: HomeAssistant) -> None:
+    now = dt_util.utcnow().timestamp()
+    fetch = AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)])
+    coordinator = _coordinator(hass, fetch)
+    logged = CareLog(
+        uid="s1",
+        log_type="sleep",
+        timestamp=now - 3600,
+        baby_uid="baby_1",
+        duration_s=1800.0,
+        end_timestamp=now - 1800,
+        net_duration_s=1500.0,
+    )
+    care = MagicMock(data=MagicMock(logged_sleep=(logged,)))
+    coordinator._hub.care_log_coordinators = {"baby_1": care}
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data.day.last_woke == datetime.fromtimestamp(now - 1800, UTC)
 
 
 def test_an_empty_log_gives_an_empty_day() -> None:

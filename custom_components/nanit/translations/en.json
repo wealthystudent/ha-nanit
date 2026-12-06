@@ -483,6 +483,24 @@
       },
       "sleep_state_since": {
         "name": "Sleep state since"
+      },
+      "last_woke_up": {
+        "name": "Last woke up"
+      },
+      "woke_for_the_day": {
+        "name": "Woke for the day"
+      },
+      "bedtime": {
+        "name": "Bedtime"
+      },
+      "night_sleep": {
+        "name": "Night sleep"
+      },
+      "naps_today": {
+        "name": "Naps today"
+      },
+      "nap_sleep_today": {
+        "name": "Nap sleep today"
       }
     },
     "binary_sensor": {

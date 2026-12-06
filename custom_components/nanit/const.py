@@ -84,8 +84,30 @@ ACTIVITY_RESEED_INTERVAL = 3 * 3600
 # live API). A full answer may have lost rows, so it is not trusted.
 ACTIVITY_FEED_MAX_ROWS = 50
 
-# How far back the sleep log keeps events.
+# How far back the sleep log keeps events: enough for last night's sleep
+# from its bedtime the evening before.
 SLEEP_LOG_HOURS = 48
+
+# Sleep summary rules (wake windows, naps, "woke for the day"). A wake
+# shorter than SLEEP_MERGE_MINUTES joins the sleep either side of it into one
+# block. A block is a night when it starts between NIGHT_START_HOUR and
+# NIGHT_END_HOUR (local time) and lasts NIGHT_MIN_HOURS or more, or is still
+# going. A later block joins the night when it starts within
+# NIGHT_REJOIN_HOURS of the night's end in that window, or, before
+# MORNING_END_HOUR, within MORNING_REJOIN_MINUTES (an early feed and back to
+# sleep). A short block that starts from BEDTIME_FROM_HOUR and ends within
+# BEDTIME_REJOIN_MINUTES of a night's start is part of it (asleep, then a
+# wake early in the night). The night's end is when the baby woke for the
+# day; blocks after it are naps.
+SLEEP_MERGE_MINUTES = 45
+NIGHT_START_HOUR = 17
+NIGHT_END_HOUR = 4
+NIGHT_MIN_HOURS = 3
+NIGHT_REJOIN_HOURS = 3
+MORNING_END_HOUR = 8
+MORNING_REJOIN_MINUTES = 60
+BEDTIME_FROM_HOUR = 18
+BEDTIME_REJOIN_MINUTES = 60
 
 # Config Keys
 CONF_MFA_CODE = "mfa_code"

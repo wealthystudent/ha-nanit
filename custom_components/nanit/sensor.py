@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -50,7 +50,7 @@ from .entity import (
     NanitNetworkEntity,
     NanitSoundLightEntity,
 )
-from .sleep_state import SLEEP_STATES
+from .sleep_state import SLEEP_STATES, SleepBlock, SleepDay
 
 PARALLEL_UPDATES = 0
 
@@ -327,6 +327,85 @@ CARE_LOG_SENSORS: tuple[NanitCareLogSensorDescription, ...] = (
 )
 
 
+type SleepAttributes = dict[str, str | int | list[dict[str, str | int | None]] | None]
+
+
+@dataclass(frozen=True, kw_only=True)
+class NanitSleepDaySensorDescription(SensorEntityDescription):
+    """Description for the sleep summary sensors (wake window, naps, night)."""
+
+    value_fn: Callable[[SleepDay], datetime | int | None]
+    attrs_fn: Callable[[SleepDay], SleepAttributes] | None = None
+
+
+def _whole_minutes(span: timedelta) -> int:
+    return round(span.total_seconds() / 60)
+
+
+def _iso(at: datetime | None) -> str | None:
+    return at.isoformat() if at is not None else None
+
+
+def _night_minutes(day: SleepDay) -> int | None:
+    return _whole_minutes(day.last_night.asleep) if day.last_night is not None else None
+
+
+def _night_attrs(day: SleepDay) -> SleepAttributes:
+    night = day.last_night
+    if night is None:
+        return {}
+    return {"bedtime": _iso(night.start), "woke_up": _iso(night.end), "wakings": night.wakings}
+
+
+def _nap(nap: SleepBlock) -> dict[str, str | int | None]:
+    return {"start": _iso(nap.start), "end": _iso(nap.end), "minutes": _whole_minutes(nap.asleep)}
+
+
+SLEEP_DAY_SENSORS: tuple[NanitSleepDaySensorDescription, ...] = (
+    NanitSleepDaySensorDescription(
+        key="last_woke_up",
+        translation_key="last_woke_up",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda day: day.last_woke,
+    ),
+    NanitSleepDaySensorDescription(
+        key="woke_for_the_day",
+        translation_key="woke_for_the_day",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda day: day.woke_for_day,
+    ),
+    NanitSleepDaySensorDescription(
+        key="bedtime",
+        translation_key="bedtime",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda day: day.bedtime,
+    ),
+    NanitSleepDaySensorDescription(
+        key="night_sleep",
+        translation_key="night_sleep",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        suggested_display_precision=0,
+        value_fn=_night_minutes,
+        attrs_fn=_night_attrs,
+    ),
+    NanitSleepDaySensorDescription(
+        key="naps_today",
+        translation_key="naps_today",
+        value_fn=lambda day: len(day.naps),
+        attrs_fn=lambda day: {"naps": [_nap(nap) for nap in day.naps]},
+    ),
+    NanitSleepDaySensorDescription(
+        key="nap_sleep_today",
+        translation_key="nap_sleep_today",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.MINUTES,
+        suggested_display_precision=0,
+        value_fn=lambda day: _whole_minutes(day.nap_sleep),
+    ),
+)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: NanitConfigEntry,
@@ -349,6 +428,8 @@ async def async_setup_entry(
         if activity_coordinator is not None:
             entities.append(NanitSleepStateSensor(activity_coordinator))
             entities.append(NanitSleepStateSinceSensor(activity_coordinator))
+            for sleep_description in SLEEP_DAY_SENSORS:
+                entities.append(NanitSleepDaySensor(activity_coordinator, sleep_description))
 
     # Care Log sensors: one set per baby care log reader, like the calendar.
     # On the camera's device only when that camera was set up; a baby
@@ -422,6 +503,17 @@ class NanitSleepStateSensor(NanitActivityEntity, SensorEntity):
             return None
         return self.coordinator.data.state
 
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        """Return the Nanit event that started the state, and its own time."""
+        event = self.coordinator.data.event if self.coordinator.data is not None else None
+        if event is None:
+            return None
+        return {
+            "event": event.detail_key.lower(),
+            "event_time": dt_util.as_local(dt_util.utc_from_timestamp(event.timestamp)).isoformat(),
+        }
+
 
 class NanitSleepStateSinceSensor(NanitActivityEntity, SensorEntity):
     """When the current sleep state started, by the timeline event's own time."""
@@ -440,6 +532,43 @@ class NanitSleepStateSinceSensor(NanitActivityEntity, SensorEntity):
         if self.coordinator.data is None:
             return None
         return self.coordinator.data.since
+
+
+class NanitSleepDaySensor(NanitActivityEntity, SensorEntity):
+    """Today's sleep summary: wake window, woke for the day, bedtime, night and naps.
+
+    Worked out from the timeline's own event times, so it is as exact as the
+    Nanit app, and as late as the timeline (about 15 minutes).
+    """
+
+    entity_description: NanitSleepDaySensorDescription
+    # The nap list changes as naps end; history needs only the count.
+    _unrecorded_attributes = frozenset({"naps"})
+
+    def __init__(
+        self,
+        coordinator: NanitActivityCoordinator,
+        description: NanitSleepDaySensorDescription,
+    ) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self.entity_description = description
+        self._attr_unique_id = f"{coordinator.baby.camera_uid}_{description.key}"
+
+    @property
+    def native_value(self) -> datetime | int | None:
+        """Return the sensor value, or None until the timeline gives one."""
+        if self.coordinator.data is None:
+            return None
+        return self.entity_description.value_fn(self.coordinator.data.day)
+
+    @property
+    def extra_state_attributes(self) -> SleepAttributes | None:
+        """Return the details behind the value."""
+        attrs_fn = self.entity_description.attrs_fn
+        if attrs_fn is None or self.coordinator.data is None:
+            return None
+        return attrs_fn(self.coordinator.data.day)
 
 
 class NanitSLSensor(NanitSoundLightEntity, SensorEntity):

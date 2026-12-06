@@ -75,7 +75,7 @@ from .const import (
     DOMAIN,
     NETWORK_POLL_INTERVAL,
 )
-from .sleep_state import SleepStatus, sleep_status, update_sleep_log
+from .sleep_state import SleepStatus, build_sleep_day, sleep_status, update_sleep_log
 
 if TYPE_CHECKING:
     from aionanit import NanitCamera
@@ -294,7 +294,8 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
     range when it arrives, however much motion and sound come with it. The
     state changes go into a log of the last SLEEP_LOG_HOURS
     (``update_sleep_log``), and the state is the newest one in it
-    (``sleep_status``).
+    (``sleep_status``), and the day's summary is built from it
+    (``build_sleep_day``).
 
     It reads the newest entries again instead when the last good poll is
     older than ACTIVITY_FEED_GAP (the range would no longer cover what
@@ -545,7 +546,10 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
             floor = self._lapse_floor
             events = [event for event in events if event.timestamp >= floor]
         self._log = update_sleep_log(self._log, events, now, complete_after)
-        return sleep_status(self._log.values())
+        status = sleep_status(self._log.values())
+        return SleepStatus(
+            event=status.event, day=build_sleep_day(self._log.values(), dt_util.now())
+        )
 
 
 class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):

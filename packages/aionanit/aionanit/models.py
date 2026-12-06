@@ -174,6 +174,33 @@ class CloudEvent:
 
 
 @dataclass(frozen=True)
+class ActivityEvent:
+    """An entry from the Nanit app's activity timeline (GET /babies/{uid}/events).
+
+    The camera's sleep detection writes these: a baby falling asleep or
+    waking up, being put in or taken out of bed, and a parent's visit, beside
+    motion and sound. Nanit's cloud adds each one some minutes after it
+    happens, once it is sure of it.
+
+    ``key`` is the kind the app shows ("FELL_ASLEEP", "WOKE_UP",
+    "PUT_IN_BED", "PUT_TO_SLEEP", "REMOVED", "REMOVED_ASLEEP", "VISIT",
+    "MOTION", "SOUND", ...). ``detail_key`` is Nanit's finer kind, which only
+    differs for a visit: "VISIT_FELL_ASLEEP" and "VISIT_WOKE_UP" are a baby
+    falling asleep or waking up while a parent was there. Both are short
+    upper-case tokens. The clip and media URLs a row carries are signed, and
+    are never kept.
+    """
+
+    uid: str
+    key: str
+    detail_key: str
+    timestamp: float  # Unix timestamp of when it happened
+    baby_uid: str
+    # How long the state the event ended had lasted, when the row gives it.
+    last_state_duration_s: float | None = None
+
+
+@dataclass(frozen=True)
 class CareLog:
     """An entry from the Nanit app's Care Logs.
 

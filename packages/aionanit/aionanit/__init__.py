@@ -24,6 +24,7 @@ from .exceptions import (
 )
 from .models import (
     AccountSpeaker,
+    ActivityEvent,
     BabiesFetch,
     Baby,
     CameraEvent,
@@ -85,6 +86,7 @@ def __dir__() -> list[str]:
 
 __all__ = [
     "AccountSpeaker",
+    "ActivityEvent",
     "BabiesFetch",
     "Baby",
     "CameraEvent",

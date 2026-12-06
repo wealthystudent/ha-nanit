@@ -12,6 +12,7 @@ from aionanit.models import CameraState
 
 from .const import DOMAIN
 from .coordinator import (
+    NanitActivityCoordinator,
     NanitCareLogCoordinator,
     NanitCloudCoordinator,
     NanitNetworkCoordinator,
@@ -62,6 +63,21 @@ class NanitEntity(CoordinatorEntity[NanitPushCoordinator]):
 
 class NanitCloudEntity(CoordinatorEntity[NanitCloudCoordinator]):
     """Base entity for Nanit cloud-polled data."""
+
+    _attr_has_entity_name = True
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device info."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.baby.camera_uid)},
+            name=display_name(self.coordinator.baby.name, self.coordinator.baby.uid),
+            manufacturer="Nanit",
+        )
+
+
+class NanitActivityEntity(CoordinatorEntity[NanitActivityCoordinator]):
+    """Base entity for the activity timeline (sleep state), on the camera's device."""
 
     _attr_has_entity_name = True
 

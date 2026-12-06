@@ -43,6 +43,7 @@ from .const import (
     DOMAIN,
 )
 from .coordinator import (
+    NanitActivityCoordinator,
     NanitCareLogCoordinator,
     NanitCloudCoordinator,
     NanitNetworkCoordinator,
@@ -116,6 +117,7 @@ class CameraData:
     cloud_coordinator: NanitCloudCoordinator | None
     network_coordinator: NanitNetworkCoordinator | None = None
     care_log_coordinator: NanitCareLogCoordinator | None = None
+    activity_coordinator: NanitActivityCoordinator | None = None
     stream_still: StreamStillInfo = field(default_factory=StreamStillInfo)
 
 
@@ -861,12 +863,29 @@ class NanitHub:
             )
             network_coordinator = None
 
+        # Sleep state coordinator (optional — polls the activity timeline).
+        # An account Nanit refuses it to gets no sleep sensors.
+        activity_coordinator: NanitActivityCoordinator | None = None
+        try:
+            activity_coordinator = NanitActivityCoordinator(self._hass, self._entry, self, baby)
+            await activity_coordinator.async_config_entry_first_refresh()
+        except ConfigEntryAuthFailed:
+            raise
+        except ConfigEntryNotReady as err:
+            _LOGGER.warning(
+                "Activity coordinator for %s failed to start; sleep sensors disabled (%s)",
+                baby.name,
+                err,
+            )
+            activity_coordinator = None
+
         self._camera_data[baby.camera_uid] = CameraData(
             camera=camera,
             baby=baby,
             push_coordinator=push_coordinator,
             cloud_coordinator=cloud_coordinator,
             network_coordinator=network_coordinator,
+            activity_coordinator=activity_coordinator,
         )
 
     async def _async_setup_care_logs(self) -> None:

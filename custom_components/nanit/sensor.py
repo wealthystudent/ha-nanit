@@ -36,13 +36,21 @@ from .coordinator import (
     CARE_LOG_DIAPER,
     CARE_LOG_NURSING,
     CARE_LOG_PUMPING,
+    SLEEP_STATES,
     CareLogData,
+    NanitActivityCoordinator,
     NanitCareLogCoordinator,
     NanitNetworkCoordinator,
     NanitPushCoordinator,
     NanitSoundLightCoordinator,
 )
-from .entity import NanitCareLogEntity, NanitEntity, NanitNetworkEntity, NanitSoundLightEntity
+from .entity import (
+    NanitActivityEntity,
+    NanitCareLogEntity,
+    NanitEntity,
+    NanitNetworkEntity,
+    NanitSoundLightEntity,
+)
 
 PARALLEL_UPDATES = 0
 
@@ -336,6 +344,12 @@ async def async_setup_entry(
             for net_description in NETWORK_SENSORS:
                 entities.append(NanitNetworkSensor(net_coordinator, net_description))
 
+        # Sleep state from the activity timeline (optional)
+        activity_coordinator = cam_data.activity_coordinator
+        if activity_coordinator is not None:
+            entities.append(NanitSleepStateSensor(activity_coordinator))
+            entities.append(NanitSleepStateSinceSensor(activity_coordinator))
+
     # Care Log sensors: one set per baby care log reader, like the calendar.
     # On the camera's device only when that camera was set up; a baby
     # without one, or whose camera failed, gets sensors of their own.
@@ -383,6 +397,49 @@ class NanitSensor(NanitEntity, SensorEntity):
         if self.coordinator.data is None:
             return None
         return self.entity_description.value_fn(self.coordinator.data)
+
+
+class NanitSleepStateSensor(NanitActivityEntity, SensorEntity):
+    """The baby's sleep state as the Nanit app's activity timeline shows it.
+
+    Follows the timeline, so it changes when Nanit records the event: some
+    minutes after the baby falls asleep or wakes up, not at that moment.
+    """
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_translation_key = "sleep_state"
+
+    def __init__(self, coordinator: NanitActivityCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self._attr_options = list(SLEEP_STATES)
+        self._attr_unique_id = f"{coordinator.baby.camera_uid}_sleep_state"
+
+    @property
+    def native_value(self) -> str | None:
+        """Return the sleep state, or None until one is known."""
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.state
+
+
+class NanitSleepStateSinceSensor(NanitActivityEntity, SensorEntity):
+    """When the current sleep state started, by the timeline event's own time."""
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "sleep_state_since"
+
+    def __init__(self, coordinator: NanitActivityCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.baby.camera_uid}_sleep_state_since"
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return when the current state started, or None until one is known."""
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.since
 
 
 class NanitSLSensor(NanitSoundLightEntity, SensorEntity):

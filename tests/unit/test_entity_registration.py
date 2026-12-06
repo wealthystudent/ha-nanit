@@ -27,6 +27,7 @@ from syrupy.assertion import SnapshotAssertion
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
 _MODELS = importlib.import_module("aionanit.models")
+ActivityEvent = _MODELS.ActivityEvent
 Baby = _MODELS.Baby
 CameraState = _MODELS.CameraState
 CareLog = _MODELS.CareLog
@@ -77,7 +78,7 @@ from custom_components.nanit import (
     switch as switch_platform,
 )
 from custom_components.nanit.aionanit_sl.models import SoundLightFullState
-from custom_components.nanit.coordinator import CareLogData
+from custom_components.nanit.coordinator import CareLogData, SleepStatus
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -208,6 +209,18 @@ def _care_log_coordinator() -> MagicMock:
     return coordinator
 
 
+def _activity_coordinator() -> MagicMock:
+    coordinator = MagicMock()
+    coordinator.data = SleepStatus(
+        event=ActivityEvent(
+            uid="e1", key="FELL_ASLEEP", detail_key="FELL_ASLEEP", timestamp=1.0, baby_uid="baby_1"
+        )
+    )
+    coordinator.baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
+    coordinator.last_update_success = True
+    return coordinator
+
+
 # ---------------------------------------------------------------------------
 # Scenario builders
 # ---------------------------------------------------------------------------
@@ -222,6 +235,7 @@ def _baseline_scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]
     cam_data.cloud_coordinator = None
     cam_data.network_coordinator = None
     cam_data.care_log_coordinator = None
+    cam_data.activity_coordinator = None
     return {"cam_1": cam_data}, {}, {}
 
 
@@ -234,6 +248,7 @@ def _full_scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     cam_data.cloud_coordinator = _cloud_coordinator()
     cam_data.network_coordinator = _network_coordinator()
     cam_data.care_log_coordinator = _care_log_coordinator()
+    cam_data.activity_coordinator = _activity_coordinator()
     speaker_data = MagicMock()
     speaker_data.coordinator = _sl_coordinator()
     speaker_data.speaker_uid = "speaker_1"

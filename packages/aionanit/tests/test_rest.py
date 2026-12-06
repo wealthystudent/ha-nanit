@@ -35,6 +35,7 @@ from aionanit.exceptions import (
 )
 from aionanit.models import (
     AccountSpeaker,
+    ActivityEvent,
     Baby,
     CareLog,
     CareLogDetail,
@@ -52,6 +53,7 @@ LOGIN_URL = f"{DEFAULT_BASE_URL}/login"
 REFRESH_URL = f"{DEFAULT_BASE_URL}/tokens/refresh"
 BABIES_URL = f"{DEFAULT_BASE_URL}/babies"
 EVENTS_URL = f"{DEFAULT_BASE_URL}/babies/baby123/messages?limit=20"
+ACTIVITY_URL = f"{DEFAULT_BASE_URL}/babies/baby123/events?limit=25"
 CALENDAR_URL = f"{DEFAULT_BASE_URL}/babies/baby123/calendar?start=1700000000&end=1700086400"
 CANDIDATES_URL = f"{DEFAULT_BASE_URL}/babies/baby123/candidates/speakers"
 ACCOUNT_SPEAKERS_URL = f"{DEFAULT_BASE_URL}/speakers"
@@ -758,6 +760,172 @@ class TestGetEvents:
 
             with pytest.raises(NanitConnectionError, match="Invalid events response"):
                 await client.async_get_events("token123", "baby123")
+
+
+def _activity_row(uid: object, key: str, time: object, **extra: object) -> dict[str, object]:
+    """A row shaped like a live /events response, with made-up values."""
+    row: dict[str, object] = {
+        "uid": uid,
+        "baby_uid": "baby123",
+        "camera_uid": "cam123",
+        "key": key,
+        "internal_key": key,
+        "time": time,
+        "begin_ts": 1699999975.0,
+        "end_ts": 1700000050.0,
+        "last_state_duration": 600,
+        "obsolete": False,
+        "deleted_at": None,
+        "is_hidden": None,
+        "clip": True,
+        "clip_url": "https://media.example/clip.mp4?signature=SECRET",
+        "url": "https://media.example/v.m3u8?signature=SECRET",
+        "media_urls": {"thumb": "https://media.example/t.jpg?signature=SECRET"},
+        "raw_videos": {"a": "https://media.example/raw?signature=SECRET"},
+    }
+    row.update(extra)
+    return row
+
+
+class TestGetActivityEvents:
+    async def test_parses_and_sorts_oldest_first(self, client: NanitRestClient) -> None:
+        rows = [
+            _activity_row("e3", "WOKE_UP", 1700000300.0),
+            _activity_row("e1", "MOTION", 1700000100.0, last_state_duration=None),
+            _activity_row("e2", "VISIT", 1700000200.0, internal_key="VISIT_FELL_ASLEEP"),
+        ]
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, payload={"events": rows})
+            events = await client.async_get_activity_events("token123", "baby123")
+
+        assert events == [
+            ActivityEvent("e1", "MOTION", "MOTION", 1700000100.0, "baby123", None),
+            ActivityEvent("e2", "VISIT", "VISIT_FELL_ASLEEP", 1700000200.0, "baby123", 600.0),
+            ActivityEvent("e3", "WOKE_UP", "WOKE_UP", 1700000300.0, "baby123", 600.0),
+        ]
+        # The signed media URLs are never kept.
+        assert "SECRET" not in repr(events)
+
+    async def test_sends_the_limit(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.get(f"{DEFAULT_BASE_URL}/babies/baby123/events?limit=5", payload={"events": []})
+            assert await client.async_get_activity_events("token123", "baby123", 5) == []
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            _activity_row("x", "WOKE_UP", 1700000000.0, obsolete=True),
+            _activity_row("x", "WOKE_UP", 1700000000.0, deleted_at="2023-11-14T22:13:20Z"),
+            _activity_row("x", "WOKE_UP", 1700000000.0, is_hidden=True),
+            _activity_row("x", "woke_up", 1700000000.0),
+            _activity_row("x", "WOKE UP<script>", 1700000000.0),
+            _activity_row("x", "WOKE_UP", 1700000000000.0),
+            _activity_row("x", "WOKE_UP", "yesterday"),
+            _activity_row("x", "WOKE_UP", True),
+            _activity_row("", "WOKE_UP", 1700000000.0),
+            _activity_row(7, "WOKE_UP", 1700000000.0),
+            {"key": "WOKE_UP", "time": 1700000000.0},
+            "not a row",
+        ],
+    )
+    async def test_skips_withdrawn_and_malformed_rows(
+        self, client: NanitRestClient, row: object
+    ) -> None:
+        good = _activity_row("ok", "FELL_ASLEEP", 1700000100.0)
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, payload={"events": [row, good]})
+            events = await client.async_get_activity_events("token123", "baby123")
+
+        assert [event.uid for event in events] == ["ok"]
+
+    @pytest.mark.parametrize("value", [-1, 8 * 24 * 3600, "600", float("nan"), True])
+    async def test_unusable_duration_reads_as_none(
+        self, client: NanitRestClient, value: object
+    ) -> None:
+        row = _activity_row("e1", "WOKE_UP", 1700000000.0, last_state_duration=value)
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, payload={"events": [row]})
+            (event,) = await client.async_get_activity_events("token123", "baby123")
+
+        assert event.last_state_duration_s is None
+
+    async def test_bad_internal_key_falls_back_to_key(self, client: NanitRestClient) -> None:
+        row = _activity_row("e1", "VISIT", 1700000000.0, internal_key="<b>")
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, payload={"events": [row]})
+            (event,) = await client.async_get_activity_events("token123", "baby123")
+
+        assert event.detail_key == "VISIT"
+
+    async def test_unauthorized(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, status=401)
+            with pytest.raises(NanitAuthError):
+                await client.async_get_activity_events("bad", "baby123")
+
+    async def test_forbidden_is_a_refusal_without_the_url(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, status=403, body="baby123 is not yours")
+            with pytest.raises(NanitRequestRefused) as err:
+                await client.async_get_activity_events("token123", "baby123")
+
+        assert err.value.status == 403
+        assert err.value.__cause__ is None
+        assert err.value.__context__ is None
+        assert str(err.value) == "Activity events fetch failed with HTTP 403"
+
+    async def test_throttled(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, status=429, headers={"Retry-After": "120"})
+            with pytest.raises(NanitRateLimited) as err:
+                await client.async_get_activity_events("token123", "baby123")
+
+        assert err.value.retry_after == 120
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            ({"status": 200, "body": "{", "content_type": "application/json"}, "JSONDecodeError"),
+            ({"payload": {"messages": []}}, "no events list"),
+            ({"payload": ["not", "an", "object"]}, "no events list"),
+            ({"status": 200, "body": "<html/>", "content_type": "text/html"}, "ContentTypeError"),
+        ],
+    )
+    async def test_invalid_response(
+        self, client: NanitRestClient, kwargs: dict[str, Any], message: str
+    ) -> None:
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, **kwargs)
+            with pytest.raises(NanitConnectionError) as err:
+                await client.async_get_activity_events("token123", "baby123")
+
+        assert str(err.value) == f"Invalid activity events response: {message}"
+
+    async def test_too_large_is_not_read(
+        self, client: NanitRestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(rest_module, "MAX_EVENTS_BYTES", 100)
+        rows = [_activity_row(f"e{i}", "MOTION", 1700000000.0 + i) for i in range(5)]
+        with mock_api() as m:
+            m.get(ACTIVITY_URL, payload={"events": rows})
+            with pytest.raises(NanitResponseTooLarge):
+                await client.async_get_activity_events("token123", "baby123")
+
+    async def test_client_retries_once_after_refreshing_the_token(
+        self, session: FakeSession
+    ) -> None:
+        client = NanitClient(session)
+        client.restore_tokens("old_acc", "old_ref")
+        tokens = {"access_token": "new_acc", "refresh_token": "new_ref"}
+        row = _activity_row("e1", "FELL_ASLEEP", 1700000000.0)
+        with mock_api() as m:
+            m.post(REFRESH_URL, payload=tokens)
+            m.get(ACTIVITY_URL, status=401)
+            m.post(REFRESH_URL, payload=tokens)
+            m.get(ACTIVITY_URL, payload={"events": [row]})
+            events = await client.async_get_activity_events("baby123")
+
+        assert [event.key for event in events] == ["FELL_ASLEEP"]
 
 
 def _record_responses(

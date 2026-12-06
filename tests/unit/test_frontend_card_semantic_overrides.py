@@ -164,3 +164,47 @@ def test_bundled_card_contains_stream_liveness_watchdog() -> None:
 
     assert "data-stream-epoch" in bundle
     assert "ha-hls-player, ha-web-rtc-player" in bundle
+
+
+def test_webrtc_stall_is_judged_on_decoded_frames() -> None:
+    """A MediaStream's currentTime runs on the wall clock, so a frozen WebRTC view needs frames."""
+    card = _read(SRC_DIR / "nanit-card.ts")
+    bundle = _read(BUNDLE)
+
+    assert "if (this._videoProgressed(video))" in card
+    assert "getVideoPlaybackQuality().totalVideoFrames" in card
+    assert "if (framesMoved || frames > 0) this._frameCountMoves = true;" in card
+    assert "return this._frameCountMoves ? framesMoved : timeMoved;" in card
+    hidden_branch, visible = card.split("if (document.hidden) {", 1)[1].split(
+        "return timeMoved;", 1
+    )
+    # The visible verdict reads its own count, not the hidden branch's.
+    assert "const frames = video.getVideoPlaybackQuality().totalVideoFrames;" in visible
+    assert (
+        "this._lastFrameCount = video.getVideoPlaybackQuality().totalVideoFrames;" in hidden_branch
+    )
+    # The bundle is the build of this source: the frame count and the hidden-tab check.
+    assert "totalVideoFrames" in bundle
+    assert bundle.count("document.hidden") >= 2
+    assert "===this._frameVideo&&(this._lastFrameCount=" in bundle
+
+
+def test_a_swapped_video_starts_its_own_time_baseline() -> None:
+    """A new clock (a swapped <video> or a restarted source) starts near 0, below the old position."""
+    card = _read(SRC_DIR / "nanit-card.ts")
+    bundle = _read(BUNDLE)
+
+    progressed = card.split("private _videoProgressed(", 1)[1].split("const timeMoved", 1)[0]
+    new_video, went_back = progressed.split("} else if (", 1)
+    assert "if (video !== this._timeVideo) {" in new_video
+    assert "this._lastVideoTime = 0;" in new_video
+    assert went_back.startswith(
+        "video.currentTime + STREAM_PROGRESS_EPSILON < this._lastVideoTime)"
+    )
+    assert "this._lastVideoTime = video.currentTime;" in went_back
+    # Both stream resets forget the video, and the resume probe claims the one it reads.
+    assert card.count("this._timeVideo = undefined;") == 2
+    resume = card.split("pre-suspend history must not", 1)[1].split("_resumeProbeUntil", 1)[0]
+    assert "this._timeVideo = video;" in resume
+    assert "!==this._timeVideo?(this._timeVideo=" in bundle
+    assert ".currentTime+.05<this._lastVideoTime&&(this._lastVideoTime=" in bundle

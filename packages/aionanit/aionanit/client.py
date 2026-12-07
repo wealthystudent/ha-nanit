@@ -173,6 +173,17 @@ class NanitClient:
             lambda token: self._rest.async_get_activity_events(token, baby_uid, limit),
         )
 
+    async def async_get_activity_feed(
+        self, baby_uid: str, start: int, end: int
+    ) -> list[ActivityEvent]:
+        """Fetch a baby's activity timeline entries between two Unix times, oldest first.
+
+        Retries once on a mid-token-life 401 by refreshing the token.
+        """
+        return await self._async_with_retry(
+            lambda token: self._rest.async_get_activity_feed(token, baby_uid, start, end),
+        )
+
     async def async_get_calendar(self, baby_uid: str, start: int, end: int) -> list[CareLog]:
         """Fetch a baby's Care Logs and camera sleep sessions between two Unix times.
 

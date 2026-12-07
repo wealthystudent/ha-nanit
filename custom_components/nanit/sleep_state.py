@@ -15,10 +15,12 @@ The rules:
   (``update_sleep_log``) and the state is the newest event in it
   (``sleep_status``).
 - Nanit picks a fetch's entries by when they happened, not by when it
-  recorded them. So a logged event that is newer than a fetch's oldest entry
-  but missing from it was withdrawn by Nanit, and is dropped; the state then
-  falls back to the newest event still logged. An event in the same second
-  as the oldest entry could sit either side of the cut, so it is kept.
+  recorded them, whether it is the newest few or a time range. So a logged
+  event that is newer than the start of what a fetch covers but missing
+  from it was withdrawn by Nanit, and is dropped; the state then falls back
+  to the newest event still logged. An event in the same second as the
+  oldest entry of the newest few could sit either side of the cut, so it is
+  kept.
 - The log keeps SLEEP_LOG_HOURS of events, and always its newest one, so a
   state that lasts longer than that (a camera switched off for a weekend)
   is not forgotten.
@@ -84,20 +86,29 @@ def order_event(event: ActivityEvent) -> tuple[float, str]:
 
 
 def update_sleep_log(
-    log: Mapping[str, ActivityEvent], events: Iterable[ActivityEvent], now: float
+    log: Mapping[str, ActivityEvent],
+    events: Iterable[ActivityEvent],
+    now: float,
+    complete_after: float | None = None,
 ) -> dict[str, ActivityEvent]:
     """Return the sleep log, by event uid, with a fetch's state changes added.
 
-    Drops logged events the fetch shows were withdrawn, and events older
-    than SLEEP_LOG_HOURS before ``now`` (Unix time) except the newest.
+    ``complete_after`` is the time after which the fetch holds every row:
+    the start of a time range, or the oldest row of the newest few (the
+    default). A logged event newer than it that the fetch doesn't have was
+    withdrawn, and is dropped. So are events older than SLEEP_LOG_HOURS
+    before ``now`` (Unix time), except the newest.
     """
     events = tuple(events)
     kept = dict(log)
-    if events:
-        oldest = min(event.timestamp for event in events)
+    if complete_after is None and events:
+        complete_after = min(event.timestamp for event in events)
+    if complete_after is not None:
         uids = {event.uid for event in events}
         kept = {
-            uid: event for uid, event in kept.items() if event.timestamp <= oldest or uid in uids
+            uid: event
+            for uid, event in kept.items()
+            if event.timestamp <= complete_after or uid in uids
         }
     for event in events:
         if sleep_state_of(event) is not None:

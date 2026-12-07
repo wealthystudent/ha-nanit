@@ -473,6 +473,10 @@ def _calendar_details(body: bytes, baby_uid: str, start: int, end: int) -> CareL
 # integration asks for a few dozen; this is room for a thousand.
 MAX_EVENTS_BYTES = 8 * 1024 * 1024
 
+# The most rows /babies/{uid}/feed returns, the newest in the range
+# (checked against the live API: 3 and 7 day ranges both gave 50).
+FEED_MAX_ROWS = 50
+
 # Activity kinds are Nanit's own upper-case names, such as "FELL_ASLEEP".
 _EVENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
 _MAX_UID_LENGTH = 64
@@ -515,8 +519,10 @@ def _parse_activity_event(row: Any, baby_uid: str) -> ActivityEvent | None:
     )
 
 
-def _activity_events(body: bytes, baby_uid: str) -> list[ActivityEvent]:
-    """Decode an /events body into its usable rows, oldest first."""
+def _activity_events(
+    body: bytes, baby_uid: str, list_key: str = "events", what: str = "activity events"
+) -> list[ActivityEvent]:
+    """Decode an /events or /feed body into its usable rows, oldest first."""
     failure: str | None = None
     decoded: Any = None
     try:
@@ -524,10 +530,10 @@ def _activity_events(body: bytes, baby_uid: str) -> list[ActivityEvent]:
     except ValueError as err:  # JSONDecodeError, UnicodeDecodeError
         failure = type(err).__name__
     if failure is not None:
-        raise NanitConnectionError(f"Invalid activity events response: {failure}")
-    rows = decoded.get("events") if isinstance(decoded, dict) else None
+        raise NanitConnectionError(f"Invalid {what} response: {failure}")
+    rows = decoded.get(list_key) if isinstance(decoded, dict) else None
     if not isinstance(rows, list):
-        raise NanitConnectionError("Invalid activity events response: no events list")
+        raise NanitConnectionError(f"Invalid {what} response: no {list_key} list")
     events = [event for row in rows if (event := _parse_activity_event(row, baby_uid))]
     return sorted(events, key=lambda event: (event.timestamp, event.uid))
 
@@ -968,6 +974,31 @@ class NanitRestClient:
             max_bytes=MAX_EVENTS_BYTES,
         )
         return await _async_off_loop_if_large(len(body), partial(_activity_events, body, baby_uid))
+
+    async def async_get_activity_feed(
+        self,
+        access_token: str,
+        baby_uid: str,
+        start: int,
+        end: int,
+    ) -> list[ActivityEvent]:
+        """Fetch a baby's activity timeline entries between two Unix times, oldest first.
+
+        The same rows as ``async_get_activity_events``, chosen by when they
+        happened rather than by count, so an entry Nanit records late is in
+        the range it happened in. Nanit returns at most ``FEED_MAX_ROWS``,
+        the newest. Errors are as for ``async_get_activity_events``.
+        """
+        body = await self._async_get_json_body(
+            access_token,
+            f"/babies/{baby_uid}/feed",
+            {"start": start, "end": end},
+            what="Activity feed",
+            max_bytes=MAX_EVENTS_BYTES,
+        )
+        return await _async_off_loop_if_large(
+            len(body), partial(_activity_events, body, baby_uid, "feed", "activity feed")
+        )
 
     async def async_get_speaker_candidates(
         self,

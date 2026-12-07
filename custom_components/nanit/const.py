@@ -58,14 +58,25 @@ CARE_LOG_SEED_DAYS = 7
 # polling faster gains little.
 ACTIVITY_POLL_INTERVAL = 300
 
-# How many of the newest timeline entries each poll asks for. Motion and
-# sound share the timeline and Nanit cannot filter it; an entry is ~5 KB.
-ACTIVITY_EVENT_LIMIT = 25
-
 # How many entries the first poll, and a poll after a gap, asks for, to fill
-# the sleep log. The timeline holds roughly 15 entries a day, so this reaches
-# back days; at ~5 KB an entry it is about 0.5 MB, once.
+# the sleep log. Motion and sound share the timeline and Nanit cannot filter
+# it; the timeline holds roughly 50 entries a day, so this reaches back a
+# day or two. An entry is ~5 KB, so this is about 0.5 MB, once.
 ACTIVITY_SEED_LIMIT = 100
+
+# Each later poll reads the entries of the last hour by when they happened.
+# Nanit records an event 4 to 22 minutes after it happens, so an hour keeps
+# a late one in range, and a quiet hour returns nothing.
+ACTIVITY_FEED_WINDOW = 3600
+
+# The range covers what happened since the last good poll only while that
+# poll is newer than this; after a longer gap the newest entries are read
+# again instead.
+ACTIVITY_FEED_GAP = 1800
+
+# The most rows Nanit returns for a range, the newest (checked against the
+# live API). A full answer may have lost rows, so it is not trusted.
+ACTIVITY_FEED_MAX_ROWS = 50
 
 # How far back the sleep log keeps events.
 SLEEP_LOG_HOURS = 48

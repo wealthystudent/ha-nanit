@@ -60,7 +60,9 @@ from .aionanit_sl.models import SoundLightEvent, SoundLightEventKind, SoundLight
 from .aionanit_sl.sound_light import NanitSoundLight
 from .baby_code import baby_code
 from .const import (
-    ACTIVITY_EVENT_LIMIT,
+    ACTIVITY_FEED_GAP,
+    ACTIVITY_FEED_MAX_ROWS,
+    ACTIVITY_FEED_WINDOW,
     ACTIVITY_POLL_INTERVAL,
     ACTIVITY_SEED_LIMIT,
     CARE_LOG_POLL_INTERVAL,
@@ -271,13 +273,21 @@ class NanitCloudCoordinator(DataUpdateCoordinator[list[CloudEvent]]):
 class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
     """Polling coordinator for a baby's sleep state.
 
-    Polls GET /babies/{uid}/events every ACTIVITY_POLL_INTERVAL seconds for
-    the newest ACTIVITY_EVENT_LIMIT timeline entries. Their state changes go
-    into a log of the last SLEEP_LOG_HOURS (``update_sleep_log``), and the
-    state is the newest one in it (``sleep_status``). The first poll, and a
-    poll whose window no longer reaches the previous one's, asks for
-    ACTIVITY_SEED_LIMIT entries to fill the log. After Nanit
-    refuses or throttles the request it waits as the Care Log reader does
+    The first poll reads the newest ACTIVITY_SEED_LIMIT timeline entries
+    (GET /babies/{uid}/events), which reach back days. Every
+    ACTIVITY_POLL_INTERVAL seconds after that it reads the entries of the
+    last ACTIVITY_FEED_WINDOW seconds by when they happened
+    (GET /babies/{uid}/feed), so an event Nanit records late is still in
+    range when it arrives, however much motion and sound come with it. The
+    state changes go into a log of the last SLEEP_LOG_HOURS
+    (``update_sleep_log``), and the state is the newest one in it
+    (``sleep_status``).
+
+    It reads the newest entries again instead when the last good poll is
+    older than ACTIVITY_FEED_GAP (the range would no longer cover what
+    happened since), or when the range came back full (Nanit returns at
+    most ACTIVITY_FEED_MAX_ROWS, the newest). After Nanit refuses or
+    throttles a request it waits as the Care Log reader does
     (``care_log_hold``): an account without the feature is asked hourly,
     not every poll.
     """
@@ -304,30 +314,37 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self._hub = hub
         self.baby = baby
         self._log: dict[str, ActivityEvent] = {}
-        # The newest entry any poll has returned, to notice a gap.
-        self._newest_seen: float | None = None
+        # When the last poll that filled the log started (Unix time).
+        self._last_good: float | None = None
+
+    async def _async_fetch(self, now: float) -> tuple[list[ActivityEvent], float | None]:
+        """Fetch timeline entries, and the time after which they are complete.
+
+        Every row newer than the returned time is in the answer, so a logged
+        event newer than it that is missing was withdrawn. None when the
+        answer says nothing about withdrawals (an empty seed).
+        """
+        client = self._hub.client
+        uid = self.baby.uid
+        if self._last_good is not None and now - self._last_good <= ACTIVITY_FEED_GAP:
+            start = int(now) - ACTIVITY_FEED_WINDOW
+            events = await _async_fetch_with_retries(
+                self, lambda: client.async_get_activity_feed(uid, start, int(now) + 60)
+            )
+            if len(events) < ACTIVITY_FEED_MAX_ROWS:
+                return events, float(start)
+            # A full range lost its oldest rows: read the newest instead.
+        events = await _async_fetch_with_retries(
+            self, lambda: client.async_get_activity_events(uid, ACTIVITY_SEED_LIMIT)
+        )
+        return events, (min(event.timestamp for event in events) if events else None)
 
     async def _async_update_data(self) -> SleepStatus:
-        """Fetch the newest timeline entries and work out the sleep state."""
+        """Fetch the timeline and work out the sleep state."""
         normal = timedelta(seconds=ACTIVITY_POLL_INTERVAL)
+        now = dt_util.utcnow().timestamp()
         try:
-            client = self._hub.client
-            newest_seen = self._newest_seen
-            limit = ACTIVITY_EVENT_LIMIT if newest_seen is not None else ACTIVITY_SEED_LIMIT
-            events = await _async_fetch_with_retries(
-                self, lambda: client.async_get_activity_events(self.baby.uid, limit)
-            )
-            if (
-                newest_seen is not None
-                and events
-                and min(event.timestamp for event in events) > newest_seen
-            ):
-                # The window no longer reaches the last poll's: events between
-                # them would be missing from the log.
-                events = await _async_fetch_with_retries(
-                    self,
-                    lambda: client.async_get_activity_events(self.baby.uid, ACTIVITY_SEED_LIMIT),
-                )
+            events, complete_after = await self._async_fetch(now)
         except NanitAuthError as err:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN,
@@ -348,10 +365,8 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 translation_placeholders={"error": str(err)},
             ) from err
         self.update_interval = normal
-        if events:
-            newest = max(event.timestamp for event in events)
-            self._newest_seen = max(newest, self._newest_seen or newest)
-        self._log = update_sleep_log(self._log, events, dt_util.utcnow().timestamp())
+        self._last_good = now
+        self._log = update_sleep_log(self._log, events, now, complete_after)
         return sleep_status(self._log.values())
 
 

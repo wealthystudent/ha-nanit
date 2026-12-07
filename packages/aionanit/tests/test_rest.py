@@ -928,6 +928,59 @@ class TestGetActivityEvents:
         assert [event.key for event in events] == ["FELL_ASLEEP"]
 
 
+FEED_URL = f"{DEFAULT_BASE_URL}/babies/baby123/feed?start=1700000000&end=1700003600"
+
+
+class TestGetActivityFeed:
+    async def test_parses_a_range_oldest_first(self, client: NanitRestClient) -> None:
+        # Live /feed answers come newest first.
+        rows = [
+            _activity_row("e2", "WOKE_UP", 1700000300.0),
+            _activity_row("w", "WOKE_UP", 1700000200.0, obsolete=True),
+            _activity_row("e1", "FELL_ASLEEP", 1700000100.0),
+        ]
+        with mock_api() as m:
+            m.get(FEED_URL, payload={"feed": rows})
+            events = await client.async_get_activity_feed(
+                "token123", "baby123", 1700000000, 1700003600
+            )
+
+        assert [event.uid for event in events] == ["e1", "e2"]
+        assert "SECRET" not in repr(events)
+
+    async def test_forbidden_is_a_refusal(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.get(FEED_URL, status=403)
+            with pytest.raises(NanitRequestRefused) as err:
+                await client.async_get_activity_feed("token123", "baby123", 1700000000, 1700003600)
+
+        assert str(err.value) == "Activity feed fetch failed with HTTP 403"
+
+    async def test_invalid_response(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.get(FEED_URL, payload={"events": []})
+            with pytest.raises(NanitConnectionError) as err:
+                await client.async_get_activity_feed("token123", "baby123", 1700000000, 1700003600)
+
+        assert str(err.value) == "Invalid activity feed response: no feed list"
+
+    async def test_client_retries_once_after_refreshing_the_token(
+        self, session: FakeSession
+    ) -> None:
+        client = NanitClient(session)
+        client.restore_tokens("old_acc", "old_ref")
+        tokens = {"access_token": "new_acc", "refresh_token": "new_ref"}
+        row = _activity_row("e1", "FELL_ASLEEP", 1700000100.0)
+        with mock_api() as m:
+            m.post(REFRESH_URL, payload=tokens)
+            m.get(FEED_URL, status=401)
+            m.post(REFRESH_URL, payload=tokens)
+            m.get(FEED_URL, payload={"feed": [row]})
+            events = await client.async_get_activity_feed("baby123", 1700000000, 1700003600)
+
+        assert [event.key for event in events] == ["FELL_ASLEEP"]
+
+
 def _record_responses(
     session: FakeSession, monkeypatch: pytest.MonkeyPatch
 ) -> list[ClientResponse]:

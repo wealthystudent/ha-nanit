@@ -14,6 +14,7 @@ from .exceptions import NanitAuthError
 from .models import (
     AccountSpeaker,
     ActivityEvent,
+    ActivityFeed,
     BabiesFetch,
     Baby,
     CareLog,
@@ -173,9 +174,7 @@ class NanitClient:
             lambda token: self._rest.async_get_activity_events(token, baby_uid, limit),
         )
 
-    async def async_get_activity_feed(
-        self, baby_uid: str, start: int, end: int
-    ) -> list[ActivityEvent]:
+    async def async_get_activity_feed(self, baby_uid: str, start: int, end: int) -> ActivityFeed:
         """Fetch a baby's activity timeline entries between two Unix times, oldest first.
 
         Retries once on a mid-token-life 401 by refreshing the token.

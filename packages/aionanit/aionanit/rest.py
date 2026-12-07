@@ -26,6 +26,7 @@ from .exceptions import (
 from .models import (
     AccountSpeaker,
     ActivityEvent,
+    ActivityFeed,
     BabiesFetch,
     Baby,
     CareLog,
@@ -519,10 +520,14 @@ def _parse_activity_event(row: Any, baby_uid: str) -> ActivityEvent | None:
     )
 
 
-def _activity_events(
+def _activity_feed(
     body: bytes, baby_uid: str, list_key: str = "events", what: str = "activity events"
-) -> list[ActivityEvent]:
-    """Decode an /events or /feed body into its usable rows, oldest first."""
+) -> ActivityFeed:
+    """Decode an /events or /feed body into its usable rows, oldest first.
+
+    The count of rows is taken before any is skipped, so a caller can tell
+    an answer Nanit cut at its row limit from a short one.
+    """
     failure: str | None = None
     decoded: Any = None
     try:
@@ -535,7 +540,9 @@ def _activity_events(
     if not isinstance(rows, list):
         raise NanitConnectionError(f"Invalid {what} response: no {list_key} list")
     events = [event for row in rows if (event := _parse_activity_event(row, baby_uid))]
-    return sorted(events, key=lambda event: (event.timestamp, event.uid))
+    return ActivityFeed(
+        events=sorted(events, key=lambda event: (event.timestamp, event.uid)), rows=len(rows)
+    )
 
 
 async def _async_off_loop_if_large[T](size: int, work: Callable[[], T]) -> T:
@@ -973,7 +980,8 @@ class NanitRestClient:
             what="Activity events",
             max_bytes=MAX_EVENTS_BYTES,
         )
-        return await _async_off_loop_if_large(len(body), partial(_activity_events, body, baby_uid))
+        feed = await _async_off_loop_if_large(len(body), partial(_activity_feed, body, baby_uid))
+        return feed.events
 
     async def async_get_activity_feed(
         self,
@@ -981,13 +989,15 @@ class NanitRestClient:
         baby_uid: str,
         start: int,
         end: int,
-    ) -> list[ActivityEvent]:
+    ) -> ActivityFeed:
         """Fetch a baby's activity timeline entries between two Unix times, oldest first.
 
         The same rows as ``async_get_activity_events``, chosen by when they
         happened rather than by count, so an entry Nanit records late is in
         the range it happened in. Nanit returns at most ``FEED_MAX_ROWS``,
-        the newest. Errors are as for ``async_get_activity_events``.
+        the newest; ``ActivityFeed.rows`` counts every row it sent, the
+        skipped ones included, so ``rows == FEED_MAX_ROWS`` means the range
+        may have been cut. Errors are as for ``async_get_activity_events``.
         """
         body = await self._async_get_json_body(
             access_token,
@@ -997,7 +1007,7 @@ class NanitRestClient:
             max_bytes=MAX_EVENTS_BYTES,
         )
         return await _async_off_loop_if_large(
-            len(body), partial(_activity_events, body, baby_uid, "feed", "activity feed")
+            len(body), partial(_activity_feed, body, baby_uid, "feed", "activity feed")
         )
 
     async def async_get_speaker_candidates(

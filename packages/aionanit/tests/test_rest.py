@@ -45,7 +45,7 @@ from aionanit.models import (
     CloudEvent,
     SpeakerCandidate,
 )
-from aionanit.rest import DEFAULT_BASE_URL, NanitRestClient
+from aionanit.rest import DEFAULT_BASE_URL, FEED_MAX_ROWS, NanitRestClient
 
 from .fake_http import FakeSession, mock_api
 
@@ -941,12 +941,29 @@ class TestGetActivityFeed:
         ]
         with mock_api() as m:
             m.get(FEED_URL, payload={"feed": rows})
-            events = await client.async_get_activity_feed(
+            feed = await client.async_get_activity_feed(
                 "token123", "baby123", 1700000000, 1700003600
             )
 
-        assert [event.uid for event in events] == ["e1", "e2"]
-        assert "SECRET" not in repr(events)
+        assert [event.uid for event in feed.events] == ["e1", "e2"]
+        # The withdrawn row is skipped but still counted.
+        assert feed.rows == 3
+        assert "SECRET" not in repr(feed)
+
+    async def test_counts_every_row_nanit_sent(self, client: NanitRestClient) -> None:
+        rows: list[Any] = [
+            _activity_row(f"m{i}", "MOTION", 1700000000.0 + i) for i in range(FEED_MAX_ROWS - 2)
+        ]
+        rows.append(_activity_row("h", "WOKE_UP", 1700003000.0, is_hidden=True))
+        rows.append("not a row")
+        with mock_api() as m:
+            m.get(FEED_URL, payload={"feed": rows})
+            feed = await client.async_get_activity_feed(
+                "token123", "baby123", 1700000000, 1700003600
+            )
+
+        assert len(feed.events) == FEED_MAX_ROWS - 2
+        assert feed.rows == FEED_MAX_ROWS
 
     async def test_forbidden_is_a_refusal(self, client: NanitRestClient) -> None:
         with mock_api() as m:
@@ -976,9 +993,9 @@ class TestGetActivityFeed:
             m.get(FEED_URL, status=401)
             m.post(REFRESH_URL, payload=tokens)
             m.get(FEED_URL, payload={"feed": [row]})
-            events = await client.async_get_activity_feed("baby123", 1700000000, 1700003600)
+            feed = await client.async_get_activity_feed("baby123", 1700000000, 1700003600)
 
-        assert [event.key for event in events] == ["FELL_ASLEEP"]
+        assert [event.key for event in feed.events] == ["FELL_ASLEEP"]
 
 
 def _record_responses(

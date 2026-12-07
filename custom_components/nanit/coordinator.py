@@ -328,11 +328,13 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         uid = self.baby.uid
         if self._last_good is not None and now - self._last_good <= ACTIVITY_FEED_GAP:
             start = int(now) - ACTIVITY_FEED_WINDOW
-            events = await _async_fetch_with_retries(
+            feed = await _async_fetch_with_retries(
                 self, lambda: client.async_get_activity_feed(uid, start, int(now) + 60)
             )
-            if len(events) < ACTIVITY_FEED_MAX_ROWS:
-                return events, float(start)
+            # Counted before withdrawn rows are skipped: a full answer with a
+            # hidden row in it is still one Nanit cut short.
+            if feed.rows < ACTIVITY_FEED_MAX_ROWS:
+                return feed.events, float(start)
             # A full range lost its oldest rows: read the newest instead.
         events = await _async_fetch_with_retries(
             self, lambda: client.async_get_activity_events(uid, ACTIVITY_SEED_LIMIT)

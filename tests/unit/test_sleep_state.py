@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -47,7 +48,13 @@ from .conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v2
 
 _models = importlib.import_module("aionanit.models")
 ActivityEvent = _models.ActivityEvent
+ActivityFeed = _models.ActivityFeed
 Baby = _models.Baby
+
+
+def _feed(events: list[Any], rows: int | None = None) -> Any:
+    """A /feed answer: these events, from ``rows`` rows (default: one each)."""
+    return ActivityFeed(events=events, rows=len(events) if rows is None else rows)
 
 
 def _event(uid: str, key: str, ts: float, detail: str | None = None) -> Any:
@@ -75,7 +82,7 @@ def _coordinator(
 ) -> NanitActivityCoordinator:
     hub = MagicMock()
     hub.client.async_get_activity_events = fetch
-    hub.client.async_get_activity_feed = feed or AsyncMock(return_value=[])
+    hub.client.async_get_activity_feed = feed or AsyncMock(return_value=_feed([]))
     baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     return NanitActivityCoordinator(hass, _entry(hass), hub, baby)
 
@@ -225,7 +232,7 @@ async def test_first_poll_seeds_the_log_then_polls_read_the_last_hour(
 ) -> None:
     asleep = _event("a", "FELL_ASLEEP", _ts(120))
     fetch = AsyncMock(return_value=[asleep, _event("m", "MOTION", _ts(90))])
-    feed = AsyncMock(return_value=[_event("n", "MOTION", _ts(10))])
+    feed = AsyncMock(return_value=_feed([_event("n", "MOTION", _ts(10))]))
     coordinator = _coordinator(hass, fetch, feed)
 
     await coordinator.async_refresh()
@@ -244,7 +251,7 @@ async def test_an_event_recorded_late_is_still_in_range(hass: HomeAssistant) -> 
     """A burst of motion came before Nanit recorded the wake: the range still holds it."""
     noise = [_event(f"m{i}", "MOTION", _ts(20 - i * 0.5)) for i in range(30)]
     fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
-    feed = AsyncMock(return_value=[*noise, _event("w", "WOKE_UP", _ts(25))])
+    feed = AsyncMock(return_value=_feed([*noise, _event("w", "WOKE_UP", _ts(25))]))
     coordinator = _coordinator(hass, fetch, feed)
 
     await coordinator.async_refresh()
@@ -257,7 +264,7 @@ async def test_an_event_withdrawn_from_the_range_is_dropped(hass: HomeAssistant)
     fetch = AsyncMock(
         return_value=[_event("a", "FELL_ASLEEP", _ts(120)), _event("w", "WOKE_UP", _ts(20))]
     )
-    coordinator = _coordinator(hass, fetch, AsyncMock(return_value=[]))
+    coordinator = _coordinator(hass, fetch, AsyncMock(return_value=_feed([])))
 
     await coordinator.async_refresh()
     assert coordinator.data.state == SLEEP_STATE_AWAKE
@@ -269,7 +276,7 @@ async def test_an_event_withdrawn_from_the_range_is_dropped(hass: HomeAssistant)
 
 async def test_a_long_gap_reads_the_newest_entries_again(hass: HomeAssistant) -> None:
     fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
-    feed = AsyncMock(return_value=[])
+    feed = AsyncMock(return_value=_feed([]))
     coordinator = _coordinator(hass, fetch, feed)
 
     await coordinator.async_refresh()
@@ -288,13 +295,32 @@ async def test_a_full_range_reads_the_newest_entries_instead(hass: HomeAssistant
             [_event("a", "FELL_ASLEEP", _ts(120)), _event("w", "WOKE_UP", _ts(55))],
         ]
     )
-    coordinator = _coordinator(hass, fetch, AsyncMock(return_value=full))
+    coordinator = _coordinator(hass, fetch, AsyncMock(return_value=_feed(full)))
 
     await coordinator.async_refresh()
     await coordinator.async_refresh()
 
     assert fetch.await_count == 2
     assert coordinator.data.state == SLEEP_STATE_AWAKE
+
+
+async def test_a_range_full_of_rows_some_withdrawn_reads_the_newest_entries(
+    hass: HomeAssistant,
+) -> None:
+    """Nanit sent its 50 rows, one withdrawn: still a cut range, not a complete one."""
+    rows = [_event(f"m{i}", "MOTION", _ts(10 + i * 0.5)) for i in range(ACTIVITY_FEED_MAX_ROWS - 1)]
+    # Logged 40 minutes ago, in the part of the hour the full answer left out.
+    asleep = _event("a", "FELL_ASLEEP", _ts(40))
+    fetch = AsyncMock(side_effect=[[asleep], [asleep]])
+    coordinator = _coordinator(
+        hass, fetch, AsyncMock(return_value=_feed(rows, rows=ACTIVITY_FEED_MAX_ROWS))
+    )
+
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+
+    assert fetch.await_count == 2
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
 
 
 async def test_auth_failure_starts_reauth(hass: HomeAssistant) -> None:
@@ -443,6 +469,24 @@ async def test_failed_first_fetch_keeps_the_coordinator(
     hub = await _setup_hub(hass, activity)
 
     assert hub.camera_data[MOCK_BABY_1.camera_uid].activity_coordinator is activity
+    await hub.async_close()
+
+
+async def test_slow_first_fetch_does_not_fail_the_camera(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """The first fetch runs after the cameras are up, outside their setup timeout."""
+
+    async def slow_seed() -> None:
+        await asyncio.sleep(0.2)
+
+    activity = MagicMock(async_config_entry_first_refresh=AsyncMock(side_effect=slow_seed))
+    with patch("custom_components.nanit.hub._CAMERA_SETUP_TIMEOUT", 0.05):
+        hub = await _setup_hub(hass, activity)
+
+    assert MOCK_BABY_1.camera_uid in hub.camera_data
+    assert hub.camera_data[MOCK_BABY_1.camera_uid].activity_coordinator is activity
+    activity.async_config_entry_first_refresh.assert_awaited_once()
     await hub.async_close()
 
 

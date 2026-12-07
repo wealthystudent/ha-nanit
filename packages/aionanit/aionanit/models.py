@@ -201,6 +201,20 @@ class ActivityEvent:
 
 
 @dataclass(frozen=True)
+class ActivityFeed:
+    """A baby's activity timeline entries in a time range (GET /babies/{uid}/feed).
+
+    ``events`` are the usable entries, oldest first. ``rows`` is how many
+    rows Nanit sent, counting the withdrawn and malformed ones that were
+    skipped: Nanit sends at most a fixed number, the newest, so only this
+    count tells whether the range was cut short.
+    """
+
+    events: list[ActivityEvent]
+    rows: int
+
+
+@dataclass(frozen=True)
 class CareLog:
     """An entry from the Nanit app's Care Logs.
 

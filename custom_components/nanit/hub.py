@@ -469,10 +469,12 @@ class NanitHub:
                 f"No devices could be set up: {', '.join(failed_cameras + failed_speakers)}"
             )
 
-        # Care Logs start once the devices are up, together, so their fetches
-        # never count against a camera's setup timeout. They come after the
-        # check above, so they never decide whether the entry is set up.
+        # Care Logs and sleep states start once the devices are up, together,
+        # so their fetches never count against a camera's setup timeout. They
+        # come after the check above, so they never decide whether the entry
+        # is set up.
         await self._async_setup_care_logs()
+        await self._async_setup_activity()
 
         # via_device must point at a camera device that actually registered
         # this run. The speaker tasks ran concurrently with the camera
@@ -866,12 +868,44 @@ class NanitHub:
             network_coordinator = None
 
         # Sleep state coordinator (optional — polls the activity timeline).
-        activity = NanitActivityCoordinator(self._hass, self._entry, self, baby)
-        activity_coordinator: NanitActivityCoordinator | None = activity
+        # Its first fetch runs once every device is up
+        # (_async_setup_activity), outside this camera's setup timeout.
+        activity_coordinator = NanitActivityCoordinator(self._hass, self._entry, self, baby)
+
+        self._camera_data[baby.camera_uid] = CameraData(
+            camera=camera,
+            baby=baby,
+            push_coordinator=push_coordinator,
+            cloud_coordinator=cloud_coordinator,
+            network_coordinator=network_coordinator,
+            activity_coordinator=activity_coordinator,
+        )
+
+    async def _async_setup_activity(self) -> None:
+        """Run each set-up camera's first sleep state fetch, together."""
+        cameras = [
+            cam_data
+            for cam_data in self._camera_data.values()
+            if cam_data.activity_coordinator is not None
+        ]
+        results = await asyncio.gather(
+            *(self._async_first_activity_fetch(cam_data) for cam_data in cameras),
+            return_exceptions=True,
+        )
+        # As for the Care Logs: every first fetch has finished before an
+        # authentication failure is raised.
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def _async_first_activity_fetch(self, cam_data: CameraData) -> None:
+        """Run a camera's first sleep state fetch, keeping its coordinator if it fails."""
+        activity = cam_data.activity_coordinator
+        if activity is None:
+            return
+        baby = cam_data.baby
         try:
             await activity.async_config_entry_first_refresh()
-        except ConfigEntryAuthFailed:
-            raise
         except ConfigEntryNotReady as err:
             refused = activity.last_exception
             cause = refused.__cause__ if refused is not None else None
@@ -883,7 +917,7 @@ class NanitHub:
                     baby_code(baby.uid),
                     err,
                 )
-                activity_coordinator = None
+                cam_data.activity_coordinator = None
             else:
                 # As for the Care Logs, a fetch that fails for another reason
                 # keeps the coordinator: the sensors show unavailable and fill
@@ -894,15 +928,6 @@ class NanitHub:
                     baby_code(baby.uid),
                     err,
                 )
-
-        self._camera_data[baby.camera_uid] = CameraData(
-            camera=camera,
-            baby=baby,
-            push_coordinator=push_coordinator,
-            cloud_coordinator=cloud_coordinator,
-            network_coordinator=network_coordinator,
-            activity_coordinator=activity_coordinator,
-        )
 
     async def _async_setup_care_logs(self) -> None:
         """Start one Care Log reader per baby, and hand each camera its baby's.

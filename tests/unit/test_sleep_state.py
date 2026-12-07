@@ -887,6 +887,43 @@ def test_a_logged_nap_the_camera_also_saw_counts_once() -> None:
     assert day.last_woke == _at(6, 13, 20)
 
 
+async def test_a_care_log_update_counts_a_logged_nap_at_once(hass: HomeAssistant) -> None:
+    """After a restart the Care Logs arrive after the timeline's first poll."""
+    now = dt_util.utcnow().timestamp()
+    fetch = AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)])
+    coordinator = _coordinator(hass, fetch)
+    await coordinator.async_refresh()
+    assert coordinator.data.day.naps == ()
+
+    listeners: list[Any] = []
+    care = MagicMock(data=None)
+    care.async_add_listener = lambda update: listeners.append(update) or (lambda: None)
+    coordinator.watch_care_logs(care)
+    coordinator._hub.care_log_coordinators = {"baby_1": care}
+    seen: list[SleepStatus] = []
+    coordinator.async_add_listener(lambda: seen.append(coordinator.data))
+    care.data = MagicMock(
+        logged_sleep=(
+            CareLog(
+                uid="s1",
+                log_type="sleep",
+                timestamp=now - 3600,
+                baby_uid="baby_1",
+                end_timestamp=now - 1800,
+            ),
+        )
+    )
+
+    (update,) = listeners
+    update()
+
+    assert coordinator.data.day.last_woke == datetime.fromtimestamp(now - 1800, UTC)
+    assert coordinator.data.event is not None
+    assert coordinator.data.event.uid == "a"
+    assert len(seen) == 1
+    fetch.assert_awaited_once()  # no extra timeline fetch
+
+
 async def test_poll_counts_naps_from_the_care_logs(hass: HomeAssistant) -> None:
     now = dt_util.utcnow().timestamp()
     fetch = AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)])

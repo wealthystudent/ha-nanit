@@ -423,11 +423,30 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         day = build_sleep_day(self._log.values(), dt_util.now(), self._logged_naps())
         return SleepStatus(event=status.event, day=day)
 
+    def watch_care_logs(self, care: NanitCareLogCoordinator) -> None:
+        """Rebuild the day's summary whenever the baby's Care Logs update.
+
+        So a nap logged in the app counts as soon as the Care Log reader has
+        it, including its first fetch after a restart, rather than at the
+        next poll of the timeline. The state is left alone, and so is the
+        poll schedule.
+        """
+
+        @callback
+        def rebuild() -> None:
+            if self.data is None:
+                return
+            day = build_sleep_day(self._log.values(), dt_util.now(), self._logged_naps())
+            if day != self.data.day:
+                self.data = SleepStatus(event=self.data.event, day=day)
+                self.async_update_listeners()
+
+        self.config_entry.async_on_unload(care.async_add_listener(rebuild))
+
     def _logged_naps(self) -> list[tuple[float, float, float]]:
         """Return the sleep parents logged in the Care Logs: start, end and time asleep.
 
-        Read from the baby's Care Log reader, as of its last poll, so a nap
-        logged in the app counts within two polls.
+        Read from the baby's Care Log reader, as of its last poll.
         """
         care = self._hub.care_log_coordinators.get(self.baby.uid)
         data = care.data if care is not None else None

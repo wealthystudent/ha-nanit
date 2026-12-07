@@ -960,7 +960,10 @@ class NanitHub:
                 raise result
 
         for cam_data in self._camera_data.values():
-            cam_data.care_log_coordinator = self._care_log_coordinators.get(cam_data.baby.uid)
+            care = self._care_log_coordinators.get(cam_data.baby.uid)
+            cam_data.care_log_coordinator = care
+            if care is not None and cam_data.activity_coordinator is not None:
+                cam_data.activity_coordinator.watch_care_logs(care)
 
     async def _async_first_care_log_fetch(self, coordinator: NanitCareLogCoordinator) -> None:
         """Run a Care Log reader's first fetch, keeping the reader if it fails."""

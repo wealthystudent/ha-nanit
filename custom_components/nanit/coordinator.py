@@ -428,9 +428,9 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
 
         So a nap logged in the app counts as soon as the Care Log reader has
         it, rather than at the next poll of the timeline. It also rebuilds
-        once straight away: at setup the reader's first fetch finishes after
-        the timeline's, but before this is called. The state is left alone, and so is the
-        poll schedule.
+        once straight away, in case the reader has polled since the
+        timeline's last fetch. The state is left alone, and so is the poll
+        schedule.
         """
 
         @callback
@@ -443,7 +443,6 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 self.async_update_listeners()
 
         self.config_entry.async_on_unload(care.async_add_listener(rebuild))
-        # The reader's first fetch finishes before this is called.
         rebuild()
 
     def _logged_naps(self) -> list[tuple[float, float, float]]:

@@ -584,6 +584,28 @@ async def test_failed_first_fetch_keeps_the_coordinator(
     await hub.async_close()
 
 
+async def test_a_kept_coordinator_watches_the_care_logs(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    activity = MagicMock(async_config_entry_first_refresh=AsyncMock())
+    hub = await _setup_hub(hass, activity)
+
+    care = hub.camera_data[MOCK_BABY_1.camera_uid].care_log_coordinator
+    assert care is not None
+    activity.watch_care_logs.assert_called_once_with(care)
+    await hub.async_close()
+
+
+async def test_a_refused_timeline_does_not_watch_the_care_logs(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    activity = _failed_activity(NanitRequestRefused("Activity events fetch", 403))
+    hub = await _setup_hub(hass, activity)
+
+    activity.watch_care_logs.assert_not_called()
+    await hub.async_close()
+
+
 async def test_slow_first_fetch_does_not_fail_the_camera(
     hass: HomeAssistant, mock_nanit_client: MagicMock
 ) -> None:

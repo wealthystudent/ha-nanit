@@ -897,6 +897,12 @@ class NanitHub:
         for result in results:
             if isinstance(result, BaseException):
                 raise result
+        # The summary follows the baby's Care Logs, for a coordinator that
+        # was kept (a refused timeline has none).
+        for cam_data in cameras:
+            activity = cam_data.activity_coordinator
+            if activity is not None and cam_data.care_log_coordinator is not None:
+                activity.watch_care_logs(cam_data.care_log_coordinator)
 
     async def _async_first_activity_fetch(self, cam_data: CameraData) -> None:
         """Run a camera's first sleep state fetch, keeping its coordinator if it fails."""
@@ -960,10 +966,7 @@ class NanitHub:
                 raise result
 
         for cam_data in self._camera_data.values():
-            care = self._care_log_coordinators.get(cam_data.baby.uid)
-            cam_data.care_log_coordinator = care
-            if care is not None and cam_data.activity_coordinator is not None:
-                cam_data.activity_coordinator.watch_care_logs(care)
+            cam_data.care_log_coordinator = self._care_log_coordinators.get(cam_data.baby.uid)
 
     async def _async_first_care_log_fetch(self, coordinator: NanitCareLogCoordinator) -> None:
         """Run a Care Log reader's first fetch, keeping the reader if it fails."""

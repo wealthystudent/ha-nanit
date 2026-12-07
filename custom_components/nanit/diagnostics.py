@@ -101,6 +101,7 @@ async def async_get_config_entry_diagnostics(
                     if activity.update_interval is not None
                     else None
                 ),
+                "requests_held": activity.requests_held,
                 "has_state": activity.data is not None and activity.data.event is not None,
             }
 

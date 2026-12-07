@@ -27,6 +27,7 @@ from custom_components.nanit.const import (
     ACTIVITY_FEED_MAX_ROWS,
     ACTIVITY_FEED_WINDOW,
     ACTIVITY_POLL_INTERVAL,
+    ACTIVITY_RESEED_INTERVAL,
     ACTIVITY_SEED_LIMIT,
     DOMAIN,
 )
@@ -287,6 +288,42 @@ async def test_a_long_gap_reads_the_newest_entries_again(hass: HomeAssistant) ->
     feed.assert_not_awaited()
 
 
+async def test_the_newest_entries_are_read_again_every_few_hours(
+    hass: HomeAssistant,
+) -> None:
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
+    feed = AsyncMock(return_value=_feed([]))
+    coordinator = _coordinator(hass, fetch, feed)
+
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+    assert (fetch.await_count, feed.await_count) == (1, 1)
+
+    coordinator._last_seed = _ts(ACTIVITY_RESEED_INTERVAL / 60 + 1)
+    await coordinator.async_refresh()
+
+    assert (fetch.await_count, feed.await_count) == (2, 1)
+
+
+async def test_an_event_withdrawn_after_its_hour_is_dropped_at_the_reread(
+    hass: HomeAssistant,
+) -> None:
+    """Nanit took back a wake two hours on: the hourly range can't see it, the reread does."""
+    asleep = _event("a", "FELL_ASLEEP", _ts(300))
+    woke = _event("w", "WOKE_UP", _ts(120))
+    fetch = AsyncMock(side_effect=[[asleep, woke], [asleep]])
+    coordinator = _coordinator(hass, fetch, AsyncMock(return_value=_feed([])))
+
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+    assert coordinator.data.state == SLEEP_STATE_AWAKE
+
+    coordinator._last_seed = _ts(ACTIVITY_RESEED_INTERVAL / 60 + 1)
+    await coordinator.async_refresh()
+
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
+
+
 async def test_a_full_range_reads_the_newest_entries_instead(hass: HomeAssistant) -> None:
     full = [_event(f"m{i}", "MOTION", _ts(50 - i * 0.5)) for i in range(ACTIVITY_FEED_MAX_ROWS)]
     fetch = AsyncMock(
@@ -360,9 +397,22 @@ async def test_refusal_is_not_retried_and_waits(
     assert fetch.await_count == 1
     assert coordinator.last_update_success is False
     assert coordinator.update_interval == interval
+    assert coordinator.requests_held
 
+    # A manual refresh inside the wait asks Nanit nothing.
     await coordinator.async_refresh()
 
+    assert fetch.await_count == 1
+    assert coordinator.last_update_success is False
+    assert coordinator.update_interval == interval
+
+    # Once the wait is over, the next poll asks again.
+    assert coordinator._held_until is not None
+    coordinator._held_until = hass.loop.time() - 1
+    await coordinator.async_refresh()
+
+    assert fetch.await_count == 2
+    assert not coordinator.requests_held
     assert coordinator.update_interval == timedelta(seconds=ACTIVITY_POLL_INTERVAL)
     assert coordinator.data.state == SLEEP_STATE_AWAKE
 
@@ -526,6 +576,7 @@ async def test_diagnostics_report_only_whether_a_state_is_known(
         last_update_success=True,
         last_exception=None,
         update_interval=timedelta(seconds=ACTIVITY_POLL_INTERVAL),
+        requests_held=False,
         data=status,
     )
     cam_data = MagicMock(
@@ -545,5 +596,6 @@ async def test_diagnostics_report_only_whether_a_state_is_known(
         "last_update_success": True,
         "last_exception": None,
         "update_interval_s": float(ACTIVITY_POLL_INTERVAL),
+        "requests_held": False,
         "has_state": has_state,
     }

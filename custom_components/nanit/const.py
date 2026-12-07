@@ -74,6 +74,12 @@ ACTIVITY_FEED_WINDOW = 3600
 # again instead.
 ACTIVITY_FEED_GAP = 1800
 
+# The newest entries are read again at least this often, so an event Nanit
+# withdraws after its hour has passed stops counting while it is still among
+# them (they reach back a day or two). About 0.5 MB each time, so roughly
+# 4 MB a day.
+ACTIVITY_RESEED_INTERVAL = 3 * 3600
+
 # The most rows Nanit returns for a range, the newest (checked against the
 # live API). A full answer may have lost rows, so it is not trusted.
 ACTIVITY_FEED_MAX_ROWS = 50

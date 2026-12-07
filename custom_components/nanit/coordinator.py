@@ -64,6 +64,7 @@ from .const import (
     ACTIVITY_FEED_MAX_ROWS,
     ACTIVITY_FEED_WINDOW,
     ACTIVITY_POLL_INTERVAL,
+    ACTIVITY_RESEED_INTERVAL,
     ACTIVITY_SEED_LIMIT,
     CARE_LOG_POLL_INTERVAL,
     CARE_LOG_SEED_DAYS,
@@ -285,11 +286,15 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
 
     It reads the newest entries again instead when the last good poll is
     older than ACTIVITY_FEED_GAP (the range would no longer cover what
-    happened since), or when the range came back full (Nanit returns at
-    most ACTIVITY_FEED_MAX_ROWS, the newest). After Nanit refuses or
-    throttles a request it waits as the Care Log reader does
-    (``care_log_hold``): an account without the feature is asked hourly,
-    not every poll.
+    happened since), when the range came back full (Nanit returns at most
+    ACTIVITY_FEED_MAX_ROWS, the newest), or when the last such read is older
+    than ACTIVITY_RESEED_INTERVAL: a withdrawal is only seen inside what a
+    poll reads, so this catches one Nanit makes after the hour has passed.
+
+    After Nanit refuses or throttles a request it holds every request as the
+    Care Log reader does (``care_log_hold``): an account without the
+    feature is asked hourly, not every poll, and a manual refresh while
+    held asks Nanit nothing.
     """
 
     config_entry: NanitConfigEntry
@@ -316,6 +321,33 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self._log: dict[str, ActivityEvent] = {}
         # When the last poll that filled the log started (Unix time).
         self._last_good: float | None = None
+        # When the last read of the newest entries started (Unix time).
+        self._last_seed: float | None = None
+        # Until when, on the loop's monotonic clock, no request may be sent
+        # after a refusal or throttling, and that refusal's status and the
+        # wait it asked for (only these: the error itself is not kept).
+        self._held_until: float | None = None
+        self._held_status: int | None = None
+        self._held_retry_after: int | None = None
+
+    @property
+    def requests_held(self) -> bool:
+        """Return whether Nanit refused or throttled the timeline a moment ago."""
+        return self._held_until is not None and self.hass.loop.time() < self._held_until
+
+    def _held_error(self) -> NanitRequestRefused:
+        """Return the refusal or throttling the hold answers with."""
+        if self._held_status == 429:
+            return NanitRateLimited("Activity events fetch", self._held_retry_after)
+        return NanitRequestRefused("Activity events fetch", self._held_status or 403)
+
+    def _hold(self, err: NanitRequestRefused) -> None:
+        """Hold every request after a refusal or throttling, for as long as it asks."""
+        until = self.hass.loop.time() + care_log_hold(err).total_seconds()
+        if self._held_until is None or until > self._held_until:
+            self._held_until = until
+        self._held_status = err.status
+        self._held_retry_after = err.retry_after if isinstance(err, NanitRateLimited) else None
 
     async def _async_fetch(self, now: float) -> tuple[list[ActivityEvent], float | None]:
         """Fetch timeline entries, and the time after which they are complete.
@@ -326,7 +358,12 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         """
         client = self._hub.client
         uid = self.baby.uid
-        if self._last_good is not None and now - self._last_good <= ACTIVITY_FEED_GAP:
+        if (
+            self._last_good is not None
+            and now - self._last_good <= ACTIVITY_FEED_GAP
+            and self._last_seed is not None
+            and now - self._last_seed < ACTIVITY_RESEED_INTERVAL
+        ):
             start = int(now) - ACTIVITY_FEED_WINDOW
             feed = await _async_fetch_with_retries(
                 self, lambda: client.async_get_activity_feed(uid, start, int(now) + 60)
@@ -339,6 +376,7 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         events = await _async_fetch_with_retries(
             self, lambda: client.async_get_activity_events(uid, ACTIVITY_SEED_LIMIT)
         )
+        self._last_seed = now
         return events, (min(event.timestamp for event in events) if events else None)
 
     async def _async_update_data(self) -> SleepStatus:
@@ -346,6 +384,9 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         normal = timedelta(seconds=ACTIVITY_POLL_INTERVAL)
         now = dt_util.utcnow().timestamp()
         try:
+            if self.requests_held:
+                # A manual refresh inside the wait: ask Nanit nothing.
+                raise self._held_error()
             events, complete_after = await self._async_fetch(now)
         except NanitAuthError as err:
             raise ConfigEntryAuthFailed(
@@ -354,7 +395,9 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 translation_placeholders={"error": str(err)},
             ) from err
         except NanitRequestRefused as err:
-            self.update_interval = max(care_log_hold(err), normal)
+            if not self.requests_held:
+                self._hold(err)
+                self.update_interval = max(care_log_hold(err), normal)
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="activity_fetch_failed",
@@ -367,6 +410,7 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 translation_placeholders={"error": str(err)},
             ) from err
         self.update_interval = normal
+        self._held_until = self._held_status = self._held_retry_after = None
         self._last_good = now
         self._log = update_sleep_log(self._log, events, now, complete_after)
         return sleep_status(self._log.values())

@@ -395,15 +395,20 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 translation_placeholders={"error": str(err)},
             ) from err
         except NanitRequestRefused as err:
-            if not self.requests_held:
+            if self.requests_held:
+                # A refresh inside the hold: poll again when it ends.
+                wait = timedelta(seconds=(self._held_until or 0.0) - self.hass.loop.time())
+            else:
                 self._hold(err)
-                self.update_interval = max(care_log_hold(err), normal)
+                wait = care_log_hold(err)
+            self.update_interval = max(wait, normal)
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="activity_fetch_failed",
                 translation_placeholders={"error": str(err)},
             ) from err
         except NanitConnectionError as err:
+            self.update_interval = normal
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="activity_fetch_failed",

@@ -404,7 +404,7 @@ async def test_refusal_is_not_retried_and_waits(
 
     assert fetch.await_count == 1
     assert coordinator.last_update_success is False
-    assert coordinator.update_interval == interval
+    assert interval - timedelta(seconds=1) < coordinator.update_interval <= interval
 
     # Once the wait is over, the next poll asks again.
     assert coordinator._held_until is not None
@@ -415,6 +415,36 @@ async def test_refusal_is_not_retried_and_waits(
     assert not coordinator.requests_held
     assert coordinator.update_interval == timedelta(seconds=ACTIVITY_POLL_INTERVAL)
     assert coordinator.data.state == SLEEP_STATE_AWAKE
+
+
+async def test_a_refresh_late_in_the_hold_keeps_the_normal_poll(hass: HomeAssistant) -> None:
+    """A refresh just before the hold ends doesn't start another full hold."""
+    fetch = AsyncMock(side_effect=NanitRequestRefused("Activity events fetch", 403))
+    coordinator = _coordinator(hass, fetch)
+    await coordinator.async_refresh()
+
+    coordinator._held_until = hass.loop.time() + 60
+    await coordinator.async_refresh()
+
+    assert fetch.await_count == 1
+    assert coordinator.update_interval == timedelta(seconds=ACTIVITY_POLL_INTERVAL)
+
+
+async def test_a_network_failure_after_the_hold_polls_as_usual(hass: HomeAssistant) -> None:
+    fetch = AsyncMock(
+        side_effect=[
+            NanitRequestRefused("Activity events fetch", 403),
+            *[NanitConnectionError("Activity events fetch failed: x")] * 3,
+        ]
+    )
+    coordinator = _coordinator(hass, fetch)
+    await coordinator.async_refresh()
+
+    coordinator._held_until = hass.loop.time() - 1
+    await coordinator.async_refresh()
+
+    assert fetch.await_count == 4
+    assert coordinator.update_interval == timedelta(seconds=ACTIVITY_POLL_INTERVAL)
 
 
 # --- the sensors --------------------------------------------------------------

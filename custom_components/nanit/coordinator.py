@@ -427,8 +427,9 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         """Rebuild the day's summary whenever the baby's Care Logs update.
 
         So a nap logged in the app counts as soon as the Care Log reader has
-        it, including its first fetch after a restart, rather than at the
-        next poll of the timeline. The state is left alone, and so is the
+        it, rather than at the next poll of the timeline. It also rebuilds
+        once straight away: at setup the reader's first fetch finishes after
+        the timeline's, but before this is called. The state is left alone, and so is the
         poll schedule.
         """
 
@@ -442,6 +443,8 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 self.async_update_listeners()
 
         self.config_entry.async_on_unload(care.async_add_listener(rebuild))
+        # The reader's first fetch finishes before this is called.
+        rebuild()
 
     def _logged_naps(self) -> list[tuple[float, float, float]]:
         """Return the sleep parents logged in the Care Logs: start, end and time asleep.

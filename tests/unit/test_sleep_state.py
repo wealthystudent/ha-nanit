@@ -924,6 +924,29 @@ async def test_a_care_log_update_counts_a_logged_nap_at_once(hass: HomeAssistant
     fetch.assert_awaited_once()  # no extra timeline fetch
 
 
+async def test_watching_care_logs_that_already_have_a_nap_counts_it(
+    hass: HomeAssistant,
+) -> None:
+    """At setup, the Care Logs' first fetch is done before the watch starts."""
+    now = dt_util.utcnow().timestamp()
+    coordinator = _coordinator(hass, AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)]))
+    await coordinator.async_refresh()
+    logged = CareLog(
+        uid="s1",
+        log_type="sleep",
+        timestamp=now - 3600,
+        baby_uid="baby_1",
+        end_timestamp=now - 1800,
+    )
+    care = MagicMock(data=MagicMock(logged_sleep=(logged,)))
+    care.async_add_listener = lambda update: lambda: None
+    coordinator._hub.care_log_coordinators = {"baby_1": care}
+
+    coordinator.watch_care_logs(care)
+
+    assert coordinator.data.day.last_woke == datetime.fromtimestamp(now - 1800, UTC)
+
+
 async def test_poll_counts_naps_from_the_care_logs(hass: HomeAssistant) -> None:
     now = dt_util.utcnow().timestamp()
     fetch = AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)])

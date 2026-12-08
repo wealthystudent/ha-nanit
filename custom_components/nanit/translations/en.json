@@ -207,6 +207,9 @@
     },
     "care_log_calendar_unavailable": {
       "message": "Could not read the care log from Nanit. Try again in a few minutes."
+    },
+    "activity_fetch_failed": {
+      "message": "Failed to fetch the activity timeline: {error}"
     }
   },
   "issues": {
@@ -469,6 +472,17 @@
       },
       "pumped_volume_today_baby": {
         "name": "{baby_name} pumped volume today"
+      },
+      "sleep_state": {
+        "name": "Sleep state",
+        "state": {
+          "asleep": "Asleep",
+          "awake": "Awake",
+          "out_of_bed": "Out of bed"
+        }
+      },
+      "sleep_state_since": {
+        "name": "Sleep state since"
       }
     },
     "binary_sensor": {

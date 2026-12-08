@@ -57,6 +57,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 📷 Live camera stream (RTMPS)
 - 🌡️ Temperature & humidity sensors
 - 👁️ Motion & sound detection
+- 😴 Sleep state: asleep, awake or out of bed, as the Nanit app's activity timeline shows it (see [Sleep state](#sleep-state))
 - 💡 Night light switch
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
@@ -74,6 +75,21 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 Some entities are disabled by default. Enable them in **Settings → Devices & Services → Nanit → Entities**.
 
 > Coming from [nanit-sound-light](https://github.com/com6056/nanit-sound-light)? That integration has merged into this one. Its [migration guide](https://github.com/com6056/nanit-sound-light/blob/main/MIGRATION.md) maps every entity id.
+
+## Sleep state
+
+Each camera gets two sensors from the activity timeline in the Nanit app, where the camera's sleep detection records the baby falling asleep, waking up, and being put in or taken out of bed:
+
+| Sensor | Shows |
+| --- | --- |
+| Sleep state | **Asleep**, **Awake** (in bed) or **Out of bed** |
+| Sleep state since | When the current state started, by the time the app shows for the event |
+
+- The state follows the timeline, not the live video. Nanit adds each event to the timeline some minutes after it happens (about 5 to 20 minutes in testing), so the sensor changes that much later too, while **Sleep state since** carries the time the event actually happened.
+- *Asleep* starts when the baby falls asleep, is put down already asleep, or falls asleep while a parent is there. *Awake* starts when the baby wakes up (with or without a parent there) or is put in bed awake. *Out of bed* starts when the baby is taken out, awake or asleep. A parent's visit that changes neither leaves the state as it was. "Woke for the day" is something the app works out, not a timeline event, and has no sensor.
+- The first poll after a start reads the newest 100 timeline entries, which reach back a day or two, so the state is known again straight after a restart. Each poll after that reads the entries of the last hour by when they happened, so an event Nanit adds late is still picked up however much motion and sound come with it, and a quiet hour downloads nothing. The sleep events go into a log of the last 48 hours, so the state holds through long stretches without one. It also reads the newest 100 entries again every 3 hours, after more than 30 minutes without a successful poll, and after an hour so busy that Nanit's 50-row limit cuts it short. An event Nanit later removes from the timeline stops counting once a poll sees it gone: within the hour for a recent event, or at the next 3-hourly read for an older one. The state then goes back to the one before it.
+- The state is unknown until the timeline holds one of those events. If the first poll finds none (sleep tracking turned off, say), the sensors are added disabled; enable them under **Settings → Devices & Services → Nanit → Entities**.
+- If Nanit can't be reached when the integration starts, the sensors are added, show unavailable, and fill in at the first poll that succeeds. If Nanit refuses the timeline at startup (HTTP 403, for example for an account it doesn't offer sleep tracking to), the camera gets no sleep sensors until the integration reloads. If Nanit refuses or throttles it later, the sensors show unavailable and the integration waits as it does for [Care Logs](#care-logs): an hour after a refusal, or as long as Nanit asks after a slow-down. A manual refresh during that wait doesn't ask Nanit either.
 
 ## Care Logs
 
@@ -164,7 +180,7 @@ Each camera has a **Restart camera** button in its device's Configuration sectio
 
 Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
 
-- You get the camera stream, temperature and humidity, motion and sound detection, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
+- You get the camera stream, temperature and humidity, motion and sound detection, the sleep state sensors, the Care Logs sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
 - There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
@@ -262,6 +278,7 @@ How each piece of data reaches Home Assistant:
 
 - **Camera sensors** (temperature, humidity, night light, connectivity) arrive as push updates over the camera's WebSocket, so they update in real time.
 - **Motion and sound events** come from the Nanit cloud API, polled every 30 seconds.
+- **Sleep state** comes from the Nanit app's activity timeline, polled every 5 minutes. Nanit adds each sleep event some minutes after it happens (see [Sleep state](#sleep-state)).
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
 - **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours. A poll looks back 7 days again after more than 24 hours without a successful one. The care log calendar fetches the range it is asked for, in pieces of up to 90 days, and keeps the answer for up to 5 minutes.
 - **Sound & Light state** (power, sound, light, volume) arrives as push updates over the speaker's WebSocket, local or relay. A light 30 second poll reconciles state and refreshes battery and WiFi diagnostics. The firmware version is requested with the poll until known, then left alone.

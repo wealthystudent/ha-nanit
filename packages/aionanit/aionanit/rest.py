@@ -25,6 +25,8 @@ from .exceptions import (
 )
 from .models import (
     AccountSpeaker,
+    ActivityEvent,
+    ActivityFeed,
     BabiesFetch,
     Baby,
     CareLog,
@@ -468,6 +470,81 @@ def _calendar_details(body: bytes, baby_uid: str, start: int, end: int) -> CareL
     )
 
 
+# An /events row is about 5 KB, nearly all of it signed media URLs. The
+# integration asks for a few dozen; this is room for a thousand.
+MAX_EVENTS_BYTES = 8 * 1024 * 1024
+
+# The most rows /babies/{uid}/feed returns, the newest in the range
+# (checked against the live API: 3 and 7 day ranges both gave 50).
+FEED_MAX_ROWS = 50
+
+# Activity kinds are Nanit's own upper-case names, such as "FELL_ASLEEP".
+_EVENT_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{0,47}")
+_MAX_UID_LENGTH = 64
+
+
+def _event_key(value: Any) -> str | None:
+    """Return value when it is a short upper-case token, else None."""
+    return value if isinstance(value, str) and _EVENT_KEY_RE.fullmatch(value) else None
+
+
+def _parse_activity_event(row: Any, baby_uid: str) -> ActivityEvent | None:
+    """Parse one /events row, or return None when it is unusable or withdrawn.
+
+    A row Nanit has withdrawn (``obsolete``, ``deleted_at`` or ``is_hidden``
+    set) is skipped like a malformed one: the app no longer shows it.
+    """
+    if not isinstance(row, dict):
+        return None
+    if row.get("obsolete") is True or row.get("deleted_at") is not None:
+        return None
+    if row.get("is_hidden") is True:
+        return None
+    uid = row.get("uid")
+    key = _event_key(row.get("key"))
+    timestamp = _unix_seconds(row.get("time"))
+    if not isinstance(uid, str) or not 0 < len(uid) <= _MAX_UID_LENGTH:
+        return None
+    if key is None or timestamp is None:
+        return None
+    duration = _finite_number(row.get("last_state_duration"))
+    if duration is not None and not 0 <= duration <= MAX_DURATION_S:
+        duration = None
+    return ActivityEvent(
+        uid=uid,
+        key=key,
+        detail_key=_event_key(row.get("internal_key")) or key,
+        timestamp=timestamp,
+        baby_uid=baby_uid,
+        last_state_duration_s=duration,
+    )
+
+
+def _activity_feed(
+    body: bytes, baby_uid: str, list_key: str = "events", what: str = "activity events"
+) -> ActivityFeed:
+    """Decode an /events or /feed body into its usable rows, oldest first.
+
+    The count of rows is taken before any is skipped, so a caller can tell
+    an answer Nanit cut at its row limit from a short one.
+    """
+    failure: str | None = None
+    decoded: Any = None
+    try:
+        decoded = json.loads(body)
+    except ValueError as err:  # JSONDecodeError, UnicodeDecodeError
+        failure = type(err).__name__
+    if failure is not None:
+        raise NanitConnectionError(f"Invalid {what} response: {failure}")
+    rows = decoded.get(list_key) if isinstance(decoded, dict) else None
+    if not isinstance(rows, list):
+        raise NanitConnectionError(f"Invalid {what} response: no {list_key} list")
+    events = [event for row in rows if (event := _parse_activity_event(row, baby_uid))]
+    return ActivityFeed(
+        events=sorted(events, key=lambda event: (event.timestamp, event.uid)), rows=len(rows)
+    )
+
+
 async def _async_off_loop_if_large[T](size: int, work: Callable[[], T]) -> T:
     """Return ``work()``, run in the loop's default executor when ``size`` is large."""
     if size <= OFF_LOOP_CALENDAR_BYTES:
@@ -804,27 +881,46 @@ class NanitRestClient:
         start: int,
         end: int,
     ) -> bytes:
-        """Return the body of a /calendar answer, undecoded.
+        """Return the body of a /calendar answer, undecoded (see ``_async_get_json_body``)."""
+        return await self._async_get_json_body(
+            access_token,
+            f"/babies/{baby_uid}/calendar",
+            {"start": start, "end": end},
+            what="Calendar",
+            max_bytes=MAX_CALENDAR_BYTES,
+        )
+
+    async def _async_get_json_body(
+        self,
+        access_token: str,
+        path: str,
+        params: dict[str, int],
+        *,
+        what: str,
+        max_bytes: int,
+    ) -> bytes:
+        """Return the body of a JSON answer to a GET of ``path``, undecoded.
 
         aiohttp's errors can quote the request URL, and with it the baby's
         uid, which diagnostics and a logged traceback would show
-        unredacted. So every error here is fixed text with only an error's
-        type or an HTTP status, and is raised outside the handler that
-        caught the original: nothing of it is chained as a cause or context.
+        unredacted. So every error here is fixed text with only ``what``,
+        an error's type or an HTTP status, and is raised outside the
+        handler that caught the original: nothing of it is chained as a
+        cause or context. An answer larger than ``max_bytes`` is not read.
         The response is released on every way out.
         """
         failure: str | None = None
         try:
             resp = await self._session.get(
-                f"{self._base_url}/babies/{baby_uid}/calendar",
-                params={"start": start, "end": end},
+                f"{self._base_url}{path}",
+                params=params,
                 headers={**NANIT_API_HEADERS, "Authorization": access_token},
                 timeout=_DEFAULT_TIMEOUT,
             )
         except (TimeoutError, aiohttp.ClientError) as err:
             failure = type(err).__name__
         if failure is not None:
-            raise NanitConnectionError(f"Calendar fetch failed: {failure}")
+            raise NanitConnectionError(f"{what} fetch failed: {failure}")
 
         body: bytes | None = None
         try:
@@ -835,35 +931,84 @@ class NanitRestClient:
             # since asking again at once gets the same answer. Only the
             # status, and the wait a 429 asks for, are kept.
             if resp.status == 403:
-                raise NanitRequestRefused("Calendar fetch", 403)
+                raise NanitRequestRefused(f"{what} fetch", 403)
             if resp.status == 429:
                 raise NanitRateLimited(
-                    "Calendar fetch", _retry_after(resp.headers.get("Retry-After"))
+                    f"{what} fetch", _retry_after(resp.headers.get("Retry-After"))
                 )
             # Like _classify_http_error, without chaining aiohttp's error.
             if not resp.ok:
-                raise NanitConnectionError(f"Calendar fetch failed with HTTP {resp.status}")
+                raise NanitConnectionError(f"{what} fetch failed with HTTP {resp.status}")
             # The check resp.json() makes, by the name of the error it raises.
             if not _JSON_CONTENT_TYPE_RE.match(resp.content_type):
-                raise NanitConnectionError("Invalid calendar response: ContentTypeError")
+                raise NanitConnectionError(f"Invalid {what.lower()} response: ContentTypeError")
             try:
-                body = await _async_read_at_most(resp, MAX_CALENDAR_BYTES)
+                body = await _async_read_at_most(resp, max_bytes)
             except (TimeoutError, aiohttp.ClientError) as err:
                 failure = type(err).__name__
             if failure is not None:
-                raise NanitConnectionError(f"Invalid calendar response: {failure}")
+                raise NanitConnectionError(f"Invalid {what.lower()} response: {failure}")
             if body is None:
                 # Closed, not released: the rest of the body is never read.
                 resp.close()
-                raise NanitResponseTooLarge(
-                    f"Calendar response larger than {MAX_CALENDAR_BYTES} bytes"
-                )
+                raise NanitResponseTooLarge(f"{what} response larger than {max_bytes} bytes")
         finally:
             # What raise_for_status() does before it raises: an unread body
             # would keep its connection, and its timeout, until collected. A
             # no-op once the body was read to its end.
             resp.release()
         return body
+
+    async def async_get_activity_events(
+        self,
+        access_token: str,
+        baby_uid: str,
+        limit: int = 25,
+    ) -> list[ActivityEvent]:
+        """Fetch the newest ``limit`` entries of a baby's activity timeline, oldest first.
+
+        Nanit returns the newest entries whatever their kind, motion and
+        sound included, and offers no filter. Rows that are malformed or
+        withdrawn are skipped. Errors are as for the calendar: a 403 raises
+        NanitRequestRefused, a 429 NanitRateLimited, and an answer larger
+        than ``MAX_EVENTS_BYTES`` NanitResponseTooLarge.
+        """
+        body = await self._async_get_json_body(
+            access_token,
+            f"/babies/{baby_uid}/events",
+            {"limit": limit},
+            what="Activity events",
+            max_bytes=MAX_EVENTS_BYTES,
+        )
+        feed = await _async_off_loop_if_large(len(body), partial(_activity_feed, body, baby_uid))
+        return feed.events
+
+    async def async_get_activity_feed(
+        self,
+        access_token: str,
+        baby_uid: str,
+        start: int,
+        end: int,
+    ) -> ActivityFeed:
+        """Fetch a baby's activity timeline entries between two Unix times, oldest first.
+
+        The same rows as ``async_get_activity_events``, chosen by when they
+        happened rather than by count, so an entry Nanit records late is in
+        the range it happened in. Nanit returns at most ``FEED_MAX_ROWS``,
+        the newest; ``ActivityFeed.rows`` counts every row it sent, the
+        skipped ones included, so ``rows == FEED_MAX_ROWS`` means the range
+        may have been cut. Errors are as for ``async_get_activity_events``.
+        """
+        body = await self._async_get_json_body(
+            access_token,
+            f"/babies/{baby_uid}/feed",
+            {"start": start, "end": end},
+            what="Activity feed",
+            max_bytes=MAX_EVENTS_BYTES,
+        )
+        return await _async_off_loop_if_large(
+            len(body), partial(_activity_feed, body, baby_uid, "feed", "activity feed")
+        )
 
     async def async_get_speaker_candidates(
         self,

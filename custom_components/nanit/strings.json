@@ -59,6 +59,7 @@
           "manual_speaker": "Add Sound & Light Machine by ID",
           "read_only": "Read-only mode",
           "local_stream": "Local streaming",
+          "native_webrtc": "Camera's own WebRTC stream",
           "stream_stills": "Stills from the live stream",
           "care_logs": "Care logs"
         }
@@ -123,6 +124,13 @@
         "data_description": {
           "care_log_statistics_enabled": "Keeps hourly totals as long-term statistics, which you can chart with the Statistics graph card. Anyone who can read statistics can see them. Turning this off stops saving new totals and keeps the ones already saved.",
           "show_care_log_notes": "Adds each entry's note and who logged it to the calendar. Anyone who can read the calendar can see them, including automations and voice assistants. They aren't stored, so turning this on or off applies to every entry, old ones included."
+        }
+      },
+      "native_webrtc": {
+        "title": "Camera's own WebRTC stream",
+        "description": "Lets browsers play the camera's own WebRTC stream, straight from the camera over your network, instead of a stream relayed through Home Assistant. It starts in about a second, at 1080p and 10 frames a second on a Nanit Pro. The browser must support H.264 and be able to reach the camera's address directly, so it is meant for viewing at home. Otherwise, or if the camera refuses or doesn't answer, the player falls back to the regular stream (HLS). Each open view holds one of the camera's two stream slots, as a watching Nanit Home or the Nanit app does, so with views open Home Assistant may have to use the cloud stream for stills, recording and the regular player. Applies to every camera on this account, and changing it reloads the integration.",
+        "data": {
+          "native_webrtc": "Camera's own WebRTC stream"
         }
       }
     },

@@ -12,9 +12,11 @@ Nanit returns a nap when it began inside the range asked for, and a camera
 session when any part of it lies inside the range. A session that reaches
 past an edge of the range can come back cut short: in a live test Nanit
 cut it not at the edge itself but at a break point of its own inside the
-session, at or before the range's start and at or after its end. So a
-camera record near an edge of its request has an untrusted start or end
-(``SLEEP_EDGE_MARGIN``). Naps logged by hand are fixed rows, matched by
+session, at or before the range's start and at or after its end, and
+kept the other end as it was. So a camera record near an edge of its
+request has an untrusted start or end (``SLEEP_EDGE_MARGIN``), and a cut
+copy can take back the start a kept copy was seen with
+(``_with_kept_start``). Naps logged by hand are fixed rows, matched by
 their uid.
 
 The care log reader keeps the sleep records of each read for the next one
@@ -29,7 +31,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 
@@ -322,6 +324,43 @@ class SleepRead:
         return f"<sleep read: {len(self.records)} records>"
 
 
+type _KeptStarts = dict[tuple[SleepSource, float], set[float]]
+
+
+def _kept_starts(kept: Iterable[SleepRecord]) -> _KeptStarts:
+    """Index the trusted starts of kept camera records by kind and end.
+
+    Built once a read, so matching starts takes work in step with the rows,
+    not with their square.
+    """
+    index: _KeptStarts = {}
+    for old in kept:
+        if old.from_camera and old.start_trusted:
+            index.setdefault((old.source, old.end), set()).add(old.start)
+    return index
+
+
+def _with_kept_start(
+    record: SleepRecord, kept_starts: _KeptStarts, request_start: float
+) -> SleepRecord:
+    """Return a camera record with an untrusted start, given the start a kept copy saw.
+
+    Only from a kept record of the same kind with the same end and a
+    trusted start, and only a start Nanit's cut can explain: the same start,
+    or an earlier one when the new start is at or before the request's start.
+    When no kept start fits, or more than one does, the record is returned
+    as it is. Nothing else is taken from the kept record.
+    """
+    fits = [
+        start
+        for start in kept_starts.get((record.source, record.end), ())
+        if start == record.start or start < record.start <= request_start
+    ]
+    if len(fits) != 1:
+        return record
+    return replace(record, start=fits[0], start_trusted=True)
+
+
 def read_sleep(
     logs: Iterable[CareLog],
     *,
@@ -346,7 +385,8 @@ def read_sleep(
     - A camera session counts when any part of it lies inside the range. A
       kept one that ended at or before the range's start stays; one that
       reaches into the range is replaced by the copy this read returned, cut
-      short or not.
+      short or not, which can take back the kept start
+      (``_with_kept_start``).
 
     Every record that ended more than ``SLEEP_KEPT_FOR`` ago is dropped, and
     so is one that ends after now. Records alike in every field, such as one
@@ -358,10 +398,13 @@ def read_sleep(
         (log for log in logs if request_start <= log.timestamp <= request_end), now=now
     )
     current = [record for log in naps.values() if (record := nap_record(log, now=now)) is not None]
+    kept_starts = _kept_starts(kept)
     for log in logs:
         record = camera_record(log, request_start=request_start, request_end=request_end, now=now)
         if record is None or record.end <= request_start or record.start > request_end:
             continue
+        if not record.start_trusted:
+            record = _with_kept_start(record, kept_starts, request_start)
         current.append(record)
     carried = [
         record

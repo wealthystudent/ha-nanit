@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import time
 from datetime import UTC, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -646,33 +647,110 @@ def test_a_camera_row_that_does_not_reach_into_the_range_is_left_out() -> None:
 
 @pytest.mark.parametrize(
     "cut_start",
-    [_ago(30), _ago(24) - 437, _ago(24), _ago(24) + 600],
-    ids=["its_own_start", "a_break_before_the_reads_start", "the_reads_start", "moved_after_it"],
+    [_ago(30), _ago(24) - 437, _ago(24)],
+    ids=["its_own_start", "a_break_before_the_reads_start", "the_reads_start"],
 )
-def test_a_session_a_later_read_cuts_loses_the_start_it_was_seen_with(cut_start: float) -> None:
+def test_a_session_a_later_read_cuts_keeps_the_start_it_was_seen_with(cut_start: float) -> None:
     """Seen whole by the first read, then cut by the shorter ones.
 
     Nanit cuts a camera session where one of its own pieces begins, at or
-    before the start of what it was asked for, and the first piece begins
-    where the session does. A cut copy can't be told from a session whose
-    start changed, so it is taken as it is: its start is trusted only from
-    30 minutes after the read's start. Until the next sleep, "Last fell
-    asleep" is then the start of the one before, and the length unknown.
+    before the start of what it was asked for, and keeps its end. The cut
+    copy takes back the start the kept copy was seen with, and the session
+    keeps it once it has left the reads.
     """
-    before = _log("auto_sleep", _ago(54), _ago(44), uid="c0")
     whole = _log("auto_sleep", _ago(30), _ago(20), uid="c1")
     cut = _log("auto_sleep", cut_start, _ago(20), uid="c2")
 
-    first, second = _reads(_seed([before, whole]), _later([cut]))
+    first, second, third = _reads(_seed([whole]), _later([cut]), _later([], now=NOW + 5 * HOUR))
 
-    assert first.summary.last_sleep_length == 10 * HOUR
     assert first.summary.last_fell_asleep == _ago(30)
-    assert [(r.start, r.start_trusted) for r in second.records if r.end == _ago(20)] == [
-        (cut_start, False)
-    ]
+    for read in (second, third):
+        assert [(r.start, r.start_trusted) for r in read.records] == [(_ago(30), True)]
+        assert read.summary.last_sleep_length == 10 * HOUR
+        assert read.summary.last_fell_asleep == _ago(30)
+
+
+def test_a_session_returned_with_its_start_unchanged_keeps_it_trusted() -> None:
+    """Begun 10 minutes after the later read's start: not trusted there, but the same start."""
+    session = _log("auto_sleep", _ago(24) + 600, _ago(20), uid="c1")
+
+    _first, second = _reads(_seed([session]), _later([session]))
+
+    assert second.summary.last_sleep_length == 4 * HOUR - 600
+    assert second.summary.last_fell_asleep == _ago(24) + 600
+
+
+@pytest.mark.parametrize(
+    "moved_to",
+    [_ago(24) + 600, _ago(31)],
+    ids=["after_the_reads_start", "before_the_start_it_was_seen_with"],
+)
+def test_a_session_whose_start_changed_does_not_get_its_old_start_back(moved_to: float) -> None:
+    """A cut lands at or before the read's start, and not before the session's own start."""
+    whole = _log("auto_sleep", _ago(30), _ago(20), uid="c1")
+    moved = _log("auto_sleep", moved_to, _ago(20), uid="c1")
+
+    _first, second = _reads(_seed([whole]), _later([moved]))
+
+    assert [(r.start, r.start_trusted) for r in second.records] == [(moved_to, False)]
     assert second.summary.last_sleep_length is None
-    assert second.summary.last_fell_asleep == _ago(54)
-    assert second.summary.last_woke_up == _ago(20)
+    assert second.summary.last_fell_asleep is None
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        _log("semi_auto_sleep", _ago(30), _ago(20), uid="c1"),
+        _log("auto_sleep", _ago(30), _ago(20) - 60, uid="c1"),
+    ],
+    ids=["other_kind", "other_end"],
+)
+def test_a_different_session_lends_no_start(other: CareLog) -> None:
+    cut = _log("auto_sleep", _ago(24), _ago(20), uid="c2")
+
+    _first, second = _reads(_seed([other]), _later([cut]))
+
+    assert second.summary.last_sleep_length is None
+    assert [(r.start, r.start_trusted) for r in second.records] == [(_ago(24), False)]
+
+
+@pytest.mark.parametrize(
+    "starts",
+    [(_ago(30), _ago(28)), (_ago(24), _ago(30))],
+    ids=["both_before_it", "one_at_it_one_before"],
+)
+def test_two_kept_starts_that_both_fit_lend_neither(starts: tuple[float, float]) -> None:
+    """A copy cut at the read's start (24 hours ago): a kept start there fits, and any before it."""
+    one = _log("auto_sleep", starts[0], _ago(20), uid="c1")
+    two = _log("auto_sleep", starts[1], _ago(20), uid="c2")
+    cut = _log("auto_sleep", _ago(24), _ago(20), uid="c3")
+
+    _first, second = _reads(_seed([one, two]), _later([cut]))
+
+    assert [(r.start, r.start_trusted) for r in second.records] == [(_ago(24), False)]
+    assert second.summary.last_sleep_length is None
+
+
+def test_taking_back_kept_starts_takes_time_in_step_with_the_rows() -> None:
+    """Many kept sessions, then each one cut at the later read's start.
+
+    Each cut copy takes back its own kept start. A read runs in Home
+    Assistant's event loop, so each is looked up once, not checked against
+    every kept record.
+    """
+    count = 20_000
+    # Every one ends after the later read's start, so every cut copy is looked up.
+    whole = [_log("auto_sleep", _ago(30) - i, _ago(18) - i, uid=f"c{i}") for i in range(count)]
+    cut = [_log("auto_sleep", _ago(24), _ago(18) - i, uid=f"c{i}") for i in range(count)]
+
+    started = time.perf_counter()
+    _first, second = _reads(_seed(whole), _later(cut))
+    elapsed = time.perf_counter() - started
+
+    assert sorted((r.start, r.start_trusted) for r in second.records) == sorted(
+        (_ago(30) - i, True) for i in range(count)
+    )
+    assert elapsed < 2.0
 
 
 def test_a_later_read_that_shows_the_session_whole_replaces_the_copy_kept() -> None:
@@ -772,7 +850,7 @@ def test_on_the_day_the_clocks_go_back_a_read_starting_at_midnight() -> None:
     """The 25th hour: 24 hours ago is local midnight, where the read then starts.
 
     A session from the evening before comes back cut at one of Nanit's own
-    break points, at or before midnight, so it is not counted as begun
+    break points, before midnight, so it is not counted as begun
     today; a session or a nap that began at midnight is. Each adds its time
     since midnight to the day's total.
     """

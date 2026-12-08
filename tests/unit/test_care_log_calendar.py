@@ -121,12 +121,14 @@ def _log(
 class FakeNanit:
     """Answers /calendar like Nanit does: by start time, both ends inclusive.
 
-    Camera sleep sessions (``sessions``) are answered as measured on a real
-    account instead: by any part of them inside the range, cut at its edges.
-    A request starting inside one returns it under another uid, starting at
-    the request's start; one ending inside it returns it ending at the
-    request's end. A session whose uid is in ``renamed`` comes back under
-    another uid from every request, even whole.
+    Camera sleep sessions (``sessions``) are answered instead by any part of
+    them inside the range, cut at its edges. A request starting inside one
+    returns it under another uid, starting at the request's start; one
+    ending inside it returns it ending at the request's end. Nanit itself
+    cuts at a break point of its own, at or outside the edge, so a cut
+    exactly at the edge is the closest one the calendar must still leave
+    out. A session whose uid is in ``renamed`` comes back under another uid
+    from every request, even whole.
     """
 
     entries: list[CareLogEntry] = field(default_factory=list)

@@ -282,9 +282,13 @@ class RtmpSession:
             self._handle_command(stream_id, amf0.decode_all(body[1:]))
         elif type_id in (_MSG_AMF0_DATA, _MSG_AMF3_DATA):
             self._handle_data(body if type_id == _MSG_AMF0_DATA else body[1:], timestamp)
-        elif type_id in (TAG_AUDIO, TAG_VIDEO):
-            if self._publishing is not None and stream_id == _PUBLISH_STREAM_ID and body:
-                self._on_tag(Tag(type_id, timestamp, body))
+        elif (
+            type_id in (TAG_AUDIO, TAG_VIDEO)
+            and self._publishing is not None
+            and stream_id == _PUBLISH_STREAM_ID
+            and body
+        ):
+            self._on_tag(Tag(type_id, timestamp, body))
 
     def _handle_data(self, body: bytes, timestamp: int) -> None:
         if self._publishing is None or not body:

@@ -471,6 +471,7 @@ async def _open(hass: HomeAssistant, entry: MockConfigEntry, step: str) -> Any:
         "local_stream",
         "stream_stills",
         "care_logs",
+        "native_webrtc",
     }
     return await hass.config_entries.options.async_configure(
         result["flow_id"], {"next_step_id": step}

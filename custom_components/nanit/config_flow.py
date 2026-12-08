@@ -27,6 +27,7 @@ from .const import (
     CONF_MANUAL_SPEAKER_NAME,
     CONF_MANUAL_SPEAKERS,
     CONF_MFA_CODE,
+    CONF_NATIVE_WEBRTC,
     CONF_READ_ONLY,
     CONF_REFRESH_TOKEN,
     CONF_SHOW_CARE_LOG_NOTES,
@@ -39,6 +40,7 @@ from .const import (
     DOMAIN,
     LOGGER,
     is_care_log_statistics_enabled,
+    is_native_webrtc,
     is_read_only,
     is_show_care_log_notes,
     is_stream_stills,
@@ -401,6 +403,8 @@ class NanitOptionsFlow(OptionsFlow):
       1. Select whose machine to configure (if more than one baby has one)
       2. Enter or clear the machine's IP for local connectivity
     - Read-only mode (account-wide)
+    - Local streaming (account-wide)
+    - The camera's own WebRTC stream (account-wide)
     - Stills from the live stream (account-wide)
     - Care logs: the statistics import and the notes (account-wide)
 
@@ -429,6 +433,7 @@ class NanitOptionsFlow(OptionsFlow):
                 "manual_speaker",
                 "read_only",
                 "local_stream",
+                "native_webrtc",
                 "stream_stills",
                 "care_logs",
             ],
@@ -610,6 +615,28 @@ class NanitOptionsFlow(OptionsFlow):
                     vol.Required(
                         CONF_SHOW_CARE_LOG_NOTES,
                         default=is_show_care_log_notes(self.config_entry),
+                    ): cv.boolean,
+                }
+            ),
+        )
+
+    async def async_step_native_webrtc(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Turn the camera's own WebRTC stream on or off for the whole account."""
+        if user_input is not None:
+            new_options: dict[str, Any] = {**self.config_entry.options}
+            new_options.pop(CONF_NATIVE_WEBRTC, None)
+            if user_input[CONF_NATIVE_WEBRTC]:
+                new_options[CONF_NATIVE_WEBRTC] = True
+            return self.async_create_entry(title="", data=new_options)
+
+        return self.async_show_form(
+            step_id="native_webrtc",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_NATIVE_WEBRTC, default=is_native_webrtc(self.config_entry)
                     ): cv.boolean,
                 }
             ),

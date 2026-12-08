@@ -90,6 +90,17 @@
       },
       "sleep_sessions_today_baby": {
         "default": "mdi:bed-outline"
+      },
+      "sleep_state": {
+        "default": "mdi:sleep",
+        "state": {
+          "asleep": "mdi:sleep",
+          "awake": "mdi:emoticon-happy-outline",
+          "out_of_bed": "mdi:bed-empty"
+        }
+      },
+      "sleep_state_since": {
+        "default": "mdi:clock-start"
       }
     },
     "binary_sensor": {

@@ -12,6 +12,7 @@ from aionanit.models import CameraState
 
 from .const import DOMAIN
 from .coordinator import (
+    NanitActivityCoordinator,
     NanitCareLogCoordinator,
     NanitCloudCoordinator,
     NanitNetworkCoordinator,
@@ -64,6 +65,33 @@ class NanitCloudEntity(CoordinatorEntity[NanitCloudCoordinator]):
     """Base entity for Nanit cloud-polled data."""
 
     _attr_has_entity_name = True
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Return device info."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.coordinator.baby.camera_uid)},
+            name=display_name(self.coordinator.baby.name, self.coordinator.baby.uid),
+            manufacturer="Nanit",
+        )
+
+
+class NanitActivityEntity(CoordinatorEntity[NanitActivityCoordinator]):
+    """Base entity for the activity timeline (sleep state), on the camera's device."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: NanitActivityCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        # As for the Care Logs: a camera whose first fetch found no sleep
+        # event in its last days (sleep tracking off, say) gets these
+        # registered disabled, rather than sensors that never change. No data
+        # at all means the first fetch failed, which says nothing about the
+        # camera, so they are registered enabled and stay unavailable until a
+        # fetch succeeds. Only the default for a new registry entry.
+        data = coordinator.data
+        self._attr_entity_registry_enabled_default = data is None or data.event is not None
 
     @property
     def device_info(self) -> DeviceInfo:

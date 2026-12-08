@@ -57,11 +57,12 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 📷 Live camera stream (RTMPS)
 - 🌡️ Temperature & humidity sensors
 - 👁️ Motion & sound detection
+- 😴 Sleep state: asleep, awake or out of bed, as the Nanit app's activity timeline shows it (see [Sleep state](#sleep-state))
 - 💡 Night light switch
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
-- 😴 Sleep: when the baby last fell asleep and woke up, how long the last sleep lasted, and today's sleep and sleep count, from the camera's sleep sessions and the naps logged in the app, which the care log calendar shows too (see [Sleep](#sleep))
+- 🛌 Sleep: when the baby last fell asleep and woke up, how long the last sleep lasted, and today's sleep and sleep count, from the camera's sleep sessions and the naps logged in the app, which the care log calendar shows too (see [Sleep](#sleep))
 
 **Sound & Light Machine** (works standalone or paired with a camera):
 - Power, sound, and light switches
@@ -75,6 +76,21 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 Some entities are disabled by default. Enable them in **Settings → Devices & Services → Nanit → Entities**.
 
 > Coming from [nanit-sound-light](https://github.com/com6056/nanit-sound-light)? That integration has merged into this one. Its [migration guide](https://github.com/com6056/nanit-sound-light/blob/main/MIGRATION.md) maps every entity id.
+
+## Sleep state
+
+Each camera gets two sensors from the activity timeline in the Nanit app, where the camera's sleep detection records the baby falling asleep, waking up, and being put in or taken out of bed:
+
+| Sensor | Shows |
+| --- | --- |
+| Sleep state | **Asleep**, **Awake** (in bed) or **Out of bed** |
+| Sleep state since | When the current state started, by the time the app shows for the event |
+
+- The state follows the timeline, not the live video. Nanit adds each event to the timeline some minutes after it happens (about 5 to 20 minutes in testing), so the sensor changes that much later too, while **Sleep state since** carries the time the event actually happened.
+- *Asleep* starts when the baby falls asleep, is put down already asleep, or falls asleep while a parent is there. *Awake* starts when the baby wakes up (with or without a parent there) or is put in bed awake. *Out of bed* starts when the baby is taken out, awake or asleep. A parent's visit that changes neither leaves the state as it was. "Woke for the day" is something the app works out, not a timeline event, and has no sensor.
+- The first poll after a start reads the newest 100 timeline entries, which reach back a day or two, so the state is known again straight after a restart. Each poll after that reads the entries of the last hour by when they happened, so an event Nanit adds late is still picked up however much motion and sound come with it, and a quiet hour downloads nothing. The sleep events go into a log of the last 48 hours, so the state holds through long stretches without one. It also reads the newest 100 entries again every 3 hours, after more than 30 minutes without a successful poll, and after an hour so busy that Nanit's 50-row limit cuts it short. An event Nanit later removes from the timeline stops counting once a poll sees it gone: within the hour for a recent event, or at the next 3-hourly read for an older one. The state then goes back to the one before it.
+- The state is unknown until the timeline holds one of those events. If the first poll finds none (sleep tracking turned off, say), the sensors are added disabled; enable them under **Settings → Devices & Services → Nanit → Entities**.
+- If Nanit can't be reached when the integration starts, the sensors are added, show unavailable, and fill in at the first poll that succeeds. If Nanit refuses the timeline at startup (HTTP 403, for example for an account it doesn't offer sleep tracking to), the camera gets no sleep sensors until the integration reloads. If Nanit refuses or throttles it later, the sensors show unavailable and the integration waits as it does for [Care Logs](#care-logs): an hour after a refusal, or as long as Nanit asks after a slow-down. A manual refresh during that wait doesn't ask Nanit either.
 
 ## Care Logs
 
@@ -124,7 +140,7 @@ Sleeps that overlap or touch, such as a camera session inside a nap you logged, 
 What to know:
 
 - Nanit marks some camera sessions "eligible", and the integration uses only those, in the sensors and the calendar alike; it never checks the account's plan. On the account this was tested with, the eligible sessions were those of the last few days. Naps logged by hand are used whatever their mark.
-- A sleep counts once it has ended: a camera session shows up a few minutes after it ends, once Nanit has finished it and the next 5-minute poll reads it. There is no "asleep right now" sensor, and these can't stand in for one.
+- A sleep counts once it has ended: a camera session shows up a few minutes after it ends, once Nanit has finished it and the next 5-minute poll reads it. For whether the baby is asleep right now, see [Sleep state](#sleep-state): these can't stand in for it.
 - "Last fell asleep" and "Last woke up" come from the camera only. A nap logged by hand gives neither, and a camera session that someone ended in the app gives a fell asleep time but no woke up time, so the two can come from different sessions. Both kinds count toward the length, the day's total and the count.
 - After a restart or reload the sensors look back 7 days, and they remember a sleep for at most 7 days after it ended. A "last" sensor with no sleep in that time shows unknown.
 - Nanit can cut short a camera session that began before what the integration asked it for. Polls after the first look back 24 hours, so from 23½ hours after a session began a poll can't tell its start from a cut one, and the session keeps the start an earlier poll saw. A camera session no poll saw whole gives no fell asleep time or length: one that lasted more than 23½ hours, or, after a restart, one from the first half hour of the 7 days read.
@@ -192,7 +208,7 @@ Each camera has a **Restart camera** button in its device's Configuration sectio
 
 Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
 
-- You get the camera stream, temperature and humidity, motion and sound detection, the Care Logs and sleep sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
+- You get the camera stream, temperature and humidity, motion and sound detection, the sleep state sensors, the Care Logs sensors, the sleep sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
 - There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
@@ -216,6 +232,25 @@ What it costs:
 - The camera keeps streaming for about 20 minutes after each still. Something that keeps asking for a picture, like HomeKit or a dashboard that is always on screen, therefore keeps the camera streaming all the time.
 - While it streams, it holds one of the camera's stream slots (it allows about two), so one fewer phone can watch live in the Nanit app.
 - It needs FFmpeg. Home Assistant OS and Container include it. On a Core install without FFmpeg, nothing is sent to the camera and one warning is logged. Install FFmpeg, then restart Home Assistant. Without it, Home Assistant's FFmpeg integration, which Nanit depends on, also logs an error at startup, whether or not this option is on.
+
+The setting applies to every camera on the account, and changing it reloads the integration.
+
+## The camera's own WebRTC stream (optional)
+
+Turn on **Settings → Devices & Services → Nanit → Configure → Camera's own WebRTC stream** to have browsers play the camera's own WebRTC stream, the one Nanit's apps and Nanit Homes use, straight from the camera over your network. It starts in about a second, at 1080p and 10 frames a second with audio. The video and audio go directly from the camera to the browser, through neither Home Assistant nor the Nanit cloud. Setting up each view does go through Nanit's cloud relay, the same connection the integration already uses for control, so it needs the internet.
+
+How it works:
+
+- The camera sends H.264 only, so the browser has to support it. Chrome, Edge and Safari do. A browser that doesn't (some Linux Chromium builds, or Firefox until it has downloaded its H.264 plugin) gets the regular stream. The Home Assistant phone apps haven't been tested.
+- Each open view is its own connection to the camera. It works whether the camera's regular stream is on the local route or the cloud one.
+- Home Assistant still offers its regular stream (HLS) alongside, and the player falls back to it if the WebRTC connection can't be made. Current Home Assistant versions start both at once and switch to WebRTC when it plays.
+- Nanit offers it only on newer cameras and firmware. What an older camera does with it hasn't been seen. If it refuses or doesn't answer, Home Assistant gives up on each view after about 5 seconds while the regular stream keeps playing. A refusal is logged once. Leave the option off for such a camera.
+
+What it costs:
+
+- The device showing the camera has to reach the camera's address directly, so it's meant for viewing at home. Away from home, or with the camera on a separate network or VLAN your phone can't reach, the player falls back to the regular stream after its connection attempts fail.
+- Each open view holds one of the camera's two stream slots for as long as it's open, the same way a watching Nanit Home or the Nanit app does. Homes and these views are never turned away, but Home Assistant's own stream can be. With both slots taken (two views, or one view and a watching Home or app), the camera refuses Home Assistant's request to start a local stream, and Home Assistant falls back to the cloud stream for the regular player, stills and recording. That cloud stream has played with both Homes watching. Whether it plays with only these views open hasn't been tested. With local streaming, that refusal is logged and doesn't grow its backoff. A view left open across a Home Assistant restart isn't known to the restarted Home Assistant, so a refusal it causes does count.
+- It is off by default.
 
 The setting applies to every camera on the account, and changing it reloads the integration.
 
@@ -271,6 +306,7 @@ How each piece of data reaches Home Assistant:
 
 - **Camera sensors** (temperature, humidity, night light, connectivity) arrive as push updates over the camera's WebSocket, so they update in real time.
 - **Motion and sound events** come from the Nanit cloud API, polled every 30 seconds.
+- **Sleep state** comes from the Nanit app's activity timeline, polled every 5 minutes. Nanit adds each sleep event some minutes after it happens (see [Sleep state](#sleep-state)).
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
 - **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours, or since midnight if that is longer. A poll looks back 7 days again after more than 24 hours without a successful one. The sleep sensors use the same polls. The care log calendar fetches the range it is asked for, from 24 hours before it, in requests of up to 90 days that each ask for up to 25 hours past their part of the range (but not past an hour from now, unless that part reaches further), and keeps the answer for up to 5 minutes.
 - **Sound & Light state** (power, sound, light, volume) arrives as push updates over the speaker's WebSocket, local or relay. A light 30 second poll reconciles state and refreshes battery and WiFi diagnostics. The firmware version is requested with the poll until known, then left alone.
@@ -303,7 +339,7 @@ Good to know:
 - The camera keeps sending video to Home Assistant until it's told to stop, so Home Assistant stops it about two minutes after the last viewer leaves. Opening the camera again starts it again within a few seconds.
 - If your go2rtc server's URL (`go2rtc: url:` in your configuration) isn't `localhost` or a loopback address, it can't reach the local stream, so WebRTC would fall back to HLS. Local streaming therefore starts off on those setups. You can still turn it on in the options.
 - A camera that falls back to the cloud tries local again when the wait is over, even while it's being watched, preloaded, or asked for stills. Home Assistant first tells the camera to stop its own cloud stream, which would otherwise hold one of the camera's slots. While someone's watching, the stream only moves once the camera is actually streaming locally. If it doesn't get there, the stream stays on the cloud and Home Assistant tries again later.
-- Home Assistant offers WebRTC only while a camera is on the local stream, because go2rtc crashes on Nanit's cloud stream ([AlexxIT/go2rtc#2061](https://github.com/AlexxIT/go2rtc/issues/2061)) and takes WebRTC down for every camera. So a camera that's on the cloud stream plays over HLS, and that includes local streaming being turned off or paused, and setups where it starts off because go2rtc uses an external server. When a camera falls back to the cloud, or local streaming pauses, its open WebRTC views are closed and the Nanit card reloads its player over HLS. On Home Assistant before 2026.8.3 they aren't closed, so the picture freezes until the card notices, about 8 seconds or more. A camera dialog left open across that may need reopening.
+- Without the camera's own WebRTC stream (see above), Home Assistant offers WebRTC only while a camera is on the local stream, because go2rtc crashes on Nanit's cloud stream ([AlexxIT/go2rtc#2061](https://github.com/AlexxIT/go2rtc/issues/2061)) and takes WebRTC down for every camera. So a camera that's on the cloud stream plays over HLS, and that includes local streaming being turned off or paused, and setups where it starts off because go2rtc uses an external server. When a camera falls back to the cloud, or local streaming pauses, its open WebRTC views are closed and the Nanit card reloads its player over HLS. On Home Assistant before 2026.8.3 they aren't closed, so the picture freezes until the card notices, about 8 seconds or more. A camera dialog left open across that may need reopening. With the camera's own WebRTC stream on, its WebRTC views keep playing across a fallback and a move back to local, since they never used Home Assistant's stream.
 - Reloading the integration ends that wait, so local is tried again on the next view. It also ends the pause after two misses in a row, as the repair's retry button does. Restarting Home Assistant keeps the pause.
 
 ## Troubleshooting

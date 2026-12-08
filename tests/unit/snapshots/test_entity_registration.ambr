@@ -517,6 +517,32 @@
       'unique_id': 'cam_1_light',
     }),
     dict({
+      'class': 'NanitSleepStateSensor',
+      'device_class': <SensorDeviceClass.ENUM: 'enum'>,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': None,
+      'translation_key': 'sleep_state',
+      'unique_id': 'cam_1_sleep_state',
+    }),
+    dict({
+      'class': 'NanitSleepStateSinceSensor',
+      'device_class': <SensorDeviceClass.TIMESTAMP: 'timestamp'>,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': None,
+      'translation_key': 'sleep_state_since',
+      'unique_id': 'cam_1_sleep_state_since',
+    }),
+    dict({
       'class': 'NanitSensor',
       'device_class': <SensorDeviceClass.TEMPERATURE: 'temperature'>,
       'device_identifiers': list([

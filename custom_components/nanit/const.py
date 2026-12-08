@@ -53,6 +53,40 @@ CARE_LOG_POLL_INTERVAL = 300
 # How many days the first Care Logs fetch looks back for each type's latest entry
 CARE_LOG_SEED_DAYS = 7
 
+# Activity timeline (sleep state) poll interval (seconds), as for the Care
+# Logs. Nanit adds each sleep event 4 to 22 minutes after it happens, so
+# polling faster gains little.
+ACTIVITY_POLL_INTERVAL = 300
+
+# How many entries the first poll, and a poll after a gap, asks for, to fill
+# the sleep log. Motion and sound share the timeline and Nanit cannot filter
+# it; the timeline holds roughly 50 entries a day, so this reaches back a
+# day or two. An entry is ~5 KB, so this is about 0.5 MB, once.
+ACTIVITY_SEED_LIMIT = 100
+
+# Each later poll reads the entries of the last hour by when they happened.
+# Nanit records an event 4 to 22 minutes after it happens, so an hour keeps
+# a late one in range, and a quiet hour returns nothing.
+ACTIVITY_FEED_WINDOW = 3600
+
+# The range covers what happened since the last good poll only while that
+# poll is newer than this; after a longer gap the newest entries are read
+# again instead.
+ACTIVITY_FEED_GAP = 1800
+
+# The newest entries are read again at least this often, so an event Nanit
+# withdraws after its hour has passed stops counting while it is still among
+# them (they reach back a day or two). About 0.5 MB each time, so roughly
+# 4 MB a day.
+ACTIVITY_RESEED_INTERVAL = 3 * 3600
+
+# The most rows Nanit returns for a range, the newest (checked against the
+# live API). A full answer may have lost rows, so it is not trusted.
+ACTIVITY_FEED_MAX_ROWS = 50
+
+# How far back the sleep log keeps events.
+SLEEP_LOG_HOURS = 48
+
 # Config Keys
 CONF_MFA_CODE = "mfa_code"
 CONF_MFA_TOKEN = "mfa_token"
@@ -95,6 +129,9 @@ CONF_SHOW_CARE_LOG_NOTES = "show_care_log_notes"
 # starts importing by itself.
 CONF_CARE_LOG_STATISTICS = "care_log_statistics_enabled"
 
+# Browsers get the camera's own WebRTC stream instead of go2rtc's (off by default).
+CONF_NATIVE_WEBRTC = "native_webrtc"
+
 
 def is_read_only(entry: ConfigEntry) -> bool:
     """Return whether the entry is in read-only mode (no device control at all)."""
@@ -120,6 +157,11 @@ def is_care_log_statistics_enabled(entry: ConfigEntry) -> bool:
     Off unless switched on in the options, and only by a stored True.
     """
     return entry.options.get(CONF_CARE_LOG_STATISTICS, False) is True
+
+
+def is_native_webrtc(entry: ConfigEntry) -> bool:
+    """Return whether browsers get the camera's own WebRTC stream."""
+    return entry.options.get(CONF_NATIVE_WEBRTC, False) is True
 
 
 def uses_external_go2rtc(hass: HomeAssistant) -> bool:

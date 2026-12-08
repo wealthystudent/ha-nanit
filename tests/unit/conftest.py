@@ -22,6 +22,7 @@ from custom_components.nanit.const import (
     CONF_STORE_CREDENTIALS,
 )
 from custom_components.nanit.coordinator import CareLogData, CareLogRequestCoverage
+from custom_components.nanit.sleep_state import SleepStatus
 
 MOCK_EMAIL = "test@example.com"
 MOCK_PASSWORD = "secret123"
@@ -150,6 +151,7 @@ def mock_nanit_client():
         patch("custom_components.nanit.hub.NanitCloudCoordinator") as mock_cloud_cls,
         patch("custom_components.nanit.hub.NanitNetworkCoordinator") as mock_net_cls,
         patch("custom_components.nanit.hub.NanitCareLogCoordinator") as mock_care_cls,
+        patch("custom_components.nanit.hub.NanitActivityCoordinator") as mock_activity_cls,
     ):
         client = mock_cls.return_value
 
@@ -186,6 +188,17 @@ def mock_nanit_client():
 
         mock_cloud_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
         mock_net_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
+
+        # Sleep state: a successful fetch that held no sleep event yet.
+        def activity_coordinator(_hass, _entry, _hub, baby):
+            return MagicMock(
+                async_config_entry_first_refresh=AsyncMock(),
+                baby=baby,
+                data=SleepStatus(),
+                last_update_success=True,
+            )
+
+        mock_activity_cls.side_effect = activity_coordinator
 
         # An account without Care Logs: its sensors register disabled. Each
         # coordinator belongs to the baby it was created for, as the real one

@@ -50,6 +50,13 @@ export class NanitCard extends LitElement {
   @state() private _streamEpoch = 0;
   private _streamWatchdog?: ReturnType<typeof setInterval>;
   private _lastVideoTime = 0;
+  // Decoded-frame count on the last tick (-1: not read on this mount), and
+  // whether it has moved on this mount. See _videoProgressed.
+  private _lastFrameCount = -1;
+  private _frameCountMoves = false;
+  private _frameVideo?: HTMLVideoElement;
+  // The <video> that _lastVideoTime was read from.
+  private _timeVideo?: HTMLVideoElement;
   private _sawProgress = false;
   private _stallStrikes = 0;
   private _startupStrikes = 0;
@@ -185,6 +192,12 @@ export class NanitCard extends LitElement {
     return false;
   }
 
+  private _webRtcPlaying(streamEl: Element): boolean {
+    const player = streamEl.shadowRoot?.querySelector("ha-web-rtc-player:not(.hidden)");
+    const video = player?.shadowRoot?.querySelector("video") as HTMLVideoElement | null | undefined;
+    return video != null && video.readyState >= 2;
+  }
+
   private _findStreamVideo(streamEl: Element): HTMLVideoElement | null {
     const root = streamEl.shadowRoot;
     if (!root) return null;
@@ -212,6 +225,53 @@ export class NanitCard extends LitElement {
       : base;
   }
 
+  // A WebRTC <video> plays a MediaStream, whose currentTime follows the wall
+  // clock: it keeps advancing, with readyState 4, after media stops arriving
+  // (Chromium 158, with and without an audio track). Its decoded-frame count
+  // does stop, so once that count has been seen to move on this mount it is
+  // the progress signal. HLS, a browser that doesn't count, and a hidden tab
+  // (which a browser may stop decoding for) keep using currentTime.
+  private _videoProgressed(video: HTMLVideoElement): boolean {
+    // A new clock, which the old baseline would read as a stall while it
+    // plays. A WebRTC player that takes over from HLS starts near 0, below the
+    // HLS position, so another <video> starts over as on a fresh mount. A
+    // player that restarts its source on the same <video> (a WebRTC retry, a
+    // new HLS url) moves the clock back, so the baseline follows it down, and
+    // a frozen clock that steps back still never counts as progress.
+    if (video !== this._timeVideo) {
+      this._timeVideo = video;
+      this._lastVideoTime = 0;
+    } else if (video.currentTime + STREAM_PROGRESS_EPSILON < this._lastVideoTime) {
+      this._lastVideoTime = video.currentTime;
+    }
+    const timeMoved = video.currentTime > this._lastVideoTime + STREAM_PROGRESS_EPSILON;
+    if (timeMoved) this._lastVideoTime = video.currentTime;
+    if (!video.srcObject || typeof video.getVideoPlaybackQuality !== "function") {
+      return timeMoved;
+    }
+    if (document.hidden) {
+      // Keep the baseline current, so the first visible tick compares against
+      // the last hidden one rather than one from before the tab was hidden.
+      if (video === this._frameVideo) {
+        this._lastFrameCount = video.getVideoPlaybackQuality().totalVideoFrames;
+      }
+      return timeMoved;
+    }
+    if (video !== this._frameVideo) {
+      // The player swapped its <video>; its count starts over.
+      this._frameVideo = video;
+      this._lastFrameCount = -1;
+      this._frameCountMoves = false;
+    }
+    const frames = video.getVideoPlaybackQuality().totalVideoFrames;
+    const framesMoved = this._lastFrameCount >= 0 && frames > this._lastFrameCount;
+    this._lastFrameCount = frames;
+    // A count above 0 shows the browser counts, even if every frame so far
+    // arrived before the first read.
+    if (framesMoved || frames > 0) this._frameCountMoves = true;
+    return this._frameCountMoves ? framesMoved : timeMoved;
+  }
+
   private _checkStreamLiveness(): void {
     const streamEl = this.renderRoot.querySelector("ha-camera-stream");
     if (!streamEl) return;
@@ -236,8 +296,12 @@ export class NanitCard extends LitElement {
     const fellBack = this._lastRoute === "local" && route === "cloud";
     // The other way round the running stream has just been moved to the local
     // URL, which is publishing. A player on the old stream only notices once
-    // it stalls, so it is remounted now, picture or not.
-    const movedLocal = this._lastRoute === "cloud" && route === "local";
+    // it stalls, so it is remounted now, picture or not. A WebRTC player that
+    // is on screen and playing is left alone: on the cloud route that is the
+    // camera's own stream, which never used Home Assistant's stream. A failed
+    // one stays mounted but hidden next to HLS, which still needs the remount.
+    const movedLocal =
+      this._lastRoute === "cloud" && route === "local" && !this._webRtcPlaying(streamEl);
     if (route !== undefined) {
       if (route !== this._lastRoute) this._localHoldStartedAt = 0;
       this._lastRoute = route;
@@ -300,8 +364,7 @@ export class NanitCard extends LitElement {
       return;
     }
 
-    if (video.currentTime > this._lastVideoTime + STREAM_PROGRESS_EPSILON) {
-      this._lastVideoTime = video.currentTime;
+    if (this._videoProgressed(video)) {
       this._sawProgress = true;
       this._stallStrikes = 0;
       this._startupStrikes = 0;
@@ -405,7 +468,13 @@ export class NanitCard extends LitElement {
     this._healthyTicks = 0;
     // Judge progress from the current position — pre-suspend history must not
     // count for or against the probe verdict.
-    if (video) this._lastVideoTime = video.currentTime;
+    if (video) {
+      this._timeVideo = video;
+      this._lastVideoTime = video.currentTime;
+      if (video.srcObject && typeof video.getVideoPlaybackQuality === "function") {
+        this._lastFrameCount = video.getVideoPlaybackQuality().totalVideoFrames;
+      }
+    }
     this._resumeProbeUntil = now + STREAM_RESUME_PROBE_WINDOW_MS;
     this._checkStreamLiveness();
   };
@@ -437,6 +506,10 @@ export class NanitCard extends LitElement {
     this._sawFrame = false;
     this._streamHealthy = false;
     this._lastVideoTime = 0;
+    this._lastFrameCount = -1;
+    this._frameCountMoves = false;
+    this._frameVideo = undefined;
+    this._timeVideo = undefined;
     this._sawProgress = false;
     this._stallStrikes = 0;
     this._startupStrikes = 0;
@@ -453,6 +526,10 @@ export class NanitCard extends LitElement {
     this._clearStreamWatchdog();
     this._clearBackendRecoveryFallback();
     this._lastVideoTime = 0;
+    this._lastFrameCount = -1;
+    this._frameCountMoves = false;
+    this._frameVideo = undefined;
+    this._timeVideo = undefined;
     this._sawProgress = false;
     this._stallStrikes = 0;
     this._startupStrikes = 0;

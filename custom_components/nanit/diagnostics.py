@@ -87,6 +87,24 @@ async def async_get_config_entry_diagnostics(
                 "dropped_rows": coverage.dropped if coverage is not None else None,
             }
 
+        activity = cam_data.activity_coordinator
+        if activity is not None:
+            # Only whether a sleep state is known, not which: the state and
+            # the log are a record of the baby's day.
+            cam_diag["activity_coordinator"] = {
+                "last_update_success": activity.last_update_success,
+                "last_exception": (
+                    str(activity.last_exception) if activity.last_exception else None
+                ),
+                "update_interval_s": (
+                    activity.update_interval.total_seconds()
+                    if activity.update_interval is not None
+                    else None
+                ),
+                "requests_held": activity.requests_held,
+                "has_state": activity.data is not None and activity.data.event is not None,
+            }
+
         cameras_diag[f"camera_{index}"] = cam_diag
 
     speakers_diag: dict[str, Any] = {}

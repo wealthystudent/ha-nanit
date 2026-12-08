@@ -31,7 +31,7 @@ from aionanit.exceptions import NanitRequestTimeout, NanitTransportError
 from aionanit.models import ConnectionState
 
 from . import NanitConfigEntry
-from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_read_only, is_stream_stills
+from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_native_webrtc, is_read_only, is_stream_stills
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity
 from .hub import StreamStillInfo
@@ -43,6 +43,7 @@ from .local_stream import (
     LocalStreamCamera,
 )
 from .log_redaction import async_attach_to_camera_stream
+from .webrtc import NanitWebRTCProvider
 
 if TYPE_CHECKING:
     from homeassistant.components.stream import Stream
@@ -167,6 +168,7 @@ async def async_setup_entry(
             hass.config_entries.async_update_entry(
                 entry, data={**entry.data, ENTRY_CLOUD_PUSH: cloud_pushes}
             )
+    native_webrtc = is_native_webrtc(entry)
     async_add_entities(
         NanitCameraEntity(
             cam_data.push_coordinator,
@@ -176,6 +178,7 @@ async def async_setup_entry(
             stream_stills=stream_stills,
             still_info=cam_data.stream_still,
             cloud_push=cloud_pushes.get(cam_data.camera.uid),
+            native_webrtc=native_webrtc,
         )
         for cam_data in entry.runtime_data.cameras.values()
     )
@@ -198,6 +201,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         stream_stills: bool = False,
         still_info: StreamStillInfo | None = None,
         cloud_push: object = None,
+        native_webrtc: bool = False,
     ) -> None:
         """Initialize."""
         super().__init__(coordinator)
@@ -241,8 +245,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._removed = False
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         self._derived_stop_attempts = 0
-        # WebRTC is offered only on the local route (see
-        # _async_get_supported_webrtc_provider). _provider_route is the route
+        # go2rtc's WebRTC is offered only on the local route (see
+        # _async_get_supported_webrtc_provider); the camera's own WebRTC, when
+        # that option is on, is the provider on every route. _provider_route is the route
         # the provider is being picked for, _settled_route the one the last
         # finished refresh picked it for, and _published_route the one
         # stream_route reports.
@@ -271,6 +276,11 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._stream_still_finished_at: float | None = None
         self._stream_still_failures = 0
         self._restore_cloud_push(cloud_push)
+        # The camera's own WebRTC (see webrtc.py). When on, it is this camera's
+        # provider on every route, and go2rtc is never used for it.
+        self._native_provider: NanitWebRTCProvider | None = (
+            NanitWebRTCProvider(camera) if native_webrtc else None
+        )
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -290,7 +300,8 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def async_refresh_providers(self, *, write_state: bool = True) -> None:
         """Pick the WebRTC provider for the current route, then report the route.
 
-        On a flip to local, stream_route changes only once the provider is
+        With the camera's own WebRTC on, that provider is kept on every route.
+        Otherwise, on a flip to local, stream_route changes only once the provider is
         registered, so the card's player sees WebRTC when it asks. A flip to
         cloud has already taken the provider away (_detach_provider_for_cloud).
         """
@@ -298,12 +309,24 @@ class NanitCameraEntity(NanitEntity, Camera):
             route = self._stream_route()
             self._provider_route = route
             old_provider, old_published = self._webrtc_provider, self._published_route
-            if route == "local":
-                self._local_register_task = asyncio.current_task()
-            try:
-                await super().async_refresh_providers(write_state=False)
-            finally:
-                self._local_register_task = None
+            if self._native_provider is not None:
+                # Not route-bound: the camera streams to the browser directly.
+                # A removal that timed out may have left it queued for another
+                # unregister, which would turn it off again after a re-add.
+                self._detached_providers = [
+                    p for p in self._detached_providers if p is not self._native_provider
+                ]
+                self._native_provider.attach()
+                self._webrtc_provider = self._native_provider
+                if old_provider is not self._native_provider:
+                    self._invalidate_capabilities()
+            else:
+                if route == "local":
+                    self._local_register_task = asyncio.current_task()
+                try:
+                    await super().async_refresh_providers(write_state=False)
+                finally:
+                    self._local_register_task = None
             if self._stream_route() != route:
                 # Moved to cloud while a provider was being registered for local.
                 self._detach_provider_for_cloud()
@@ -322,20 +345,25 @@ class NanitCameraEntity(NanitEntity, Camera):
         With the provider still set, that offer would reach go2rtc with the
         cloud URL. The unregister itself runs in _async_publish_route.
         """
-        if self._stream_route() != "cloud":
+        if self._stream_route() != "cloud" or self._native_provider is not None:
+            # The native provider doesn't use the RTMP route, so it stays.
             return
         self._provider_route = "cloud"
         provider = self._webrtc_provider
         if provider is not None:
             self._webrtc_provider = None
             self._detach(provider)
-            # Some HA versions cache the capabilities and clear them only in
-            # their own refresh.
-            invalidate = getattr(self, "_invalidate_camera_capabilities_cache", None)
-            if invalidate is not None:
-                invalidate()
+            self._invalidate_capabilities()
             # Also reached from a refresh core started, with no route task about.
             self._ensure_route_task()
+
+    @callback
+    def _invalidate_capabilities(self) -> None:
+        # Some HA versions cache the capabilities and clear them only in
+        # their own refresh.
+        invalidate = getattr(self, "_invalidate_camera_capabilities_cache", None)
+        if invalidate is not None:
+            invalidate()
 
     @callback
     def _detach(self, provider: Any) -> None:
@@ -362,7 +390,7 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def _async_get_supported_webrtc_provider[T](
         self, fn: Callable[[HomeAssistant, Camera], Coroutine[None, None, T | None]]
     ) -> T | None:
-        """Offer WebRTC only on the local route.
+        """Offer go2rtc's WebRTC only on the local route.
 
         go2rtc panics on the Nanit cloud stream (AlexxIT/go2rtc#2061), which
         takes WebRTC down for every camera, so cloud views use HLS.
@@ -406,6 +434,12 @@ class NanitCameraEntity(NanitEntity, Camera):
                 self._cloud_push_url = self._local_push_url = None
                 self._persist_cloud_push()
                 self._cancel_local_idle_stop()
+                if self._native_provider is not None and self._native_provider.session_count:
+                    # Core refuses new offers while asleep; end the open ones.
+                    self.hass.async_create_task(
+                        self._native_provider.async_close_all(),
+                        name=f"nanit_close_webrtc_{self._camera.uid}",
+                    )
         else:
             self._invalidate_stream_if_expired()
         self._update_local_accepting()
@@ -537,6 +571,11 @@ class NanitCameraEntity(NanitEntity, Camera):
                 if self._webrtc_provider is not None:
                     self._detach(self._webrtc_provider)
                     self._webrtc_provider = None
+                native = self._native_provider
+                if native is not None and not any(p is native for p in self._detached_providers):
+                    # A refresh while core awaited its unregister attaches it
+                    # again after core has let go of it.
+                    self._detach(native)
                 await self._async_unregister_detached()
 
     def _invalidate_stream(self, reason: str = "state change") -> None:
@@ -1334,7 +1373,12 @@ class NanitCameraEntity(NanitEntity, Camera):
         if busy:
             reason = "the camera is already streaming to as many apps as it allows"
             _LOGGER.info("Nanit local stream for %s skipped: %s", self._camera.uid, reason)
-            self._fall_back_to_cloud(reason)
+            # Our own WebRTC views hold slots too; they end when the views
+            # close, so they don't count toward the backoff.
+            own_sessions = (
+                self._native_provider is not None and self._native_provider.session_count > 0
+            )
+            self._fall_back_to_cloud(reason, count_miss=not own_sessions)
             return False
 
         if not self.is_on:

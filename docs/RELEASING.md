@@ -41,7 +41,8 @@ release.yaml:  resolve → approve (release-stable) → CI gate → build → Py
 
 | Action | Who | Enforced by |
 |--------|-----|-------------|
-| Merge PRs, publish betas (via labels), retry pipelines | Collaborators | Write access |
+| Merge PRs, publish betas (via labels), retry pipelines | Collaborators, once a code owner who didn't write the PR approves it | Write access, branch ruleset, `.github/CODEOWNERS` |
+| Approve changes to CI, tooling, dependencies and agent rules | Owner | `.github/CODEOWNERS` |
 | Create stable tags `vX.Y.Z` | Owner | Tag ruleset (beta tags are excluded) |
 | Publish a stable release to PyPI and HACS | Owner | `release-stable` environment, owner is the required reviewer |
 | Publish to PyPI at all | Only `release.yaml` on `main` | PyPI trusted publishing + `pypi` environment limited to `main` |
@@ -103,11 +104,12 @@ The guarantees above depend on these settings. Only admins can change them.
 | Setting | Value | Why |
 |---------|-------|-----|
 | Merge methods | Squash only, title = PR title, body = PR body | Commits on `main` are GitHub-signed squashes. Release notes find PRs by the `(#N)` squash suffix. |
-| Branch ruleset on `main` | Signed commits, PR required, required checks `CI OK` and `PR Metadata` | Nothing reaches `main` unreviewed or untested. `PR Metadata` also names unverified commits, which the ruleset would block without saying why. |
+| Branch ruleset on `main` | Signed commits, PR required with 1 approval and code owner review, approval of the last push, stale approvals dismissed, required checks `CI OK`, `PR Metadata` and `Security Scan`; admin bypass only through a PR | Nothing reaches `main` that someone other than its author didn't review and CI didn't test, and neither maintainer merges alone. `PR Metadata` also names unverified commits, which the ruleset would block without saying why. |
 | Tag ruleset "only wealthy" (exists) | All tags: no deletion, no update, no force push, signed; admin bypass | A published version can never be moved and rebuilt from different code. |
 | Tag ruleset for stable tags | Restrict creation of `refs/tags/v*`, excluding `refs/tags/v*-beta.*`; admin bypass | Only the owner can cut a stable tag. Beta tags stay open for auto-beta. |
+| Immutable releases | On | A published release's zip and tag can't be swapped afterwards, by a person or a workflow token. HACS installs that zip. |
 | Environment `release-stable` | Required reviewer: owner | Owner approves every stable publish (`just release` does it for you). |
 | Environment `pypi` | Deployment branches: `main` only | Only `main`'s `release.yaml` can publish. |
 | Actions | "Allow GitHub Actions to create and approve pull requests" off | No workflow can approve its own PR. |
 | PyPI trusted publisher for `aionanit` | Workflow `release.yaml`, environment `pypi` | No long-lived PyPI token exists. |
-| Collaborators | Write (a personal-account repo has no finer roles) | Merge, label, retry and publish betas. Settings, stable tags and stable publishing stay with the owner through the rulesets and `release-stable`. |
+| Collaborators | Write (a personal-account repo has no finer roles) | Merge reviewed PRs, label, retry and publish betas. Settings, stable tags, stable publishing and the paths CODEOWNERS gives the owner stay with the owner. |

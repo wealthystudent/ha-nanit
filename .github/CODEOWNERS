@@ -1,1 +1,31 @@
-* @wealthystudent @com6056
+# Every change needs a review from a code owner who did not write it, so
+# neither maintainer merges alone.
+*                                       @wealthystudent @com6056
+
+# What builds, tests, releases or reviews the code is the owner's alone: a
+# change here runs on CI, on a reviewer's machine or in a release, not only in
+# Home Assistant. tools/security_scan.py flags the same paths (a test keeps
+# the two lists in sync). Later lines win, so these override the line above.
+/.github/                               @wealthystudent
+/tools/                                 @wealthystudent
+/scripts/                               @wealthystudent
+/dev/                                   @wealthystudent
+/justfile                               @wealthystudent
+/pyproject.toml                         @wealthystudent
+/uv.lock                                @wealthystudent
+/.python-version                        @wealthystudent
+/.pre-commit-config.yaml                @wealthystudent
+/.gitattributes                         @wealthystudent
+/.gitmodules                            @wealthystudent
+/packages/aionanit/pyproject.toml       @wealthystudent
+/frontend/package.json                  @wealthystudent
+/frontend/package-lock.json             @wealthystudent
+/frontend/rollup.config.*               @wealthystudent
+/frontend/.nvmrc                        @wealthystudent
+/custom_components/nanit/manifest.json  @wealthystudent
+/hacs.json                              @wealthystudent
+/.claude/                               @wealthystudent
+/AGENTS.md                              @wealthystudent
+/CLAUDE.md                              @wealthystudent
+/docs/SECURITY_AUDIT_CHECKLIST.md       @wealthystudent
+**/conftest.py                          @wealthystudent

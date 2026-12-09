@@ -6,6 +6,10 @@ name: PR
 # (main's ruleset blocks the merge otherwise, with no reason given). Re-runs
 # when the description, labels or commits change. The job summary lists what
 # the PR's live test must show, by the areas it touches.
+#
+# Security Scan reads what the PR adds for signs of a malicious change and
+# lists what the reviewer must read (docs/SECURITY_AUDIT_CHECKLIST.md
+# section 25).
 
 on:
   pull_request:
@@ -55,3 +59,48 @@ jobs:
           else
             python3 tools/release_notes.py --check
           fi
+
+  security:
+    # A first pass for the reviewer over what the PR adds: hidden Unicode,
+    # lockfile tampering, binaries, dynamic code, new hosts, text aimed at AI
+    # reviewers and changes to the paths CODEOWNERS gives the owner. Blocking
+    # findings fail the check; the rest are listed in the job summary for the
+    # reviewer to read. See tools/security_scan.py.
+    name: Security Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The scanner comes from the base branch and reads the PR as data: no
+      # code from the PR is imported, built or run, so a PR cannot change the
+      # scan that judges it.
+      - name: Check out the base branch's scanner
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+          sparse-checkout: tools
+          sparse-checkout-cone-mode: false
+
+      - name: Check out the PR as data
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        # Until the scanner is on the base branch, the PR's own copy runs.
+        run: |
+          scanner=base/tools/security_scan.py
+          if [ ! -f "$scanner" ]; then
+            scanner=pr/tools/security_scan.py
+          fi
+          python3 -I "$scanner" --repo pr --base "$BASE_SHA" --head "$HEAD_SHA" --online

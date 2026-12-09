@@ -76,8 +76,8 @@ for the probing tools (`just events`, `just probe`, `just network`,
    - **How I tested this**: your live test under `### Live test`, then the `just verify` receipt, unchanged.
    - **AI use**: `none`, or the tool and how you used it.
 7. If the change should ship, it needs a label: `release:patch` (fixes), `release:minor` (features) or `release:major` (breaking). Maintainers add it themselves; from a fork, suggest one in the description and a maintainer adds it. Merging a labelled PR publishes a beta automatically.
-8. CI must pass: `CI OK` (lint, types, tests, drift checks, hassfest) and `PR Metadata` (title, description and signed commits). Fix in the same branch, push, and run `just verify` again before you ask for review.
-9. A maintainer reviews and squash-merges. The branch is deleted automatically.
+8. CI must pass: `CI OK` (lint, types, tests, drift checks, hassfest), `PR Metadata` (title, description and signed commits) and `Security Scan` (what the change adds, for the reviewer). Fix in the same branch, push, and run `just verify` again before you ask for review.
+9. A maintainer who didn't write the change reviews and squash-merges it. Changes to CI, tooling, dependencies and agent rules need the owner (see `.github/CODEOWNERS`). Name every added or bumped dependency in the description with a reason. The branch is deleted automatically.
 
 `just release` → Create PR does steps 6 and 7 interactively.
 
@@ -234,6 +234,11 @@ All contributions must pass security review. Key rules:
 - No `eval()`, `exec()`, `os.system()`, or `subprocess(shell=True)`.
 - Secrets in `entry.data` only, never in `entry.options`.
 - Use `async_redact_data()` in diagnostics.
+
+Every PR is also reviewed as if it could be malicious, maintainers' own
+included ([section 25](docs/SECURITY_AUDIT_CHECKLIST.md#25-malicious-contribution-review)).
+Nothing personal: it is what keeps a stolen account or token from shipping
+code to everyone's Home Assistant.
 
 Full checklist: [`docs/SECURITY_AUDIT_CHECKLIST.md`](docs/SECURITY_AUDIT_CHECKLIST.md).
 

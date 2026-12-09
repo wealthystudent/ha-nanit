@@ -342,21 +342,22 @@ CARE_LOG_SENSORS: tuple[NanitCareLogSensorDescription, ...] = (
         ),
     ),
     # Sleep, from the camera's sessions and the naps logged by hand (see
-    # care_log_sleep). The last length is in minutes, as most of a day's
-    # sleeps are naps; the day's total is in hours. Both are durations, so a
-    # user can show them in another unit.
+    # care_log_sleep). The start, the end and the length are those of one
+    # sleep, the most recent finished one. The last length is in minutes,
+    # as most of a day's sleeps are naps; the day's total is in hours. Both
+    # are durations, so a user can show them in another unit.
     NanitCareLogSensorDescription(
-        key="last_fell_asleep",
-        translation_key="last_fell_asleep",
+        key="last_sleep_start",
+        translation_key="last_sleep_start",
         device_class=SensorDeviceClass.TIMESTAMP,
-        value_fn=lambda data: _moment(data.sleep.last_fell_asleep),
+        value_fn=lambda data: _moment(data.sleep.last_sleep_start),
         in_use_fn=_has_sleep,
     ),
     NanitCareLogSensorDescription(
-        key="last_woke_up",
-        translation_key="last_woke_up",
+        key="last_sleep_end",
+        translation_key="last_sleep_end",
         device_class=SensorDeviceClass.TIMESTAMP,
-        value_fn=lambda data: _moment(data.sleep.last_woke_up),
+        value_fn=lambda data: _moment(data.sleep.last_sleep_end),
         in_use_fn=_has_sleep,
     ),
     NanitCareLogSensorDescription(

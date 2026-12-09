@@ -37,10 +37,10 @@
       "pumped_volume_today": {
         "default": "mdi:cup-water"
       },
-      "last_fell_asleep": {
+      "last_sleep_start": {
         "default": "mdi:sleep"
       },
-      "last_woke_up": {
+      "last_sleep_end": {
         "default": "mdi:weather-sunny"
       },
       "last_sleep_length": {
@@ -76,10 +76,10 @@
       "pumped_volume_today_baby": {
         "default": "mdi:cup-water"
       },
-      "last_fell_asleep_baby": {
+      "last_sleep_start_baby": {
         "default": "mdi:sleep"
       },
-      "last_woke_up_baby": {
+      "last_sleep_end_baby": {
         "default": "mdi:weather-sunny"
       },
       "last_sleep_length_baby": {

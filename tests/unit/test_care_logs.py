@@ -370,8 +370,8 @@ def test_other_kinds_and_the_request_coverage_do_not_change_what_the_sensors_sho
 # ---------------------------------------------------------------------------
 
 SLEEP_KEYS = (
-    "last_fell_asleep",
-    "last_woke_up",
+    "last_sleep_start",
+    "last_sleep_end",
     "last_sleep_length",
     "sleep_today",
     "sleep_sessions_today",
@@ -477,9 +477,9 @@ def test_a_camera_session_from_before_the_range_leaves_a_bottle_with_its_uid_in_
     assert data.entries == (bottle,)
     assert data.latest == {"bottle_feed": bottle}
     assert len(data.sleep_records) == 1
-    assert data.sleep.last_woke_up == MIDNIGHT - 11 * HOUR
+    assert data.sleep.last_sleep_end == MIDNIGHT - 11 * HOUR
     # Its start may be where Nanit cut it.
-    assert data.sleep.last_fell_asleep is None
+    assert data.sleep.last_sleep_start is None
     assert data.sleep.last_sleep_length is None
 
 
@@ -524,8 +524,8 @@ def test_a_camera_session_begun_before_the_range_counts_since_midnight() -> None
     assert data.entries == (bottle,)
     assert data.sleep.sleep_today == 1884
     assert data.sleep.sleep_sessions_today == 0
-    assert data.sleep.last_woke_up == MIDNIGHT + 1884
-    assert data.sleep.last_fell_asleep is None
+    assert data.sleep.last_sleep_end == MIDNIGHT + 1884
+    assert data.sleep.last_sleep_start is None
 
 
 @pytest.mark.parametrize("given", ["bounds", "time"])
@@ -838,8 +838,8 @@ async def test_a_nap_begun_before_a_later_reads_range_keeps_its_length(
     coordinator = _coordinator(hass, fetch)
     await coordinator.async_refresh()
     assert _sleep_readings(coordinator) == {
-        "last_fell_asleep": None,  # a nap logged by hand gives no times
-        "last_woke_up": None,
+        "last_sleep_start": datetime(2026, 11, 19, 13, 0, tzinfo=local),
+        "last_sleep_end": datetime(2026, 11, 19, 15, 0, tzinfo=local),
         "last_sleep_length": 120.0,
         "sleep_today": 2.0,
         "sleep_sessions_today": 1,
@@ -852,8 +852,8 @@ async def test_a_nap_begun_before_a_later_reads_range_keeps_its_length(
 
     assert nap.timestamp < _requested_start(fetch) < (nap.end_timestamp or 0)
     assert _sleep_readings(coordinator) == {
-        "last_fell_asleep": None,
-        "last_woke_up": None,
+        "last_sleep_start": datetime(2026, 11, 19, 13, 0, tzinfo=local),
+        "last_sleep_end": datetime(2026, 11, 19, 15, 0, tzinfo=local),
         "last_sleep_length": 120.0,
         "sleep_today": 0.0,
         "sleep_sessions_today": 0,
@@ -878,8 +878,8 @@ async def test_a_night_logged_by_hand_still_counts_since_midnight_in_the_evening
     await coordinator.async_refresh()
     morning = _sleep_readings(coordinator)
     assert morning == {
-        "last_fell_asleep": None,
-        "last_woke_up": None,
+        "last_sleep_start": datetime(2026, 11, 19, 20, 0, tzinfo=local),
+        "last_sleep_end": datetime(2026, 11, 20, 6, 30, tzinfo=local),
         "last_sleep_length": 630.0,
         "sleep_today": 6.5,  # since midnight
         "sleep_sessions_today": 0,  # it began yesterday
@@ -1106,19 +1106,19 @@ def test_the_sleep_sensors_are_five_more_in_the_one_list() -> None:
 def test_sleep_sensor_values_units_and_classes() -> None:
     # A morning: a night the camera saw, then a nap logged by hand.
     sleepy = _read([_session("c1", -3 * HOUR, 6.5 * HOUR), _nap("s1", 9 * HOUR, 10.5 * HOUR)])
-    fell = _sensor("last_fell_asleep", sleepy)
-    woke = _sensor("last_woke_up", sleepy)
+    start = _sensor("last_sleep_start", sleepy)
+    end = _sensor("last_sleep_end", sleepy)
     length = _sensor("last_sleep_length", sleepy)
     today = _sensor("sleep_today", sleepy)
     sessions = _sensor("sleep_sessions_today", sleepy)
 
-    # The times are the camera's; the nap is the last sleep.
-    assert fell.native_value == dt_util.utc_from_timestamp(MIDNIGHT - 3 * HOUR)
-    assert woke.native_value == dt_util.utc_from_timestamp(MIDNIGHT + 6.5 * HOUR)
+    # The nap is the last sleep: all three come from it.
+    assert start.native_value == dt_util.utc_from_timestamp(MIDNIGHT + 9 * HOUR)
+    assert end.native_value == dt_util.utc_from_timestamp(MIDNIGHT + 10.5 * HOUR)
     assert length.native_value == 90.0
     assert today.native_value == 8.0  # 6.5 hours since midnight, and the nap
     assert sessions.native_value == 1  # the night began yesterday
-    for sensor in (fell, woke):
+    for sensor in (start, end):
         assert sensor.entity_description.device_class == SensorDeviceClass.TIMESTAMP
         assert sensor.entity_description.native_unit_of_measurement is None
     assert length.entity_description.device_class == SensorDeviceClass.DURATION
@@ -1141,8 +1141,8 @@ def test_sleep_sensors_without_sleep_read_zero_and_unknown() -> None:
     data = _read([_log("d1", "diaper_change", 600)])
 
     assert {key: _sensor(key, data).native_value for key in SLEEP_KEYS} == {
-        "last_fell_asleep": None,
-        "last_woke_up": None,
+        "last_sleep_start": None,
+        "last_sleep_end": None,
         "last_sleep_length": None,
         "sleep_today": 0.0,
         "sleep_sessions_today": 0,
@@ -1166,6 +1166,23 @@ def test_sleep_sensors_are_enabled_by_usable_sleep_alone(key: str) -> None:
     assert _sensor(key, no_usable_sleep).entity_registry_enabled_default is False
     assert _sensor("last_diaper_change", sleep_only).entity_registry_enabled_default is False
     assert _sensor("last_diaper_change", no_usable_sleep).entity_registry_enabled_default is True
+
+
+def test_naps_alone_fill_the_start_and_the_end() -> None:
+    """An account without a plan: no camera session is eligible, and a nap gives both times."""
+    naps_only = _read(
+        [
+            _session("c1", -3 * HOUR, 6 * HOUR, status="not_eligible"),
+            _nap("s1", 9 * HOUR, 10.5 * HOUR),
+        ]
+    )
+    start = _sensor("last_sleep_start", naps_only)
+    end = _sensor("last_sleep_end", naps_only)
+
+    assert start.entity_registry_enabled_default is True
+    assert end.entity_registry_enabled_default is True
+    assert start.native_value == dt_util.utc_from_timestamp(MIDNIGHT + 9 * HOUR)
+    assert end.native_value == dt_util.utc_from_timestamp(MIDNIGHT + 10.5 * HOUR)
 
 
 # ---------------------------------------------------------------------------
@@ -2063,10 +2080,10 @@ async def test_sleep_sensors_are_unavailable_after_a_failed_first_fetch_until_a_
     def state(key: str) -> Any:
         return hass.states.get(_care_entity_id(hass, "baby_1", key))
 
-    assert state("last_fell_asleep").state == (
+    assert state("last_sleep_start").state == (
         dt_util.utc_from_timestamp(night.timestamp).isoformat()
     )
-    assert state("last_woke_up").state == (
+    assert state("last_sleep_end").state == (
         dt_util.utc_from_timestamp(night.end_timestamp or 0).isoformat()
     )
     length = state("last_sleep_length")
@@ -2151,8 +2168,8 @@ async def test_a_baby_without_a_camera_gets_sleep_sensors_named_after_it(
     assert await _set_up(hass, entry, mock_nanit_client, calendar)
 
     names = {
-        "last_fell_asleep": "Spare room last fell asleep",
-        "last_woke_up": "Spare room last woke up",
+        "last_sleep_start": "Spare room last sleep start",
+        "last_sleep_end": "Spare room last sleep end",
         "last_sleep_length": "Spare room last sleep length",
         "sleep_today": "Spare room sleep today",
         "sleep_sessions_today": "Spare room sleep sessions today",

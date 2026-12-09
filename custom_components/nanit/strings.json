@@ -390,11 +390,11 @@
       "pumped_volume_today": {
         "name": "Pumped volume today"
       },
-      "last_fell_asleep": {
-        "name": "Last fell asleep"
+      "last_sleep_start": {
+        "name": "Last sleep start"
       },
-      "last_woke_up": {
-        "name": "Last woke up"
+      "last_sleep_end": {
+        "name": "Last sleep end"
       },
       "last_sleep_length": {
         "name": "Last sleep length"
@@ -488,11 +488,11 @@
       "pumped_volume_today_baby": {
         "name": "{baby_name} pumped volume today"
       },
-      "last_fell_asleep_baby": {
-        "name": "{baby_name} last fell asleep"
+      "last_sleep_start_baby": {
+        "name": "{baby_name} last sleep start"
       },
-      "last_woke_up_baby": {
-        "name": "{baby_name} last woke up"
+      "last_sleep_end_baby": {
+        "name": "{baby_name} last sleep end"
       },
       "last_sleep_length_baby": {
         "name": "{baby_name} last sleep length"

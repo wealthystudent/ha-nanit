@@ -62,7 +62,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
-- 🛌 Sleep: when the baby last fell asleep and woke up, how long the last sleep lasted, and today's sleep and sleep count, from the camera's sleep sessions and the naps logged in the app, which the care log calendar shows too (see [Sleep](#sleep))
+- 🛌 Sleep: when the baby's last sleep started and ended, how long it lasted, and today's sleep and sleep count, from the camera's sleep sessions and the naps logged in the app, which the care log calendar shows too (see [Sleep](#sleep))
 
 **Sound & Light Machine** (works standalone or paired with a camera):
 - Power, sound, and light switches
@@ -129,13 +129,13 @@ Five more sensors for each baby, next to the care log sensors, show sleep: the s
 
 | Sensor | Shows |
 |---|---|
-| Last fell asleep | When the camera last saw the baby fall asleep |
-| Last woke up | When the camera last saw the baby wake up |
-| Last sleep length | How long the most recent finished sleep lasted, in minutes |
+| Last sleep start | When the most recent finished sleep began |
+| Last sleep end | When it ended |
+| Last sleep length | How long it lasted, in minutes |
 | Sleep today | Hours asleep since midnight |
 | Sleep sessions today | How many sleeps began since midnight |
 
-Sleeps that overlap or touch, such as a camera session inside a nap you logged, count as one sleep for the length, the day's total and the count. Two camera sessions with a gap between them stay two sleeps, the way Nanit lists them, and the gap doesn't count toward the total, unless a nap you logged covers it. A night that began before midnight adds only its part after midnight to today's total, and counts as a session of the day it began. The two length sensors are durations, so you can show them in another unit in the entity's settings.
+Sleeps that overlap or touch, such as a camera session inside a nap you logged, count as one sleep for the start, the end, the length, the day's total and the count. Two camera sessions with a gap between them stay two sleeps, the way Nanit lists them, and the gap doesn't count toward the total, unless a nap you logged covers it. A night that began before midnight adds only its part after midnight to today's total, and counts as a session of the day it began. The two length sensors are durations, so you can show them in another unit in the entity's settings.
 
 What to know:
 
@@ -143,13 +143,13 @@ What to know:
   - With a plan, recent camera sessions had that mark and nearly all older ones didn't. How many days back seems to depend on the plan.
   - After a plan ended, no camera session had it, so camera sleep left the calendar, past nights included.
 - A sleep counts once it has ended: a camera session shows up a few minutes after it ends, once Nanit has finished it and the next 5-minute poll reads it. For whether the baby is asleep right now, see [Sleep state](#sleep-state): these can't stand in for it.
-- "Last fell asleep" and "Last woke up" come from the camera only. A nap logged by hand gives neither, and a camera session that someone ended in the app gives a fell asleep time but no woke up time, so the two can come from different sessions. Both kinds count toward the length, the day's total and the count.
+- The three "last" sensors describe the same sleep: the most recent one that has finished, whether the camera saw it, you logged it as a nap, or both. While the baby is asleep, they show the sleep before.
 - After a restart or reload the sensors look back 7 days, and they remember a sleep for at most 7 days after it ended. A "last" sensor with no sleep in that time shows unknown.
 - If a plan ends while Home Assistant is running, the sensors can show out-of-date camera sleep until a reload or restart:
   - Camera sleep from the last 24 hours disappears at the next 5-minute poll, so Sleep today and Sleep sessions today then count only logged naps.
   - Older camera sleep stays for up to 7 days after it ended, so the three "last" sensors can jump back to a sleep from more than a day ago.
 - While a plan is active, the "last" sensors can likewise keep showing a camera sleep from further back than the plan reaches, if there has been no sleep since. A reload or restart clears it.
-- Nanit can cut short a camera session that began before what the integration asked it for. Polls after the first look back 24 hours, so from 23½ hours after a session began a poll can't tell its start from a cut one, and the session keeps the start an earlier poll saw. A camera session no poll saw whole gives no fell asleep time or length: one that lasted more than 23½ hours, or, after a restart, one from the first half hour of the 7 days read.
+- Nanit can cut short a camera session that began before what the integration asked it for. Polls after the first look back 24 hours, so from 23½ hours after a session began a poll can't tell its start from a cut one, and the session keeps the start an earlier poll saw. A camera session no poll saw whole gives no start: one that lasted more than 23½ hours, or, after a restart, one from the first half hour of the 7 days read. If it begins the most recent sleep, Last sleep start and Last sleep length show unknown, and an older sleep doesn't stand in.
 - Polls after the first look back 24 hours, or to midnight if that is further back. A nap logged, or moved to a time, further back than that shows up the next time a poll looks back 7 days, if it falls within them, as after a reload or after more than 24 hours without a successful poll. A sleep deleted in the app once the polls no longer see it (a nap that began before what they look back to, or a camera session that ended before it) stays in the sensors until a poll that can see it again (one that looks back 7 days), or until 7 days after it ended.
 - If the account had no usable sleep from the last 7 days when the sensors are first added, they are added disabled, like the other care log sensors. If Nanit can't be reached then, they are added enabled and show unavailable until a poll succeeds.
 - Sleep isn't in the long-term statistics. Home Assistant's history keeps the sensors' states like any sensor's.

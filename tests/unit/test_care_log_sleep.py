@@ -85,17 +85,16 @@ def _summary(records: tuple[SleepRecord, ...], now: float = AFTER) -> SleepSumma
 
 
 @pytest.mark.parametrize(
-    ("kind", "status", "source", "fell_asleep", "woke_up"),
+    ("kind", "status", "source"),
     [
-        ("auto_sleep", "eligible", SleepSource.CAMERA, True, True),
-        ("semi_auto_sleep", "eligible", SleepSource.CAMERA_STARTED, True, False),
-        ("sleep", None, SleepSource.MANUAL, False, False),
+        ("auto_sleep", "eligible", SleepSource.CAMERA),
+        ("semi_auto_sleep", "eligible", SleepSource.CAMERA_STARTED),
+        ("sleep", None, SleepSource.MANUAL),
     ],
     ids=["camera", "camera_started", "manual"],
 )
-def test_each_usable_kind(
-    kind: str, status: str | None, source: SleepSource, fell_asleep: bool, woke_up: bool
-) -> None:
+def test_each_usable_kind(kind: str, status: str | None, source: SleepSource) -> None:
+    """Each kind gives a start, an end and a length, a session a person ended too."""
     log = _log(kind, _mid(2), _mid(4), status=status)
 
     record = _record(log)
@@ -107,8 +106,8 @@ def test_each_usable_kind(
     # Only a nap is matched by its uid.
     assert record.uid == (log.uid if source is SleepSource.MANUAL else None)
     summary = _summary((record,))
-    assert (summary.last_fell_asleep is not None) is fell_asleep
-    assert (summary.last_woke_up is not None) is woke_up
+    assert summary.last_sleep_start == _mid(2)
+    assert summary.last_sleep_end == _mid(4)
     assert summary.sleep_today == 2 * HOUR
     assert summary.sleep_sessions_today == 1
     assert summary.last_sleep_length == 2 * HOUR
@@ -302,8 +301,8 @@ def test_a_merged_end_takes_the_trust_of_the_record_ending_last() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_a_camera_session_inside_a_longer_nap_gives_its_own_times() -> None:
-    """Overlapping sleeps count once for the length, the day's total and the count."""
+def test_a_camera_session_inside_a_longer_nap_gives_the_naps_times() -> None:
+    """Overlapping sleeps count as one, for the start and the end too."""
     records = _records(
         _log("sleep", _mid(1), _mid(6)),
         _log("auto_sleep", _mid(2), _mid(4)),
@@ -311,43 +310,55 @@ def test_a_camera_session_inside_a_longer_nap_gives_its_own_times() -> None:
 
     summary = _summary(records)
 
-    assert summary.last_fell_asleep == _mid(2)
-    assert summary.last_woke_up == _mid(4)
+    assert summary.last_sleep_start == _mid(1)
+    assert summary.last_sleep_end == _mid(6)
     assert summary.last_sleep_length == 5 * HOUR
     assert summary.sleep_today == 5 * HOUR
     assert summary.sleep_sessions_today == 1
 
 
-def test_fell_asleep_and_woke_up_are_the_latest_of_their_kinds() -> None:
+def test_start_end_and_length_come_from_the_same_newest_sleep() -> None:
     records = _records(
         _log("auto_sleep", _mid(1), _mid(2)),
-        _log("auto_sleep", _mid(3), _mid(4)),
-        # Ended by a person: a fell asleep time, no woke up time.
-        _log("semi_auto_sleep", _mid(5), _mid(6)),
-        # A nap gives neither.
-        _log("sleep", _mid(7), _mid(8)),
+        _log("auto_sleep", _mid(3), _mid(5)),
+        _log("semi_auto_sleep", _mid(6), _mid(6.5)),
     )
 
     summary = _summary(records)
 
-    assert summary.last_fell_asleep == _mid(5)
-    assert summary.last_woke_up == _mid(4)
-    assert summary.last_sleep_length == HOUR
-    assert summary.sleep_today == 4 * HOUR
-    assert summary.sleep_sessions_today == 4
+    # The session a person ended is the newest: its end counts like any other.
+    assert summary.last_sleep_start == _mid(6)
+    assert summary.last_sleep_end == _mid(6.5)
+    assert summary.last_sleep_length == 0.5 * HOUR
+    assert summary.sleep_today == 3.5 * HOUR
+    assert summary.sleep_sessions_today == 3
 
 
-def test_untrusted_edges_give_no_fell_asleep_or_woke_up() -> None:
+def test_a_nap_after_a_camera_session_moves_all_three_to_the_nap() -> None:
+    session = _log("auto_sleep", _mid(1), _mid(4))
+    nap = _log("sleep", _mid(7), _mid(8))
+
+    before = _summary(_records(session))
+    after = _summary(_records(session, nap))
+
+    assert (before.last_sleep_start, before.last_sleep_end) == (_mid(1), _mid(4))
+    assert before.last_sleep_length == 3 * HOUR
+    assert (after.last_sleep_start, after.last_sleep_end) == (_mid(7), _mid(8))
+    assert after.last_sleep_length == HOUR
+
+
+def test_an_untrusted_end_gives_no_end_and_no_length_but_still_a_start() -> None:
     records = _records(
-        _log("auto_sleep", REQUEST_START - 600, _mid(2)),
+        _log("auto_sleep", _mid(1), _mid(2)),
         _log("auto_sleep", _mid(22), REQUEST_END - 60),
     )
 
     summary = _summary(records)
 
-    assert summary.last_fell_asleep == _mid(22)
-    assert summary.last_woke_up == _mid(2)
-    # The interval that ended last has an untrusted end.
+    # The newest sleep's end may be where Nanit cut it: the older sleep's end
+    # doesn't stand in for it.
+    assert summary.last_sleep_start == _mid(22)
+    assert summary.last_sleep_end is None
     assert summary.last_sleep_length is None
 
 
@@ -359,8 +370,8 @@ def test_the_most_recent_interval_with_an_untrusted_start_has_no_length() -> Non
     summary = summarize_sleep(records, day_start=day_start, day_end=day_start + DAY, now=LIVE_NOW)
 
     assert summary.last_sleep_length is None
-    assert summary.last_fell_asleep is None
-    assert summary.last_woke_up == _mid(3)
+    assert summary.last_sleep_start is None
+    assert summary.last_sleep_end == _mid(3)
     assert summary.sleep_today == 2 * HOUR
     assert summary.sleep_sessions_today == 0
 
@@ -374,7 +385,7 @@ def test_an_earlier_interval_with_an_untrusted_start_leaves_the_latest_length() 
     summary = _summary(records)
 
     assert summary.last_sleep_length == 1.5 * HOUR
-    assert summary.last_fell_asleep == _mid(10)
+    assert summary.last_sleep_start == _mid(10)
 
 
 def test_today_stops_at_now_and_at_the_day_end() -> None:
@@ -529,6 +540,7 @@ def test_a_nap_begun_before_the_range_keeps_the_last_sleep_length() -> None:
 
     assert first.summary.last_sleep_length == 2 * HOUR
     assert second.summary.last_sleep_length == 2 * HOUR
+    assert (second.summary.last_sleep_start, second.summary.last_sleep_end) == (_ago(25), _ago(23))
     assert len(second.records) == 1
 
 
@@ -563,7 +575,8 @@ def test_an_older_sleep_in_the_new_answer_does_not_replace_a_newer_nap_kept() ->
     _first, second = _reads(_seed([nap, session]), _later([session]))
 
     assert second.summary.last_sleep_length == 24 * HOUR
-    assert second.summary.last_woke_up == _ago(9)
+    assert second.summary.last_sleep_start == _ago(25)
+    assert second.summary.last_sleep_end == _ago(1)
 
 
 def test_a_kept_nap_whose_uid_comes_back_is_replaced_by_the_new_copy() -> None:
@@ -663,11 +676,11 @@ def test_a_session_a_later_read_cuts_keeps_the_start_it_was_seen_with(cut_start:
 
     first, second, third = _reads(_seed([whole]), _later([cut]), _later([], now=NOW + 5 * HOUR))
 
-    assert first.summary.last_fell_asleep == _ago(30)
+    assert first.summary.last_sleep_start == _ago(30)
     for read in (second, third):
         assert [(r.start, r.start_trusted) for r in read.records] == [(_ago(30), True)]
         assert read.summary.last_sleep_length == 10 * HOUR
-        assert read.summary.last_fell_asleep == _ago(30)
+        assert read.summary.last_sleep_start == _ago(30)
 
 
 def test_a_session_returned_with_its_start_unchanged_keeps_it_trusted() -> None:
@@ -677,7 +690,7 @@ def test_a_session_returned_with_its_start_unchanged_keeps_it_trusted() -> None:
     _first, second = _reads(_seed([session]), _later([session]))
 
     assert second.summary.last_sleep_length == 4 * HOUR - 600
-    assert second.summary.last_fell_asleep == _ago(24) + 600
+    assert second.summary.last_sleep_start == _ago(24) + 600
 
 
 @pytest.mark.parametrize(
@@ -694,7 +707,7 @@ def test_a_session_whose_start_changed_does_not_get_its_old_start_back(moved_to:
 
     assert [(r.start, r.start_trusted) for r in second.records] == [(moved_to, False)]
     assert second.summary.last_sleep_length is None
-    assert second.summary.last_fell_asleep is None
+    assert second.summary.last_sleep_start is None
 
 
 @pytest.mark.parametrize(
@@ -778,7 +791,7 @@ def test_a_wider_read_trusts_a_start_an_earlier_narrow_one_did_not() -> None:
     assert [(r.start, r.start_trusted) for r in first.records] == [(start, False)]
     assert [(r.start, r.start_trusted) for r in second.records] == [(start, True)]
     assert second.summary.last_sleep_length == _ago(20) - start
-    assert second.summary.last_fell_asleep == start
+    assert second.summary.last_sleep_start == start
 
 
 def test_one_session_under_two_uids_is_kept_once() -> None:
@@ -815,9 +828,50 @@ def test_a_session_that_ended_before_the_range_is_kept() -> None:
 
     _first, second = _reads(_seed([session]), _later([]))
 
-    assert second.summary.last_fell_asleep == _ago(30)
-    assert second.summary.last_woke_up == _ago(26)
+    assert second.summary.last_sleep_start == _ago(30)
+    assert second.summary.last_sleep_end == _ago(26)
     assert second.summary.last_sleep_length == 4 * HOUR
+
+
+def test_an_older_sleeps_start_does_not_stand_in_for_the_newest_ones() -> None:
+    """The newest sleep begins too near the read's start to trust: no start, and no fallback."""
+    older = _log("auto_sleep", _ago(40), _ago(38), uid="c1")
+    # First returned by the later read, 10 minutes after that read's start.
+    newest = _log("auto_sleep", _ago(24) + 600, _ago(20), uid="c2")
+
+    _first, second = _reads(_seed([older]), _later([newest]))
+
+    assert [(r.start, r.start_trusted) for r in second.records] == [
+        (_ago(40), True),
+        (_ago(24) + 600, False),
+    ]
+    assert second.summary.last_sleep_start is None
+    assert second.summary.last_sleep_end == _ago(20)
+    assert second.summary.last_sleep_length is None
+
+
+def test_when_a_plan_ends_the_ranges_camera_sleep_goes_and_an_older_one_stays() -> None:
+    """Today's behavior, a known limit in the README.
+
+    Once a plan ends Nanit marks no session eligible. The next read drops the
+    camera sleep inside its range, but a kept session that ended before the
+    range isn't asked about, so it stays and the "last" values step back to
+    it. A change that reads the plan's own limit is meant to turn this around.
+    """
+    older = _log("auto_sleep", _ago(30), _ago(26), uid="c1")
+    last_night = _log("auto_sleep", _ago(14), _ago(5), uid="c2")
+    lapsed = _log("auto_sleep", _ago(14), _ago(5), uid="c2", status="not_eligible")
+
+    first, second = _reads(_seed([older, last_night]), _later([lapsed]))
+
+    assert first.summary.last_sleep_end == _ago(5)
+    assert first.summary.sleep_today == 7 * HOUR
+    assert [(r.start, r.end) for r in second.records] == [(_ago(30), _ago(26))]
+    assert second.summary.last_sleep_start == _ago(30)
+    assert second.summary.last_sleep_end == _ago(26)
+    assert second.summary.last_sleep_length == 4 * HOUR
+    assert second.summary.sleep_today == 0
+    assert second.summary.sleep_sessions_today == 0
 
 
 def test_a_record_is_kept_for_seven_days_after_it_ended() -> None:
@@ -833,7 +887,7 @@ def test_a_record_is_kept_for_seven_days_after_it_ended() -> None:
     assert len(first.records) == 1
     assert len(second.records) == 1
     assert third.records == ()
-    assert third.summary.last_woke_up is None
+    assert third.summary.last_sleep_end is None
 
 
 def test_a_kept_record_that_ends_after_now_is_dropped() -> None:

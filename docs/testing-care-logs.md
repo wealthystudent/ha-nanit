@@ -51,10 +51,8 @@ The app's own list rounds some amounts and drops seconds from nursing times, so 
 
 Then the sleep sensors, against the app's sleep list:
 
-- [ ] Five sleep sensors: Last fell asleep, Last woke up, Last sleep length, Sleep today, Sleep sessions today
-- [ ] Last fell asleep matches the start of the newest camera sleep that Nanit marks eligible (camera sleep needs an Insights plan, see the README), unless no poll saw that sleep whole (see the README)
-- [ ] Last woke up matches the newest end of an eligible camera sleep that the camera also ended (not one someone ended in the app)
-- [ ] Last sleep length matches the newest finished sleep's length (sleeps that overlap or touch count as one)
+- [ ] Five sleep sensors: Last sleep start, Last sleep end, Last sleep length, Sleep today, Sleep sessions today
+- [ ] Last sleep start, Last sleep end and Last sleep length match the start, end and length of the newest finished sleep: a camera sleep that Nanit marks eligible (camera sleep needs an Insights plan, see the README) or a nap logged by hand (sleeps that overlap or touch count as one). If it is a camera sleep no poll saw whole, Last sleep start and Last sleep length show unknown (see the README)
 - [ ] Sleep today and Sleep sessions today match today's sleep, counted from local midnight: a night that began before midnight adds only its part after midnight to the total, and counts as a session of the day it began
 
 The app groups a night its own way, so work today's total and count out from its list. If the account had no usable sleep from the last 7 days, the sleep sensors are added disabled: enable them under **Entities**.
@@ -96,7 +94,7 @@ The first import reads the whole history in the background, a few seconds for a 
 
 3. In the app, log a finished nap dated earlier today, with a gap before and after it to any other sleep (a nap that starts as another sleep ends counts as part of it)
 
-- [ ] Within about 5 minutes, at the next poll: **Sleep today** and **Sleep sessions today** go up by the nap, **Last sleep length** shows its length if it is the newest sleep, and **Last fell asleep** and **Last woke up** don't change
+- [ ] Within about 5 minutes, at the next poll: **Sleep today** and **Sleep sessions today** go up by the nap, and if it is the newest sleep, **Last sleep start**, **Last sleep end** and **Last sleep length** show its start, end and length
 - [ ] Once 5 minutes have passed since the calendar last fetched today, reopen it: it shows "Nap" with its length and when it was logged
 
 4. Delete that nap in the app

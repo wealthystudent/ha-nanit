@@ -249,17 +249,17 @@ def merged_intervals(records: Iterable[SleepRecord]) -> tuple[SleepInterval, ...
 class SleepSummary:
     """What the sleep sensors show, as Unix seconds and seconds.
 
-    ``last_fell_asleep`` is the latest trusted start of an eligible camera
-    or camera-started session, and ``last_woke_up`` the latest trusted end
-    of an eligible camera session (a session a person ended gives none).
-    ``last_sleep_length`` is the length of the merged interval that ended
-    most recently, None when its start or end can't be trusted.
-    ``sleep_today`` is the sleep inside the local day so far and
-    ``sleep_sessions_today`` the merged intervals that started in it.
+    ``last_sleep_start``, ``last_sleep_end`` and ``last_sleep_length``
+    describe one sleep: the merged interval that ended most recently,
+    whether a camera session, a nap logged by hand, or both joined. The
+    start is None when it can't be trusted, the end likewise, and the
+    length when either can't. ``sleep_today`` is the sleep inside the local
+    day so far and ``sleep_sessions_today`` the merged intervals that
+    started in it.
     """
 
-    last_fell_asleep: float | None = None
-    last_woke_up: float | None = None
+    last_sleep_start: float | None = None
+    last_sleep_end: float | None = None
     last_sleep_length: float | None = None
     sleep_today: float = 0.0
     sleep_sessions_today: int = 0
@@ -289,19 +289,20 @@ def summarize_sleep(
 ) -> SleepSummary:
     """Return what the sleep sensors show for a set of records.
 
-    ``day_start`` and ``day_end`` bound the local day (Unix seconds). Fell
-    asleep and woke up come from the records themselves, not the merged
-    intervals: a camera session inside a longer nap still gives its own.
+    ``day_start`` and ``day_end`` bound the local day (Unix seconds). The
+    start, the end and the length all come from the last merged interval,
+    so the three describe the same sleep. An older sleep never stands in
+    for a start or an end that can't be trusted.
     """
-    records = tuple(records)
-    fell_asleep = max((r.start for r in records if r.from_camera and r.start_trusted), default=None)
-    woke_up = max(
-        (r.end for r in records if r.source is SleepSource.CAMERA and r.end_trusted),
-        default=None,
-    )
     intervals = merged_intervals(records)
-    last = intervals[-1] if intervals else None
-    length = last.length if last is not None and last.start_trusted and last.end_trusted else None
+    start: float | None = None
+    end: float | None = None
+    length: float | None = None
+    if intervals:
+        last = intervals[-1]
+        start = last.start if last.start_trusted else None
+        end = last.end if last.end_trusted else None
+        length = last.length if last.start_trusted and last.end_trusted else None
     # A record with an untrusted start still counts from the start it has.
     today_end = min(day_end, now)
     today = sum(
@@ -310,8 +311,8 @@ def summarize_sleep(
     )
     sessions = sum(day_start <= interval.start < day_end for interval in intervals)
     return SleepSummary(
-        last_fell_asleep=fell_asleep,
-        last_woke_up=woke_up,
+        last_sleep_start=start,
+        last_sleep_end=end,
         last_sleep_length=length,
         sleep_today=today,
         sleep_sessions_today=sessions,

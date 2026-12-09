@@ -38,8 +38,9 @@ package = false
 # up a system 3.14.0/3.14.1, which is below requires-python and would fail the
 # sync instead of downloading a newer 3.14.
 python-preference = "only-managed"
-# Floor for contributors; CI pins the exact version in setup-uv.
-required-version = ">=0.12.14"
+# Floor for contributors; CI pins the exact version in setup-uv. Below 0.13.4
+# uv trusts a CA root with compromised intermediates (GHSA-hq85-5cpj-mr62).
+required-version = ">=0.13.4"
 # Home Assistant 2026.10 pins Pillow 12.3.0, which has known vulnerabilities
 # (fixed in 13.0.0). Pillow only reaches the dev and test environment through
 # Home Assistant; users run their own HA's Pillow. Drop this once the newest

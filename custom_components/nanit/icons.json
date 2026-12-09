@@ -72,7 +72,7 @@
       "sleep_state_since": {
         "default": "mdi:clock-start"
       },
-      "last_woke_up": {
+      "wake_window_start": {
         "default": "mdi:weather-sunset-up"
       },
       "woke_for_the_day": {

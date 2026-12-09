@@ -46,6 +46,7 @@ from .const import (
     NIGHT_MIN_HOURS,
     NIGHT_REJOIN_HOURS,
     NIGHT_START_HOUR,
+    SLEEP_EVENT_DELAY_MINUTES,
     SLEEP_LOG_HOURS,
     SLEEP_MERGE_MINUTES,
 )
@@ -94,7 +95,7 @@ class SleepDay:
     until it has. ``bedtime`` is the start of the newest night, tonight's
     once it has begun. ``last_night`` is the newest night that has ended.
     ``naps`` are today's blocks after the night, the last one possibly still
-    going.
+    going (its ``end`` is None).
     """
 
     last_woke: datetime | None = None
@@ -105,8 +106,13 @@ class SleepDay:
 
     @property
     def nap_sleep(self) -> timedelta:
-        """Return the time asleep in today's naps."""
-        return sum((nap.asleep for nap in self.naps), timedelta())
+        """Return the time asleep in today's naps that have ended.
+
+        A nap still going counts once it ends: its wake reaches the timeline
+        about 15 minutes late, so counting it up to now would add minutes
+        and then take them back.
+        """
+        return sum((nap.asleep for nap in self.naps if nap.end is not None), timedelta())
 
 
 @dataclass(frozen=True)
@@ -247,9 +253,11 @@ def build_sleep_day(
       in the morning (a feed, then back to sleep). An earlier block that
       starts from BEDTIME_FROM_HOUR and ends within BEDTIME_REJOIN_MINUTES
       of the night's start joins it too (a wake early in the night).
-    - A night is over once no sleep starting now could join it any more, or,
-      in the morning, once the baby is out of bed. Its end is when the baby
-      woke for the day, so that time is never shown and then taken back.
+    - A night is over once no sleep could join it any more, judged as of
+      SLEEP_EVENT_DELAY_MINUTES ago, so that sleep which would join it has
+      reached the timeline by then. Its end is when the baby woke for the
+      day, so that time is never shown and then taken back. Being out of bed
+      doesn't end it: a feed, then back to bed, is common in the morning too.
     - Naps are the blocks that start today after the baby woke for the day
       (or after NIGHT_END_HOUR before then).
     - ``logged`` is sleep a parent logged by hand (start, end and time
@@ -257,7 +265,7 @@ def build_sleep_day(
       see. One that overlaps sleep the camera saw is left out, since the
       camera's times are the exact ones. The others count as naps by the
       same rule, and one that ended later than the camera's last wake moves
-      *Last woke up*.
+      *Wake window start*.
     """
     tz = now.tzinfo
     events = tuple(events)
@@ -323,17 +331,15 @@ def build_sleep_day(
             wakings=block.periods - 1,
         )
 
-    newest = max(events, key=order_event, default=None)
-    out_of_bed = newest is not None and sleep_state_of(newest) == SLEEP_STATE_OUT_OF_BED
+    # Every event up to here has reached the timeline, and sleep starting
+    # from here on can join a night only within a time that shrinks through
+    # the morning, so a night over as of here stays over.
+    settled = now - timedelta(minutes=SLEEP_EVENT_DELAY_MINUTES)
 
     def over(night: _Block) -> bool:
         if night.end is None:
             return False
-        if now.timestamp() - night.end >= _rejoin_seconds(now):
-            return True
-        # In the morning, being taken out of bed after waking ends it too;
-        # at night it is often a feed.
-        return out_of_bed and not _in_night_window(local(night.end))
+        return settled.timestamp() - night.end >= _rejoin_seconds(settled)
 
     seen = [*blocks]
     for start, end, asleep in logged:

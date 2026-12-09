@@ -484,8 +484,8 @@
       "sleep_state_since": {
         "name": "Sleep state since"
       },
-      "last_woke_up": {
-        "name": "Last woke up"
+      "wake_window_start": {
+        "name": "Wake window start"
       },
       "woke_for_the_day": {
         "name": "Woke for the day"

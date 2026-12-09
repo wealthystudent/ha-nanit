@@ -517,19 +517,6 @@
       'unique_id': 'cam_1_humidity',
     }),
     dict({
-      'class': 'NanitSleepDaySensor',
-      'device_class': <SensorDeviceClass.TIMESTAMP: 'timestamp'>,
-      'device_identifiers': list([
-        tuple(
-          'nanit',
-          'cam_1',
-        ),
-      ]),
-      'entity_category': None,
-      'translation_key': 'last_woke_up',
-      'unique_id': 'cam_1_last_woke_up',
-    }),
-    dict({
       'class': 'NanitSensor',
       'device_class': <SensorDeviceClass.ILLUMINANCE: 'illuminance'>,
       'device_identifiers': list([
@@ -619,6 +606,19 @@
       'entity_category': None,
       'translation_key': None,
       'unique_id': 'cam_1_temperature',
+    }),
+    dict({
+      'class': 'NanitSleepDaySensor',
+      'device_class': <SensorDeviceClass.TIMESTAMP: 'timestamp'>,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': None,
+      'translation_key': 'wake_window_start',
+      'unique_id': 'cam_1_wake_window_start',
     }),
     dict({
       'class': 'NanitNetworkSensor',

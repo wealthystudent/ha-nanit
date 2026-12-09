@@ -108,6 +108,11 @@ MORNING_END_HOUR = 8
 MORNING_REJOIN_MINUTES = 60
 BEDTIME_FROM_HOUR = 18
 BEDTIME_REJOIN_MINUTES = 60
+# How late a sleep event can reach the integration: Nanit adds it up to 22
+# minutes after it happens, and the next poll is up to ACTIVITY_POLL_INTERVAL
+# after that. The night is judged as of this long ago, so sleep that would
+# have joined it has arrived before it is called over.
+SLEEP_EVENT_DELAY_MINUTES = 30
 
 # Config Keys
 CONF_MFA_CODE = "mfa_code"

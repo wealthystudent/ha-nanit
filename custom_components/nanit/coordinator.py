@@ -461,8 +461,9 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
                 end = log.timestamp + log.duration_s
             if end is None or end <= log.timestamp:
                 continue
-            asleep = log.net_duration_s if log.net_duration_s is not None else end - log.timestamp
-            naps.append((log.timestamp, end, asleep))
+            # Not Nanit's net duration: what it measures isn't clear (it has
+            # been seen at twice a nap's length).
+            naps.append((log.timestamp, end, end - log.timestamp))
         return naps
 
 

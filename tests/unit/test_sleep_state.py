@@ -721,6 +721,7 @@ def test_a_nap_still_going() -> None:
         SleepBlock(start=_at(6, 10, 0), end=None, asleep=timedelta(minutes=40), wakings=0),
     )
     assert day.last_woke == _at(6, 7, 49)
+    assert day.nap_sleep == timedelta()  # counted once it ends
 
 
 def test_tonight_becomes_the_bedtime_once_it_is_a_night() -> None:
@@ -843,8 +844,10 @@ def test_a_feed_out_of_bed_at_night_is_not_the_end_of_the_night() -> None:
 def test_a_wake_before_four_ends_the_night_once_no_sleep_can_join_it() -> None:
     events = _timeline((_at(5, 19, 0), "FELL_ASLEEP"), (_at(6, 3, 30), "WOKE_UP"))
 
-    assert build_sleep_day(events, _at(6, 4, 10)).woke_for_day is None
-    assert build_sleep_day(events, _at(6, 4, 30)).woke_for_day == _at(6, 3, 30)
+    # From 04:00 sleep within the hour still joins it, and its event can be
+    # half an hour late: over at 04:30, known at 05:00.
+    assert build_sleep_day(events, _at(6, 4, 59)).woke_for_day is None
+    assert build_sleep_day(events, _at(6, 5, 0)).woke_for_day == _at(6, 3, 30)
 
 
 @pytest.mark.parametrize(
@@ -852,11 +855,13 @@ def test_a_wake_before_four_ends_the_night_once_no_sleep_can_join_it() -> None:
     [
         # Woke at 06:53: back asleep at 07:06 could still follow.
         (8, _at(6, 6, 55), None),
-        # Woke at 07:49: sleep could still join it until 08:00...
+        # Woke at 07:49: sleep could still join it until 08:00, and its
+        # event could take another half hour to arrive...
         (10, _at(6, 7, 55), None),
-        (10, _at(6, 8, 0), _at(6, 7, 49)),
-        # ...unless she is out of bed.
-        (11, _at(6, 8, 20), _at(6, 7, 49)),
+        (10, _at(6, 8, 29), None),
+        (10, _at(6, 8, 30), _at(6, 7, 49)),
+        # ...out of bed or not.
+        (11, _at(6, 8, 20), None),
     ],
 )
 def test_woke_for_the_day_is_not_shown_then_taken_back(
@@ -865,10 +870,70 @@ def test_woke_for_the_day_is_not_shown_then_taken_back(
     assert build_sleep_day(REAL_MORNING[:seen], now).woke_for_day == expected
 
 
-def test_out_of_bed_in_the_morning_ends_the_night_at_once() -> None:
-    events = [*REAL_MORNING[:10], _event("out", "REMOVED", _at(6, 7, 52).timestamp())]
+# The night and morning of 2026-12-07 to 08 as the sensors saw them: a feed
+# out of bed at 05:25, back to bed, awake at 07:00 and 07:53, back to sleep
+# before 08:00, and up for the day at 08:57. Before it, the night of the 6th
+# to the 7th. Woke for the day read 05:25, unknown, 05:25, unknown, 07:53,
+# unknown, then 08:57, and Night sleep went back to the night before.
+FLIPPING_MORNING = _timeline(
+    (_at(6, 20, 40), "FELL_ASLEEP"),
+    (_at(7, 8, 30), "WOKE_UP"),
+    (_at(7, 8, 35), "REMOVED"),
+    (_at(7, 13, 0), "FELL_ASLEEP"),
+    (_at(7, 13, 50), "WOKE_UP"),
+    (_at(7, 19, 15), "FELL_ASLEEP"),
+    (_at(8, 4, 21), "WOKE_UP"),
+    (_at(8, 4, 35), "FELL_ASLEEP"),
+    (_at(8, 5, 25), "WOKE_UP"),
+    (_at(8, 5, 28), "REMOVED"),
+    (_at(8, 6, 5), "PUT_IN_BED"),
+    (_at(8, 6, 8), "REMOVED"),
+    (_at(8, 6, 15), "PUT_IN_BED"),
+    (_at(8, 6, 20), "FELL_ASLEEP"),
+    (_at(8, 7, 0), "WOKE_UP"),
+    (_at(8, 7, 5), "FELL_ASLEEP"),
+    (_at(8, 7, 53), "WOKE_UP"),
+    (_at(8, 7, 54), "REMOVED"),
+    (_at(8, 7, 58), "PUT_TO_SLEEP"),
+    (_at(8, 8, 57), "WOKE_UP"),
+    (_at(8, 9, 0), "REMOVED"),
+    (_at(8, 11, 0), "FELL_ASLEEP"),
+    (_at(8, 11, 45), "WOKE_UP"),
+)
 
-    assert build_sleep_day(events, _at(6, 7, 55)).woke_for_day == _at(6, 7, 49)
+
+def _replay(events: list[Any], start: datetime, end: datetime, delay: int) -> list[SleepDay]:
+    """Return the summary every minute, each event arriving ``delay`` minutes late."""
+    days = []
+    now = start
+    while now <= end:
+        arrived = now - timedelta(minutes=delay)
+        days.append(build_sleep_day([e for e in events if e.timestamp <= arrived.timestamp()], now))
+        now += timedelta(minutes=1)
+    return days
+
+
+@pytest.mark.parametrize("delay", [4, 15, 22])
+def test_a_morning_of_feeds_out_of_bed_gives_one_woke_for_the_day(delay: int) -> None:
+    days = _replay(FLIPPING_MORNING, _at(8, 3, 0), _at(8, 13, 0), delay)
+
+    woke = [day.woke_for_day for day in days]
+    shown = woke[next(i for i, at in enumerate(woke) if at is not None) :]
+    assert set(shown) == {_at(8, 8, 57)}
+    # Night sleep moves from the 6th's night to the 7th's, never back.
+    nights = [day.last_night.start for day in days if day.last_night is not None]
+    assert nights == sorted(nights)
+    assert nights[-1] == _at(7, 19, 15)
+    assert nights[0] == _at(6, 20, 40)
+
+
+@pytest.mark.parametrize("delay", [4, 15, 22])
+def test_nap_sleep_today_never_goes_down(delay: int) -> None:
+    days = _replay(FLIPPING_MORNING, _at(8, 9, 0), _at(8, 13, 0), delay)
+
+    minutes = [day.nap_sleep for day in days]
+    assert minutes == sorted(minutes)
+    assert minutes[-1] == timedelta(minutes=45)
 
 
 def test_naps_logged_by_hand_count_beside_the_cameras() -> None:
@@ -1045,7 +1110,7 @@ def test_summary_sensors_show_the_day() -> None:
     )
     status = SleepStatus(day=day)
 
-    assert _day_sensor("last_woke_up", status).native_value == _at(6, 7, 49)
+    assert _day_sensor("wake_window_start", status).native_value == _at(6, 7, 49)
     assert _day_sensor("woke_for_the_day", status).native_value == _at(6, 7, 49)
     assert _day_sensor("bedtime", status).native_value == _at(5, 18, 52)
     night = _day_sensor("night_sleep", status)
@@ -1059,9 +1124,9 @@ def test_summary_sensors_show_the_day() -> None:
     naps = _day_sensor("naps_today", status)
     assert naps.native_value == 1
     assert naps.extra_state_attributes == {
-        "naps": [{"start": "2026-12-06T10:00:00-07:00", "end": None, "minutes": 40}]
+        "naps": [{"start": "2026-12-06T10:00:00-07:00", "end": None, "minutes": None}]
     }
-    assert _day_sensor("nap_sleep_today", status).native_value == 40
+    assert _day_sensor("nap_sleep_today", status).native_value == 0
     assert _day_sensor("woke_for_the_day", status).extra_state_attributes is None
 
 

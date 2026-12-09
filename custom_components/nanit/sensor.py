@@ -358,13 +358,15 @@ def _night_attrs(day: SleepDay) -> SleepAttributes:
 
 
 def _nap(nap: SleepBlock) -> dict[str, str | int | None]:
-    return {"start": _iso(nap.start), "end": _iso(nap.end), "minutes": _whole_minutes(nap.asleep)}
+    # A nap still going has no minutes yet, as in Nap sleep today.
+    minutes = _whole_minutes(nap.asleep) if nap.end is not None else None
+    return {"start": _iso(nap.start), "end": _iso(nap.end), "minutes": minutes}
 
 
 SLEEP_DAY_SENSORS: tuple[NanitSleepDaySensorDescription, ...] = (
     NanitSleepDaySensorDescription(
-        key="last_woke_up",
-        translation_key="last_woke_up",
+        key="wake_window_start",
+        translation_key="wake_window_start",
         device_class=SensorDeviceClass.TIMESTAMP,
         value_fn=lambda day: day.last_woke,
     ),

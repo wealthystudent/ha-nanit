@@ -611,6 +611,7 @@ long-standing maintainer; the 2025 tj-actions compromise from a stolen token).
 ### 25.6 — Merge and Release
 - [ ] The head commit that merges is the one reviewed (approvals are dismissed on push, but check the SHA)
 - [ ] The release label matches the change
+- [ ] Before approving the `pypi` gate, the commits the release ships (`just release` → Approve release lists them) are all reviewed merges
 
 **ha-nanit specific**: `main` needs an approval from a code owner who didn't write the PR, so neither maintainer merges alone, and the paths above need the owner. `tools/security_scan.py` runs as `Security Scan` on every PR from the base branch, so a PR can't change the scan that judges it. It is a first pass, not a verdict: a clean scan never replaces reading the diff.
 

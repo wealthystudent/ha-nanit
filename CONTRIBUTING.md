@@ -75,7 +75,7 @@ for the probing tools (`just events`, `just probe`, `just network`,
    - **Changelog**: what users will notice, in plain sentences. It becomes the release notes. Write `none` if users won't notice (refactors, tests, CI).
    - **How I tested this**: your live test under `### Live test`, then the `just verify` receipt, unchanged.
    - **AI use**: `none`, or the tool and how you used it.
-7. If the change should ship, it needs a label: `release:patch` (fixes), `release:minor` (features) or `release:major` (breaking). Maintainers add it themselves; from a fork, suggest one in the description and a maintainer adds it. Merging a labelled PR publishes a beta automatically.
+7. If the change should ship, it needs a label: `release:patch` (fixes), `release:minor` (features) or `release:major` (breaking). Maintainers add it themselves; from a fork, suggest one in the description and a maintainer adds it. Merging a labelled PR builds a beta, which the owner then approves for release.
 8. CI must pass: `CI OK` (lint, types, tests, drift checks, hassfest), `PR Metadata` (title, description and signed commits) and `Security Scan` (what the change adds, for the reviewer). Fix in the same branch, push, and run `just verify` again before you ask for review.
 9. A maintainer who didn't write the change reviews and squash-merges it. Changes to CI, tooling, dependencies and agent rules need the owner (see `.github/CODEOWNERS`). Name every added or bumped dependency in the description with a reason. The branch is deleted automatically.
 

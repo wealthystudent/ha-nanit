@@ -10,8 +10,9 @@ who logged each entry" option is on.
 
 Sleep is shown too, as care_log_sleep allows: a nap logged by hand as it
 was logged, and a camera session marked eligible only as some request
-returned it whole. Each kind has its own list, so sleep never takes part in
-choosing one copy of a care entry.
+returned it whole. Camera sleep shows only while Nanit marks it eligible,
+which needs an Insights plan. Each kind has its own list, so sleep never
+takes part in choosing one copy of a care entry.
 """
 
 from __future__ import annotations

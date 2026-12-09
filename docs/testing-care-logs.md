@@ -4,7 +4,7 @@ Step-by-step guide to check the care log and sleep sensors, the calendar and the
 
 **Related:** PR #220, Issue #49
 
-You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed), some entries from the last few days, and a night the camera saw, ideally last night. Part 6 logs a test diaper change and a test nap in the Nanit app and deletes them again; nothing else changes your data.
+You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed for care logs and naps logged by hand, but camera sleep needs one), some entries from the last few days, and a night the camera saw, ideally last night. Part 6 logs a test diaper change and a test nap in the Nanit app and deletes them again; nothing else changes your data.
 
 ---
 
@@ -52,7 +52,7 @@ The app's own list rounds some amounts and drops seconds from nursing times, so 
 Then the sleep sensors, against the app's sleep list:
 
 - [ ] Five sleep sensors: Last fell asleep, Last woke up, Last sleep length, Sleep today, Sleep sessions today
-- [ ] Last fell asleep matches the start of the newest camera sleep that Nanit marks eligible (on the tested account, those of the last few days), unless no poll saw that sleep whole (see the README)
+- [ ] Last fell asleep matches the start of the newest camera sleep that Nanit marks eligible (camera sleep needs an Insights plan, see the README), unless no poll saw that sleep whole (see the README)
 - [ ] Last woke up matches the newest end of an eligible camera sleep that the camera also ended (not one someone ended in the app)
 - [ ] Last sleep length matches the newest finished sleep's length (sleeps that overlap or touch count as one)
 - [ ] Sleep today and Sleep sessions today match today's sleep, counted from local midnight: a night that began before midnight adds only its part after midnight to the total, and counts as a session of the day it began

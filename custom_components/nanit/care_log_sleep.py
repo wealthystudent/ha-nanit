@@ -4,9 +4,14 @@ Nanit's calendar returns three kinds of sleep record. ``auto_sleep`` is a
 session the camera detected, ``semi_auto_sleep`` one the camera started and
 a person ended, and ``sleep`` a nap a person logged by hand. The two camera
 kinds carry a status, and only an ``eligible`` one is used, in any way: the
-integration follows that mark and never looks at the account's plan. A
-record is used only when it has a start and an end after it, and an end
-that is not in the future (an unfinished session is left for a later read).
+integration follows that mark and never looks at the account's plan. As
+far as has been seen, Nanit marks an ``auto_sleep`` session eligible only
+as far back as the account's Insights plan reaches, and none once the plan
+has ended; the one ``semi_auto_sleep`` row seen was eligible well past
+that. A camera row with no status, such as a ``semi_auto_sleep`` without
+one, is left out on purpose, like one marked ``not_eligible``. A record is
+used only when it has a start and an end after it, and an end that is not
+in the future (an unfinished session is left for a later read).
 
 Nanit returns a nap when it began inside the range asked for, and a camera
 session when any part of it lies inside the range. A session that reaches
@@ -148,6 +153,7 @@ def camera_record(
     returned the row (Unix seconds); ``now`` is when it was read.
     """
     source = _SOURCES.get(log.log_type)
+    # Only what Nanit marks eligible counts; a row with no status is left out on purpose.
     if source is None or source is SleepSource.MANUAL or log.status != SLEEP_ELIGIBLE:
         return None
     if (span := _usable_span(log, now)) is None:

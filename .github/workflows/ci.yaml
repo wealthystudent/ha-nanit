@@ -41,7 +41,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.5" # at or above required-version in pyproject.toml
           enable-cache: true
 
       - name: Install dependencies
@@ -67,7 +67,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.5" # at or above required-version in pyproject.toml
           enable-cache: true
 
       - name: Install dependencies
@@ -89,7 +89,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.5" # at or above required-version in pyproject.toml
           enable-cache: true
 
       - name: Install dependencies
@@ -110,7 +110,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.5" # at or above required-version in pyproject.toml
           enable-cache: true
 
       - name: Install dependencies
@@ -214,7 +214,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.14" # at or above required-version in pyproject.toml
+          version: "0.13.5" # at or above required-version in pyproject.toml
 
       - name: zizmor
         env:

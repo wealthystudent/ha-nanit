@@ -72,7 +72,7 @@ from .const import (
     DOMAIN,
     NETWORK_POLL_INTERVAL,
 )
-from .sleep_state import SleepStatus, sleep_status, update_sleep_log
+from .sleep_state import SleepStatus, build_sleep_day, sleep_status, update_sleep_log
 
 if TYPE_CHECKING:
     from aionanit import NanitCamera
@@ -282,7 +282,8 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
     range when it arrives, however much motion and sound come with it. The
     state changes go into a log of the last SLEEP_LOG_HOURS
     (``update_sleep_log``), and the state is the newest one in it
-    (``sleep_status``).
+    (``sleep_status``), and the day's summary is built from it
+    (``build_sleep_day``).
 
     It reads the newest entries again instead when the last good poll is
     older than ACTIVITY_FEED_GAP (the range would no longer cover what
@@ -418,7 +419,52 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self._held_until = self._held_status = self._held_retry_after = None
         self._last_good = now
         self._log = update_sleep_log(self._log, events, now, complete_after)
-        return sleep_status(self._log.values())
+        status = sleep_status(self._log.values())
+        day = build_sleep_day(self._log.values(), dt_util.now(), self._logged_naps())
+        return SleepStatus(event=status.event, day=day)
+
+    def watch_care_logs(self, care: NanitCareLogCoordinator) -> None:
+        """Rebuild the day's summary whenever the baby's Care Logs update.
+
+        So a nap logged in the app counts as soon as the Care Log reader has
+        it, rather than at the next poll of the timeline. It also rebuilds
+        once straight away, in case the reader has polled since the
+        timeline's last fetch. The state is left alone, and so is the poll
+        schedule.
+        """
+
+        @callback
+        def rebuild() -> None:
+            if self.data is None:
+                return
+            day = build_sleep_day(self._log.values(), dt_util.now(), self._logged_naps())
+            if day != self.data.day:
+                self.data = SleepStatus(event=self.data.event, day=day)
+                self.async_update_listeners()
+
+        self.config_entry.async_on_unload(care.async_add_listener(rebuild))
+        rebuild()
+
+    def _logged_naps(self) -> list[tuple[float, float, float]]:
+        """Return the sleep parents logged in the Care Logs: start, end and time asleep.
+
+        Read from the baby's Care Log reader, as of its last poll.
+        """
+        care = self._hub.care_log_coordinators.get(self.baby.uid)
+        data = care.data if care is not None else None
+        if data is None:
+            return []
+        naps = []
+        for log in data.logged_sleep:
+            end = log.end_timestamp
+            if end is None and log.duration_s is not None:
+                end = log.timestamp + log.duration_s
+            if end is None or end <= log.timestamp:
+                continue
+            # Not Nanit's net duration: what it measures isn't clear (it has
+            # been seen at twice a nap's length).
+            naps.append((log.timestamp, end, end - log.timestamp))
+        return naps
 
 
 class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):
@@ -481,6 +527,8 @@ CARE_LOG_DIAPER = "diaper_change"
 CARE_LOG_BOTTLE = "bottle_feed"
 CARE_LOG_NURSING = "nursing"
 CARE_LOG_PUMPING = "pumping"
+# Sleep a parent logged by hand: a nap the camera may not have seen.
+CARE_LOG_SLEEP = "sleep"
 CARE_LOG_TYPES = frozenset({CARE_LOG_DIAPER, CARE_LOG_BOTTLE, CARE_LOG_NURSING, CARE_LOG_PUMPING})
 
 # The fetch runs a little past now, so an entry logged for a few minutes
@@ -554,7 +602,9 @@ class CareLogData:
     before it is no longer known and the next fetch has to look back as far
     as the first one did.
 
-    The fields above hold the kinds in ``CARE_LOG_TYPES``.
+    The fields above hold the kinds in ``CARE_LOG_TYPES``. ``logged_sleep``
+    holds the sleep entries (naps) parents logged by hand that the last fetch
+    returned, for the sleep summary: the camera only sees sleep in the crib.
     ``request_coverage`` is the range the last fetch asked for. When it is
     known, every row, of any kind, is checked against it before a copy is
     chosen per uid: one dated outside it is left out, so it never displaces
@@ -568,6 +618,7 @@ class CareLogData:
     before_window: Mapping[str, CareLog] = field(default_factory=dict)
     needs_seed: bool = False
     request_coverage: CareLogRequestCoverage | None = None
+    logged_sleep: tuple[CareLog, ...] = ()
 
 
 def _order(log: CareLog) -> tuple[float, str]:
@@ -654,6 +705,12 @@ def build_care_log_data(
         before_window=before_window,
         needs_seed=needs_seed,
         request_coverage=request_coverage,
+        logged_sleep=tuple(
+            sorted(
+                (log for log in fetched.values() if log.log_type == CARE_LOG_SLEEP),
+                key=_order,
+            )
+        ),
     )
 
 

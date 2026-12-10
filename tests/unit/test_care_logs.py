@@ -143,11 +143,13 @@ def test_summary_counts_the_whole_local_day_when_the_clocks_go_back() -> None:
     assert data.today == (late_evening,)
 
 
-def test_summary_leaves_out_sleep() -> None:
-    data = _summary([_log("s1", "auto_sleep", 60), _log("s2", "sleep", 120)])
+def test_summary_leaves_out_sleep_but_keeps_logged_naps_for_the_sleep_summary() -> None:
+    nap = _log("s2", "sleep", 120)
+    data = _summary([_log("s1", "auto_sleep", 60), nap])
 
     assert data.latest == {}
     assert data.today == ()
+    assert data.logged_sleep == (nap,)
 
 
 def test_later_poll_falls_back_to_entries_before_its_window() -> None:

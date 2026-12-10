@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -34,12 +35,20 @@ from custom_components.nanit.const import (
 from custom_components.nanit.coordinator import NanitActivityCoordinator
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nanit.hub import NanitHub
-from custom_components.nanit.sensor import NanitSleepStateSensor, NanitSleepStateSinceSensor
+from custom_components.nanit.sensor import (
+    SLEEP_DAY_SENSORS,
+    NanitSleepDaySensor,
+    NanitSleepStateSensor,
+    NanitSleepStateSinceSensor,
+)
 from custom_components.nanit.sleep_state import (
     SLEEP_STATE_ASLEEP,
     SLEEP_STATE_AWAKE,
     SLEEP_STATE_OUT_OF_BED,
+    SleepBlock,
+    SleepDay,
     SleepStatus,
+    build_sleep_day,
     sleep_state_of,
     sleep_status,
     update_sleep_log,
@@ -51,6 +60,7 @@ _models = importlib.import_module("aionanit.models")
 ActivityEvent = _models.ActivityEvent
 ActivityFeed = _models.ActivityFeed
 Baby = _models.Baby
+CareLog = _models.CareLog
 
 
 def _feed(events: list[Any], rows: int | None = None) -> Any:
@@ -84,6 +94,7 @@ def _coordinator(
     hub = MagicMock()
     hub.client.async_get_activity_events = fetch
     hub.client.async_get_activity_feed = feed or AsyncMock(return_value=_feed([]))
+    hub.care_log_coordinators = {}
     baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     return NanitActivityCoordinator(hass, _entry(hass), hub, baby)
 
@@ -259,6 +270,21 @@ async def test_an_event_recorded_late_is_still_in_range(hass: HomeAssistant) -> 
     await coordinator.async_refresh()
 
     assert coordinator.data.state == SLEEP_STATE_AWAKE
+
+
+async def test_poll_works_out_the_day(hass: HomeAssistant) -> None:
+    now = dt_util.utcnow().timestamp()
+    fetch = AsyncMock(
+        return_value=[
+            _event("a", "FELL_ASLEEP", now - 3600),
+            _event("b", "WOKE_UP", now - 600),
+        ]
+    )
+    coordinator = _coordinator(hass, fetch)
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data.day.last_woke == datetime.fromtimestamp(now - 600, UTC)
 
 
 async def test_an_event_withdrawn_from_the_range_is_dropped(hass: HomeAssistant) -> None:
@@ -469,6 +495,11 @@ def test_sensors_show_the_state_and_its_start() -> None:
     assert state.native_value == SLEEP_STATE_ASLEEP
     assert since.unique_id == "cam_1_sleep_state_since"
     assert since.native_value == datetime.fromtimestamp(1700000000.0, UTC)
+    # In local time, like the other attribute times.
+    assert state.extra_state_attributes == {
+        "event": "visit_fell_asleep",
+        "event_time": dt_util.as_local(datetime.fromtimestamp(1700000000.0, UTC)).isoformat(),
+    }
 
 
 @pytest.mark.parametrize(
@@ -496,6 +527,7 @@ def test_sensors_are_unknown_without_a_state(status: SleepStatus | None) -> None
 
     assert NanitSleepStateSensor(coordinator).native_value is None
     assert NanitSleepStateSinceSensor(coordinator).native_value is None
+    assert NanitSleepStateSensor(coordinator).extra_state_attributes is None
 
 
 # --- setup --------------------------------------------------------------------
@@ -552,6 +584,28 @@ async def test_failed_first_fetch_keeps_the_coordinator(
     await hub.async_close()
 
 
+async def test_a_kept_coordinator_watches_the_care_logs(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    activity = MagicMock(async_config_entry_first_refresh=AsyncMock())
+    hub = await _setup_hub(hass, activity)
+
+    care = hub.camera_data[MOCK_BABY_1.camera_uid].care_log_coordinator
+    assert care is not None
+    activity.watch_care_logs.assert_called_once_with(care)
+    await hub.async_close()
+
+
+async def test_a_refused_timeline_does_not_watch_the_care_logs(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    activity = _failed_activity(NanitRequestRefused("Activity events fetch", 403))
+    hub = await _setup_hub(hass, activity)
+
+    activity.watch_care_logs.assert_not_called()
+    await hub.async_close()
+
+
 async def test_slow_first_fetch_does_not_fail_the_camera(
     hass: HomeAssistant, mock_nanit_client: MagicMock
 ) -> None:
@@ -586,6 +640,504 @@ async def test_auth_failure_at_setup_propagates(
         with pytest.raises(ConfigEntryAuthFailed):
             await hub.async_setup()
     await hub.async_close()
+
+
+# --- the day's summary --------------------------------------------------------
+
+DENVER = ZoneInfo("America/Denver")
+
+
+def _at(day: int, hour: int, minute: int = 0) -> datetime:
+    return datetime(2026, 12, day, hour, minute, tzinfo=DENVER)
+
+
+def _timeline(*rows: tuple[datetime, str]) -> list[Any]:
+    return [_event(f"e{i}", key, at.timestamp()) for i, (at, key) in enumerate(rows)]
+
+
+# The morning the sensor was first checked against the Nanit app, which said
+# she woke for the day at 7:49. The night before it is made up: a bedtime,
+# one waking, and a feed out of bed before the 05:59 the app showed.
+REAL_MORNING = _timeline(
+    (_at(5, 18, 40), "PUT_IN_BED"),
+    (_at(5, 18, 52), "FELL_ASLEEP"),
+    (_at(6, 1, 10), "WOKE_UP"),
+    (_at(6, 1, 25), "FELL_ASLEEP"),
+    (_at(6, 5, 20), "REMOVED"),
+    (_at(6, 5, 59), "PUT_IN_BED"),
+    (_at(6, 6, 1), "FELL_ASLEEP"),
+    (_at(6, 6, 53), "WOKE_UP"),
+    (_at(6, 7, 6), "FELL_ASLEEP"),
+    (_at(6, 7, 49), "WOKE_UP"),
+    (_at(6, 8, 18), "REMOVED"),
+)
+
+
+def test_woke_for_the_day_is_the_end_of_the_night() -> None:
+    day = build_sleep_day(REAL_MORNING, _at(6, 10, 30))
+
+    assert day.woke_for_day == _at(6, 7, 49)
+    assert day.last_woke == _at(6, 7, 49)  # not the 08:18 removal
+    assert day.bedtime == _at(5, 18, 52)
+    assert day.naps == ()
+    night = day.last_night
+    assert night is not None
+    assert (night.start, night.end) == (_at(5, 18, 52), _at(6, 7, 49))
+    assert night.wakings == 3
+    assert night.asleep == timedelta(hours=12, minutes=57) - timedelta(minutes=15 + 41 + 13)
+
+
+def test_naps_after_the_night() -> None:
+    events = [
+        *REAL_MORNING,
+        *_timeline(
+            (_at(6, 9, 58), "FELL_ASLEEP"),
+            (_at(6, 11, 2), "WOKE_UP"),
+            (_at(6, 13, 30), "PUT_TO_SLEEP"),
+            (_at(6, 13, 40), "WOKE_UP"),  # a short wake inside the nap
+            (_at(6, 13, 50), "FELL_ASLEEP"),
+            (_at(6, 14, 45), "REMOVED_ASLEEP"),
+        ),
+    ]
+    events = [_event(f"n{i}", e.key, e.timestamp) for i, e in enumerate(events)]
+
+    day = build_sleep_day(events, _at(6, 16, 0))
+
+    assert day.woke_for_day == _at(6, 7, 49)
+    assert [(n.start, n.end, n.asleep, n.wakings) for n in day.naps] == [
+        (_at(6, 9, 58), _at(6, 11, 2), timedelta(minutes=64), 0),
+        (_at(6, 13, 30), _at(6, 14, 45), timedelta(minutes=65), 1),
+    ]
+    assert day.nap_sleep == timedelta(minutes=129)
+    assert day.last_woke == _at(6, 14, 45)
+
+
+def test_a_nap_still_going() -> None:
+    events = [*REAL_MORNING, _event("nap", "FELL_ASLEEP", _at(6, 10, 0).timestamp())]
+
+    day = build_sleep_day(events, _at(6, 10, 40))
+
+    assert day.naps == (
+        SleepBlock(start=_at(6, 10, 0), end=None, asleep=timedelta(minutes=40), wakings=0),
+    )
+    assert day.last_woke == _at(6, 7, 49)
+    assert day.nap_sleep == timedelta()  # counted once it ends
+
+
+def test_tonight_becomes_the_bedtime_once_it_is_a_night() -> None:
+    events = [*REAL_MORNING, _event("tonight", "FELL_ASLEEP", _at(6, 19, 5).timestamp())]
+
+    # Two hours in, it could still be an evening nap: no bedtime, no nap yet.
+    early = build_sleep_day(events, _at(6, 21, 0))
+    assert early.bedtime == _at(5, 18, 52)
+    assert early.naps == ()
+
+    day = build_sleep_day(events, _at(6, 22, 10))
+
+    assert day.bedtime == _at(6, 19, 5)
+    assert day.woke_for_day == _at(6, 7, 49)
+    assert day.last_night is not None
+    assert day.last_night.start == _at(5, 18, 52)
+
+
+def test_a_long_wake_after_midnight_stays_in_the_night() -> None:
+    events = _timeline(
+        (_at(5, 19, 0), "FELL_ASLEEP"),
+        (_at(5, 23, 0), "WOKE_UP"),
+        (_at(6, 0, 30), "FELL_ASLEEP"),  # 90 minutes awake, still the night
+        (_at(6, 6, 30), "WOKE_UP"),
+    )
+
+    day = build_sleep_day(events, _at(6, 9, 0))
+
+    assert day.bedtime == _at(5, 19, 0)
+    assert day.woke_for_day == _at(6, 6, 30)
+    assert day.last_night is not None
+    assert day.last_night.wakings == 1
+
+
+def test_an_early_evening_catnap_is_a_nap_not_the_night() -> None:
+    events = [
+        *REAL_MORNING,
+        *_timeline((_at(6, 17, 10), "FELL_ASLEEP"), (_at(6, 17, 40), "WOKE_UP")),
+    ]
+    events = [_event(f"c{i}", e.key, e.timestamp) for i, e in enumerate(events)]
+
+    day = build_sleep_day(events, _at(6, 18, 0))
+
+    assert day.bedtime == _at(5, 18, 52)
+    assert [n.start for n in day.naps] == [_at(6, 17, 10)]
+
+
+def test_before_waking_there_is_no_woke_for_the_day_yet() -> None:
+    day = build_sleep_day(REAL_MORNING[:4], _at(6, 3, 0))
+
+    assert day.woke_for_day is None
+    assert day.bedtime == _at(5, 18, 52)
+    assert day.last_night is None
+    assert day.naps == ()
+
+
+def test_yesterdays_wake_is_not_todays() -> None:
+    day = build_sleep_day(REAL_MORNING, _at(7, 0, 30))
+
+    assert day.woke_for_day is None
+    assert day.last_night is not None
+
+
+def test_short_first_stretch_is_part_of_the_night() -> None:
+    events = _timeline(
+        (_at(5, 19, 30), "FELL_ASLEEP"),
+        (_at(5, 21, 0), "WOKE_UP"),
+        (_at(5, 21, 50), "FELL_ASLEEP"),
+        (_at(6, 6, 30), "WOKE_UP"),
+    )
+    day = build_sleep_day(events, _at(6, 9))
+    assert day.bedtime == _at(5, 19, 30)
+    assert day.naps == ()
+    assert day.last_night is not None
+    assert day.last_night.wakings == 1
+
+
+def test_an_evening_catnap_before_bedtime_is_not_the_bedtime() -> None:
+    events = _timeline(
+        (_at(5, 17, 10), "FELL_ASLEEP"),
+        (_at(5, 17, 40), "WOKE_UP"),
+        (_at(5, 18, 30), "FELL_ASLEEP"),
+        (_at(6, 6, 30), "WOKE_UP"),
+    )
+
+    assert build_sleep_day(events, _at(6, 9)).bedtime == _at(5, 18, 30)
+
+
+def test_a_wake_in_the_evening_is_not_the_end_of_the_night() -> None:
+    events = [
+        *REAL_MORNING,
+        *_timeline(
+            (_at(6, 10, 0), "FELL_ASLEEP"),
+            (_at(6, 11, 0), "WOKE_UP"),
+            (_at(6, 19, 0), "FELL_ASLEEP"),
+            (_at(6, 22, 15), "WOKE_UP"),  # a feed, not up for the day
+        ),
+    ]
+    events = [_event(f"w{i}", e.key, e.timestamp) for i, e in enumerate(events)]
+
+    day = build_sleep_day(events, _at(6, 23, 0))
+
+    assert day.woke_for_day == _at(6, 7, 49)
+    assert [n.start for n in day.naps] == [_at(6, 10, 0)]
+    assert day.bedtime == _at(6, 19, 0)
+    assert day.last_night is not None
+    assert day.last_night.start == _at(5, 18, 52)
+
+
+def test_a_feed_out_of_bed_at_night_is_not_the_end_of_the_night() -> None:
+    events = _timeline(
+        (_at(5, 19, 0), "FELL_ASLEEP"),
+        (_at(5, 22, 15), "WOKE_UP"),
+        (_at(5, 22, 20), "REMOVED"),
+    )
+
+    assert build_sleep_day(events, _at(5, 23, 0)).last_night is None
+
+
+def test_a_wake_before_four_ends_the_night_once_no_sleep_can_join_it() -> None:
+    events = _timeline((_at(5, 19, 0), "FELL_ASLEEP"), (_at(6, 3, 30), "WOKE_UP"))
+
+    # From 04:00 sleep within the hour still joins it, and its event can be
+    # half an hour late: over at 04:30, known at 05:00.
+    assert build_sleep_day(events, _at(6, 4, 59)).woke_for_day is None
+    assert build_sleep_day(events, _at(6, 5, 0)).woke_for_day == _at(6, 3, 30)
+
+
+@pytest.mark.parametrize(
+    ("seen", "now", "expected"),
+    [
+        # Woke at 06:53: back asleep at 07:06 could still follow.
+        (8, _at(6, 6, 55), None),
+        # Woke at 07:49: sleep could still join it until 08:00, and its
+        # event could take another half hour to arrive...
+        (10, _at(6, 7, 55), None),
+        (10, _at(6, 8, 29), None),
+        (10, _at(6, 8, 30), _at(6, 7, 49)),
+        # ...out of bed or not.
+        (11, _at(6, 8, 20), None),
+    ],
+)
+def test_woke_for_the_day_is_not_shown_then_taken_back(
+    seen: int, now: datetime, expected: datetime | None
+) -> None:
+    assert build_sleep_day(REAL_MORNING[:seen], now).woke_for_day == expected
+
+
+# The night and morning of 2026-12-07 to 08 as the sensors saw them: a feed
+# out of bed at 05:25, back to bed, awake at 07:00 and 07:53, back to sleep
+# before 08:00, and up for the day at 08:57. Before it, the night of the 6th
+# to the 7th. Woke for the day read 05:25, unknown, 05:25, unknown, 07:53,
+# unknown, then 08:57, and Night sleep went back to the night before.
+FLIPPING_MORNING = _timeline(
+    (_at(6, 20, 40), "FELL_ASLEEP"),
+    (_at(7, 8, 30), "WOKE_UP"),
+    (_at(7, 8, 35), "REMOVED"),
+    (_at(7, 13, 0), "FELL_ASLEEP"),
+    (_at(7, 13, 50), "WOKE_UP"),
+    (_at(7, 19, 15), "FELL_ASLEEP"),
+    (_at(8, 4, 21), "WOKE_UP"),
+    (_at(8, 4, 35), "FELL_ASLEEP"),
+    (_at(8, 5, 25), "WOKE_UP"),
+    (_at(8, 5, 28), "REMOVED"),
+    (_at(8, 6, 5), "PUT_IN_BED"),
+    (_at(8, 6, 8), "REMOVED"),
+    (_at(8, 6, 15), "PUT_IN_BED"),
+    (_at(8, 6, 20), "FELL_ASLEEP"),
+    (_at(8, 7, 0), "WOKE_UP"),
+    (_at(8, 7, 5), "FELL_ASLEEP"),
+    (_at(8, 7, 53), "WOKE_UP"),
+    (_at(8, 7, 54), "REMOVED"),
+    (_at(8, 7, 58), "PUT_TO_SLEEP"),
+    (_at(8, 8, 57), "WOKE_UP"),
+    (_at(8, 9, 0), "REMOVED"),
+    (_at(8, 11, 0), "FELL_ASLEEP"),
+    (_at(8, 11, 45), "WOKE_UP"),
+)
+
+
+def _replay(events: list[Any], start: datetime, end: datetime, delay: int) -> list[SleepDay]:
+    """Return the summary every minute, each event arriving ``delay`` minutes late."""
+    days = []
+    now = start
+    while now <= end:
+        arrived = now - timedelta(minutes=delay)
+        days.append(build_sleep_day([e for e in events if e.timestamp <= arrived.timestamp()], now))
+        now += timedelta(minutes=1)
+    return days
+
+
+@pytest.mark.parametrize("delay", [4, 15, 22])
+def test_a_morning_of_feeds_out_of_bed_gives_one_woke_for_the_day(delay: int) -> None:
+    days = _replay(FLIPPING_MORNING, _at(8, 3, 0), _at(8, 13, 0), delay)
+
+    woke = [day.woke_for_day for day in days]
+    shown = woke[next(i for i, at in enumerate(woke) if at is not None) :]
+    assert set(shown) == {_at(8, 8, 57)}
+    # Night sleep moves from the 6th's night to the 7th's, never back.
+    nights = [day.last_night.start for day in days if day.last_night is not None]
+    assert nights == sorted(nights)
+    assert nights[-1] == _at(7, 19, 15)
+    assert nights[0] == _at(6, 20, 40)
+
+
+@pytest.mark.parametrize("delay", [4, 15, 22])
+def test_nap_sleep_today_never_goes_down(delay: int) -> None:
+    days = _replay(FLIPPING_MORNING, _at(8, 9, 0), _at(8, 13, 0), delay)
+
+    minutes = [day.nap_sleep for day in days]
+    assert minutes == sorted(minutes)
+    assert minutes[-1] == timedelta(minutes=45)
+
+
+def test_naps_logged_by_hand_count_beside_the_cameras() -> None:
+    """The day the camera saw one nap and my wife logged two more outside the crib."""
+    events = [
+        *REAL_MORNING,
+        *_timeline((_at(6, 12, 53), "FELL_ASLEEP"), (_at(6, 13, 20), "WOKE_UP")),
+    ]
+    events = [_event(f"l{i}", e.key, e.timestamp) for i, e in enumerate(events)]
+    logged = [
+        (_at(6, 9, 50).timestamp(), _at(6, 11, 0).timestamp(), 70 * 60.0),
+        (_at(6, 15, 0).timestamp(), _at(6, 16, 25).timestamp(), 85 * 60.0),
+    ]
+
+    day = build_sleep_day(events, _at(6, 17, 0), logged)
+
+    assert [(n.start, n.end) for n in day.naps] == [
+        (_at(6, 9, 50), _at(6, 11, 0)),
+        (_at(6, 12, 53), _at(6, 13, 20)),
+        (_at(6, 15, 0), _at(6, 16, 25)),
+    ]
+    assert day.nap_sleep == timedelta(minutes=70 + 27 + 85)
+    assert day.last_woke == _at(6, 16, 25)
+    assert day.woke_for_day == _at(6, 7, 49)
+
+
+def test_a_logged_nap_the_camera_also_saw_counts_once() -> None:
+    events = [
+        *REAL_MORNING,
+        *_timeline((_at(6, 12, 53), "FELL_ASLEEP"), (_at(6, 13, 20), "WOKE_UP")),
+    ]
+    events = [_event(f"o{i}", e.key, e.timestamp) for i, e in enumerate(events)]
+    logged = [(_at(6, 12, 45).timestamp(), _at(6, 13, 25).timestamp(), 40 * 60.0)]
+
+    day = build_sleep_day(events, _at(6, 17, 0), logged)
+
+    assert [(n.start, n.end) for n in day.naps] == [(_at(6, 12, 53), _at(6, 13, 20))]
+    assert day.last_woke == _at(6, 13, 20)
+
+
+async def test_a_care_log_update_counts_a_logged_nap_at_once(hass: HomeAssistant) -> None:
+    """After a restart the Care Logs arrive after the timeline's first poll."""
+    now = dt_util.utcnow().timestamp()
+    fetch = AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)])
+    coordinator = _coordinator(hass, fetch)
+    await coordinator.async_refresh()
+    assert coordinator.data.day.naps == ()
+
+    listeners: list[Any] = []
+    care = MagicMock(data=None)
+    care.async_add_listener = lambda update: listeners.append(update) or (lambda: None)
+    coordinator.watch_care_logs(care)
+    coordinator._hub.care_log_coordinators = {"baby_1": care}
+    seen: list[SleepStatus] = []
+    coordinator.async_add_listener(lambda: seen.append(coordinator.data))
+    care.data = MagicMock(
+        logged_sleep=(
+            CareLog(
+                uid="s1",
+                log_type="sleep",
+                timestamp=now - 3600,
+                baby_uid="baby_1",
+                end_timestamp=now - 1800,
+            ),
+        )
+    )
+
+    (update,) = listeners
+    update()
+
+    assert coordinator.data.day.last_woke == datetime.fromtimestamp(now - 1800, UTC)
+    assert coordinator.data.event is not None
+    assert coordinator.data.event.uid == "a"
+    assert len(seen) == 1
+    fetch.assert_awaited_once()  # no extra timeline fetch
+
+
+async def test_watching_care_logs_that_already_have_a_nap_counts_it(
+    hass: HomeAssistant,
+) -> None:
+    """At setup, the Care Logs' first fetch is done before the watch starts."""
+    now = dt_util.utcnow().timestamp()
+    coordinator = _coordinator(hass, AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)]))
+    await coordinator.async_refresh()
+    logged = CareLog(
+        uid="s1",
+        log_type="sleep",
+        timestamp=now - 3600,
+        baby_uid="baby_1",
+        end_timestamp=now - 1800,
+    )
+    care = MagicMock(data=MagicMock(logged_sleep=(logged,)))
+    care.async_add_listener = lambda update: lambda: None
+    coordinator._hub.care_log_coordinators = {"baby_1": care}
+
+    coordinator.watch_care_logs(care)
+
+    assert coordinator.data.day.last_woke == datetime.fromtimestamp(now - 1800, UTC)
+
+
+async def test_poll_counts_naps_from_the_care_logs(hass: HomeAssistant) -> None:
+    now = dt_util.utcnow().timestamp()
+    fetch = AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)])
+    coordinator = _coordinator(hass, fetch)
+    logged = CareLog(
+        uid="s1",
+        log_type="sleep",
+        timestamp=now - 3600,
+        baby_uid="baby_1",
+        duration_s=1800.0,
+        end_timestamp=now - 1800,
+        net_duration_s=1500.0,
+    )
+    care = MagicMock(data=MagicMock(logged_sleep=(logged,)))
+    coordinator._hub.care_log_coordinators = {"baby_1": care}
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data.day.last_woke == datetime.fromtimestamp(now - 1800, UTC)
+
+
+def test_an_empty_log_gives_an_empty_day() -> None:
+    assert build_sleep_day([], _at(6, 12, 0)) == SleepDay()
+
+
+# --- the sleep log --------------------------------------------------------------
+
+
+def test_log_keeps_state_changes_only_and_ages_them_out() -> None:
+    now = 1_000_000.0
+    log = update_sleep_log(
+        {},
+        [
+            _event("old", "FELL_ASLEEP", now - 49 * 3600),
+            _event("m", "MOTION", now - 3600),
+            _event("a", "WOKE_UP", now - 1800),
+        ],
+        now,
+    )
+
+    assert set(log) == {"a"}
+
+
+def test_log_drops_an_event_nanit_withdrew() -> None:
+    log = update_sleep_log(
+        {}, [_event("a", "FELL_ASLEEP", 100.0), _event("b", "WOKE_UP", 200.0)], 300.0
+    )
+
+    # The next window reaches back past "b", which is gone; "a" is older
+    # than the window, so it is kept.
+    log = update_sleep_log(log, [_event("m", "MOTION", 150.0)], 300.0)
+
+    assert set(log) == {"a"}
+
+
+def test_log_keeps_everything_on_an_empty_fetch() -> None:
+    log = update_sleep_log({}, [_event("a", "FELL_ASLEEP", 100.0)], 300.0)
+
+    assert update_sleep_log(log, [], 300.0) == log
+
+
+# --- the summary sensors --------------------------------------------------------
+
+
+def _day_sensor(key: str, status: SleepStatus | None) -> NanitSleepDaySensor:
+    description = next(d for d in SLEEP_DAY_SENSORS if d.key == key)
+    return NanitSleepDaySensor(_sensor_coordinator(status), description)
+
+
+def test_summary_sensors_show_the_day() -> None:
+    day = build_sleep_day(
+        [*REAL_MORNING, _event("nap", "FELL_ASLEEP", _at(6, 10, 0).timestamp())],
+        _at(6, 10, 40),
+    )
+    status = SleepStatus(day=day)
+
+    assert _day_sensor("wake_window_start", status).native_value == _at(6, 7, 49)
+    assert _day_sensor("woke_for_the_day", status).native_value == _at(6, 7, 49)
+    assert _day_sensor("bedtime", status).native_value == _at(5, 18, 52)
+    night = _day_sensor("night_sleep", status)
+    assert night.unique_id == "cam_1_night_sleep"
+    assert night.native_value == 708
+    assert night.extra_state_attributes == {
+        "bedtime": "2026-12-05T18:52:00-07:00",
+        "woke_up": "2026-12-06T07:49:00-07:00",
+        "wakings": 3,
+    }
+    naps = _day_sensor("naps_today", status)
+    assert naps.native_value == 1
+    assert naps.extra_state_attributes == {
+        "naps": [{"start": "2026-12-06T10:00:00-07:00", "end": None, "minutes": None}]
+    }
+    assert _day_sensor("nap_sleep_today", status).native_value == 0
+    assert _day_sensor("woke_for_the_day", status).extra_state_attributes is None
+
+
+@pytest.mark.parametrize("status", [None, SleepStatus()])
+def test_summary_sensors_without_a_day(status: SleepStatus | None) -> None:
+    assert _day_sensor("woke_for_the_day", status).native_value is None
+    assert _day_sensor("night_sleep", status).native_value is None
+    expected_naps = None if status is None else 0
+    assert _day_sensor("naps_today", status).native_value == expected_naps
+    attrs = _day_sensor("night_sleep", status).extra_state_attributes
+    assert attrs == (None if status is None else {})
 
 
 # --- diagnostics --------------------------------------------------------------

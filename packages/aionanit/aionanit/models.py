@@ -146,6 +146,16 @@ class Baby:
     # Where care log history can start. Personal, so kept out of repr.
     birth_date: date | None = field(default=None, repr=False)
     created_at: float | None = field(default=None, repr=False)  # Unix timestamp of the record
+    # Days of sleep history the account's plan shows (the row's
+    # subscription.limits.view_sleep_segments): 0 when the plan has no sleep
+    # tracking (an Insights subscription that ended), None when the row
+    # doesn't say.
+    sleep_window_days: int | None = None
+    # The row's subscription.status ("active" on a paid plan, absent on a
+    # lapsed one) and subscription.level ("INSIGHTS_BASIC", null when
+    # lapsed), as given. For diagnostics only.
+    subscription_status: str | None = None
+    subscription_level: str | None = None
 
 
 @dataclass(frozen=True, repr=False)

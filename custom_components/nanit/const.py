@@ -87,6 +87,23 @@ ACTIVITY_FEED_MAX_ROWS = 50
 # How far back the sleep log keeps events.
 SLEEP_LOG_HOURS = 48
 
+# Whether the account's plan has sleep tracking comes from each baby's /babies
+# row, which the network sensors already read every NETWORK_POLL_INTERVAL.
+# The sleep state reader reads /babies itself only when the newest answer is
+# older than these. While the plan has none, a little over one network poll:
+# the network sensors' reads keep it fresh, and without them the reader's
+# own read (in place of the timeline request it no longer sends) notices a
+# renewal within two polls. Otherwise an hour, so a plan that ends is still
+# noticed when the network sensors are disabled or failed to start.
+ACTIVITY_PLAN_RECHECK_LAPSED = NETWORK_POLL_INTERVAL + 60
+ACTIVITY_PLAN_RECHECK = 3600
+
+# A plan back with sleep tracking less than this after the last /babies
+# answer that showed it with is taken for a blip (a renewal's billing gap, a
+# backend hiccup): the timeline is trusted as it was. A longer lapse means the
+# events from before it are a stale state, and are not counted.
+ACTIVITY_LAPSE_FORGIVEN = 1800
+
 # Config Keys
 CONF_MFA_CODE = "mfa_code"
 CONF_MFA_TOKEN = "mfa_token"

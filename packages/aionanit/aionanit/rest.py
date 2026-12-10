@@ -173,6 +173,36 @@ def _parse_camera_last_seen(baby_json: dict[str, Any]) -> int | None:
     return int(val) if isinstance(val, int | float) else None
 
 
+def _parse_sleep_window_days(baby_json: dict[str, Any]) -> int | None:
+    """Return the days of sleep history the baby's plan shows, or None if not given.
+
+    Read from ``subscription.limits.view_sleep_segments``: 0 on an account
+    whose Insights plan ended, 2, 30 or 365 on the paid plans. Only a
+    non-negative whole number counts. A missing block or field, or a value
+    of another type, is None.
+    """
+    subscription = baby_json.get("subscription")
+    limits = subscription.get("limits") if isinstance(subscription, dict) else None
+    value = limits.get("view_sleep_segments") if isinstance(limits, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+# Longer than any plan name or status Nanit sends: anything past it is
+# not one, and is dropped rather than carried into diagnostics.
+_MAX_SUBSCRIPTION_TEXT = 64
+
+
+def _parse_subscription_text(baby_json: dict[str, Any], key: str) -> str | None:
+    """Return a short text field of the row's subscription block, or None if not given."""
+    subscription = baby_json.get("subscription")
+    value = subscription.get(key) if isinstance(subscription, dict) else None
+    if not isinstance(value, str) or not value or len(value) > _MAX_SUBSCRIPTION_TEXT:
+        return None
+    return value
+
+
 def _parse_baby(baby_json: Any) -> Baby | None:
     """Parse one /babies row, or return None when it is not an object with a uid.
 
@@ -208,6 +238,9 @@ def _parse_baby(baby_json: Any) -> Baby | None:
         camera_last_seen=_parse_camera_last_seen(baby_json),
         birth_date=_calendar_date(baby_json.get("birthdate")),
         created_at=_timestamp(baby_json.get("created_at")),
+        sleep_window_days=_parse_sleep_window_days(baby_json),
+        subscription_status=_parse_subscription_text(baby_json, "status"),
+        subscription_level=_parse_subscription_text(baby_json, "level"),
     )
 
 

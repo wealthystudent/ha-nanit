@@ -19,7 +19,11 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry, async_
 from aionanit.models import Baby, CareLogFetch, NetworkInfo
 from aionanit.rest import NanitRestClient
 from custom_components.nanit.const import CONF_CAMERA_IPS, CONF_REFRESH_TOKEN, DOMAIN
-from custom_components.nanit.coordinator import NanitCareLogCoordinator, NanitNetworkCoordinator
+from custom_components.nanit.coordinator import (
+    NanitCareLogCoordinator,
+    NanitNetworkCoordinator,
+    loop_time,
+)
 from custom_components.nanit.hub import NanitHub
 
 from .conftest import (
@@ -2024,3 +2028,9 @@ async def test_unnamed_unpaired_speaker_failure_logs_a_real_name(
         await hub.async_setup()
 
     assert "Sound & Light Machine for Sound & Light spk_9abc failed" in caplog.text
+
+
+async def test_loop_time_is_the_event_loops_clock(hass: HomeAssistant) -> None:
+    """Plan lapses are measured on it, so a wall clock step can't shorten one."""
+    with patch.object(hass.loop, "time", return_value=12345.5):
+        assert loop_time(hass) == 12345.5

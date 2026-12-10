@@ -85,11 +85,12 @@ class NanitActivityEntity(CoordinatorEntity[NanitActivityCoordinator]):
         """Initialize."""
         super().__init__(coordinator)
         # As for the Care Logs: a camera whose first fetch found no sleep
-        # event in its last days (sleep tracking off, say) gets these
-        # registered disabled, rather than sensors that never change. No data
-        # at all means the first fetch failed, which says nothing about the
-        # camera, so they are registered enabled and stay unavailable until a
-        # fetch succeeds. Only the default for a new registry entry.
+        # event in its last days (sleep tracking off, or a plan without it)
+        # gets these registered disabled, rather than sensors that never
+        # change. No data at all means the first fetch failed, which says
+        # nothing about the camera, so they are registered enabled and stay
+        # unavailable until a fetch succeeds. Only the default for a new
+        # registry entry.
         data = coordinator.data
         self._attr_entity_registry_enabled_default = data is None or data.event is not None
 

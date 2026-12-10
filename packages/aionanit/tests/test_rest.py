@@ -701,6 +701,102 @@ class TestGetBabyDates:
         assert "1700000000" not in repr(baby)
 
 
+class TestGetBabySleepWindow:
+    """How many days of sleep history the baby's plan shows, from its subscription."""
+
+    async def _baby(self, client: NanitRestClient, **fields: object) -> Baby:
+        with mock_api() as m:
+            m.get(
+                BABIES_URL,
+                payload={
+                    "babies": [{"uid": "baby123", "name": "Test", "camera_uid": "c1", **fields}]
+                },
+            )
+            (baby,) = await client.async_get_babies("token123")
+        return baby
+
+    async def test_lapsed_plan_is_zero(self, client: NanitRestClient) -> None:
+        """A row as a lapsed account sends it: no level, no plan name, no status."""
+        baby = await self._baby(
+            client,
+            subscription={
+                "level": None,
+                "plan": {"name": None},
+                "limits": {"view_sleep_segments": 0, "history": 0},
+            },
+        )
+
+        assert baby.sleep_window_days == 0
+        assert baby.subscription_status is None
+        assert baby.subscription_level is None
+
+    async def test_paid_plan_keeps_its_days(self, client: NanitRestClient) -> None:
+        baby = await self._baby(
+            client,
+            subscription={
+                "status": "active",
+                "level": "INSIGHTS_BASIC",
+                "limits": {"view_sleep_segments": 2, "history": 2},
+            },
+        )
+
+        assert baby.sleep_window_days == 2
+        assert baby.subscription_status == "active"
+        assert baby.subscription_level == "INSIGHTS_BASIC"
+
+    async def test_without_a_subscription_block_it_is_none(self, client: NanitRestClient) -> None:
+        baby = await self._baby(client)
+
+        assert baby.sleep_window_days is None
+
+    @pytest.mark.parametrize(
+        "subscription",
+        [
+            None,
+            "active",
+            [],
+            {},
+            {"limits": None},
+            {"limits": []},
+            {"limits": ["view_sleep_segments"]},
+            {"limits": "x"},
+            {"limits": {}},
+            {"limits": {"history": 2}},
+            {"limits": {"view_sleep_segments": None}},
+            {"limits": {"view_sleep_segments": True}},
+            {"limits": {"view_sleep_segments": False}},
+            {"limits": {"view_sleep_segments": -1}},
+            {"limits": {"view_sleep_segments": 2.0}},
+            {"limits": {"view_sleep_segments": "2"}},
+        ],
+    )
+    async def test_an_unusable_value_is_none(
+        self, client: NanitRestClient, subscription: object
+    ) -> None:
+        """A malformed block never fails the row: the window is just not known."""
+        baby = await self._baby(client, subscription=subscription)
+
+        assert baby.uid == "baby123"
+        assert baby.sleep_window_days is None
+
+    async def test_a_status_or_level_of_64_characters_is_kept(
+        self, client: NanitRestClient
+    ) -> None:
+        baby = await self._baby(client, subscription={"status": "s" * 64, "level": "l" * 64})
+
+        assert baby.subscription_status == "s" * 64
+        assert baby.subscription_level == "l" * 64
+
+    @pytest.mark.parametrize("value", [None, "", 1, True, ["active"], {"a": 1}, "x" * 65])
+    async def test_an_unusable_status_or_level_is_none(
+        self, client: NanitRestClient, value: object
+    ) -> None:
+        baby = await self._baby(client, subscription={"status": value, "level": value})
+
+        assert baby.subscription_status is None
+        assert baby.subscription_level is None
+
+
 class TestGetEvents:
     async def test_get_events_success(self, client: NanitRestClient) -> None:
         with mock_api() as m:

@@ -46,3 +46,6 @@ frontend/node_modules/
 
 # Claude Code personal settings
 .claude/settings.local.json
+
+# Claude Code worktrees are other checkouts: keep them out of lint and tests
+.claude/worktrees/

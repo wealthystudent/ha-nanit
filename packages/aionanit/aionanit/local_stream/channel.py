@@ -68,13 +68,14 @@ class Subscription:
         self._wakeup.set()
         return self._bytes <= MAX_SUBSCRIBER_BYTES
 
-    def _offer_header(self, tag: Tag) -> None:
+    def _offer_header(self, tag: Tag) -> bool:
         """Queue a codec configuration change, ahead of any keyframe gate."""
         if self.closed or (self.audio_only and tag.kind != TAG_AUDIO):
-            return
+            return True
         self._queue.append(tag)
         self._bytes += len(tag.body)
         self._wakeup.set()
+        return self._bytes <= MAX_SUBSCRIBER_BYTES
 
     def _close(self) -> None:
         self.closed = True
@@ -226,7 +227,9 @@ class StreamChannel:
                 # A late or changed configuration has to reach readers that
                 # already got their head, or their decoder never sees it.
                 for sub in list(self._subscribers):
-                    sub._offer_header(tag)
+                    if not sub._offer_header(tag):
+                        _LOGGER.debug("Dropping slow subscriber on %s", self.camera_uid)
+                        self.unsubscribe(sub)
             return
         if tag.kind not in (TAG_AUDIO, TAG_VIDEO):
             return
@@ -259,11 +262,12 @@ class StreamChannel:
         """Return how many subscribers are attached."""
         return len(self._subscribers)
 
-    def subscribe(self, *, audio_only: bool = False) -> Subscription:
-        """Attach a subscriber, primed with the cached GOP when there is one."""
+    def subscribe(self, *, audio_only: bool = False, replay_gop: bool = True) -> Subscription:
+        """Attach a subscriber, primed with the cached GOP when ``replay_gop`` is True."""
         sub = Subscription(self, audio_only=audio_only)
-        for tag in self._gop:
-            sub._offer(tag)
+        if replay_gop:
+            for tag in self._gop:
+                sub._offer(tag)
         self._subscribers.add(sub)
         self._notify_consumers()
         return sub
@@ -275,10 +279,11 @@ class StreamChannel:
             self._subscribers.discard(sub)
             self._notify_consumers()
 
-    def close_subscribers(self) -> None:
-        """Close every subscriber, so consumers reconnect and start fresh."""
+    def close_subscribers(self, *, audio_only: bool = False) -> None:
+        """Close subscribers, so consumers reconnect and start fresh."""
         for sub in list(self._subscribers):
-            self.unsubscribe(sub)
+            if not audio_only or sub.audio_only:
+                self.unsubscribe(sub)
 
     def _notify_consumers(self) -> None:
         if self.on_consumers_changed is not None:

@@ -3,8 +3,8 @@
 Nanit's calendar returns three kinds of sleep record. ``auto_sleep`` is a
 session the camera detected, ``semi_auto_sleep`` one the camera started and
 a person ended, and ``sleep`` a nap a person logged by hand. The two camera
-kinds carry a status, and only an ``eligible`` one is used, in any way: the
-integration follows that mark and never looks at the account's plan. As
+kinds carry a status, and only an ``eligible`` one is used, in any way: which
+rows of a read count follows that mark alone, whatever the plan says. As
 far as has been seen, Nanit marks an ``auto_sleep`` session eligible only
 as far back as the account's Insights plan reaches, and none once the plan
 has ended; the one ``semi_auto_sleep`` row seen was eligible well past
@@ -26,7 +26,11 @@ their uid.
 
 The care log reader keeps the sleep records of each read for the next one
 (``read_sleep``): a record stays until a read that should have returned it
-doesn't, and for at most ``SLEEP_KEPT_FOR`` after it ended.
+doesn't, and for at most ``SLEEP_KEPT_FOR`` after it ended. The account's
+plan matters in one place: while the reader is told the plan has no sleep
+tracking, a kept camera record that ended before a read's range is not
+carried. The read doesn't ask about it, so it can't tell whether Nanit
+still marks it.
 
 Pure and numbers only: no Home Assistant imports, and the printed form of
 everything here shows counts and kinds, never a uid or a time.
@@ -377,6 +381,7 @@ def read_sleep(
     kept: Iterable[SleepRecord],
     day_start: float,
     day_end: float,
+    carry_camera: bool = True,
 ) -> SleepRead:
     """Return the sleep records one read gives, with those kept from earlier reads, and their summary.
 
@@ -394,6 +399,12 @@ def read_sleep(
       reaches into the range is replaced by the copy this read returned, cut
       short or not, which can take back the kept start
       (``_with_kept_start``).
+
+    ``carry_camera`` is False while the baby's plan is known to have no
+    sleep tracking. No kept camera session is then carried: those that ended
+    at or before the range's start go too. What this read returned is used
+    as ever, kept naps stay, and a cut session can still take back a kept
+    start.
 
     Every record that ended more than ``SLEEP_KEPT_FOR`` ago is dropped, and
     so is one that ends after now. Records alike in every field, such as one
@@ -416,7 +427,7 @@ def read_sleep(
     carried = [
         record
         for record in kept
-        if (record.from_camera and record.end <= request_start)
+        if (record.from_camera and carry_camera and record.end <= request_start)
         or (not record.from_camera and record.start < request_start and record.uid not in naps)
     ]
     oldest = now - SLEEP_KEPT_FOR.total_seconds()

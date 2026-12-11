@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from urllib.parse import unquote
 
 from homeassistant.core import HomeAssistant, callback
 
@@ -33,6 +34,10 @@ STREAM_LOGGERS = (
     # camera takes a still from the live stream.
     "haffmpeg.core",
 )
+# A refused or filtered request is logged with its URL, and an audio URL may
+# carry the camera's access token or a signature (#178).
+BAN_LOGGER = "homeassistant.components.http.ban"
+HTTP_FILTER_LOGGER = "homeassistant.components.http.security_filter"
 
 # The baby uid has no dots, and the token is a JWT: base64url segments joined by
 # dots. The host may carry a port, and the slashes may be percent-encoded.
@@ -54,16 +59,28 @@ _LOCAL_FLV_SECRET = re.compile(
 _LOCAL_PUSH_KEY = re.compile(
     r"(rtmps?://(?!media-secured\.nanit\.com)[^/\s]+/nanit/)[A-Za-z0-9_\-]+", re.IGNORECASE
 )
+# The audio endpoint's whole query: ?token= or a signed path's authSig=. A
+# path or query may hold a literal quote, so only whitespace ends it, and the
+# logged path may keep escapes that the router decodes (%61udio). A match
+# starts only at a word's start, so a long URL is scanned once.
+_URL_QUERY = re.compile(r"(?<!\S)(\S*?\?)\S+")
 _REDACTED = "***"
 _FORMATTER = logging.Formatter()
 
 _DATA_KEY = f"{DOMAIN}_stream_token_filter"
 
 
+def _mask_audio_query(match: re.Match[str]) -> str:
+    if "/api/nanit/audio/" in unquote(match.group(1)):
+        return f"{match.group(1)}{_REDACTED}"
+    return match.group(0)
+
+
 def redact_stream_token(text: str) -> str:
     """Mask the access token in any Nanit stream URL in ``text``."""
     text = _STREAM_TOKEN.sub(rf"\g<1>{_REDACTED}", text)
     text = _LOCAL_FLV_SECRET.sub(rf"\g<1>{_REDACTED}", text)
+    text = _URL_QUERY.sub(_mask_audio_query, text)
     return _LOCAL_PUSH_KEY.sub(rf"\g<1>{_REDACTED}", text)
 
 
@@ -112,6 +129,17 @@ def async_remove_stream_token_filter(hass: HomeAssistant, entry_id: str) -> None
     hass.data.pop(_DATA_KEY, None)
     for name in STREAM_LOGGERS:
         logging.getLogger(name).removeFilter(_FILTER)
+
+
+@callback
+def async_mask_audio_urls_in_ban_log() -> None:
+    """Mask audio URLs in the HTTP logs, for as long as the audio view is registered.
+
+    Not tied to an entry: the view stays until Home Assistant stops, and a
+    player retrying its URL while the entry reloads is refused and logged.
+    """
+    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER):
+        logging.getLogger(name).addFilter(_FILTER)
 
 
 def camera_stream_logger(entity_id: str) -> str:

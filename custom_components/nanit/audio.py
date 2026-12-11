@@ -1,0 +1,182 @@
+"""Audio only stream: the camera's AAC from the local receiver, served as ADTS.
+
+``GET /api/nanit/audio/<camera entity id>`` plays in a browser's ``<audio>``
+element or on a media player, without video. Authentication is the same as
+Home Assistant's own camera proxy: a logged in request or signed path, or the
+camera entity's current ``access_token`` as ``?token=``. Only a camera on the
+local stream serves audio; the cloud stream has no audio only path here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Protocol, runtime_checkable
+
+from aiohttp import hdrs, web
+from homeassistant.components.camera import Camera, CameraView
+from homeassistant.components.camera.const import DATA_COMPONENT
+from homeassistant.components.http import KEY_AUTHENTICATED
+from homeassistant.core import HomeAssistant
+
+from aionanit.local_stream import StreamChannel, Tag
+
+from .const import DOMAIN
+from .log_redaction import async_mask_audio_urls_in_ban_log
+
+_REGISTERED = f"{DOMAIN}_audio_view"
+# A listener that stops reading is dropped after this long.
+WRITE_TIMEOUT = 10.0
+# A push without usable AAC answers 503 after this long, rather than holding
+# a silent listener (and the camera's push) open.
+FIRST_FRAME_WAIT = 10.0
+_AAC = 10
+_ADTS_MAX_FRAME = 0x1FFF
+
+
+@runtime_checkable
+class AudioSource(Protocol):
+    """A camera entity that can hand out its local stream channel."""
+
+    def local_audio_channel(self) -> StreamChannel | None:
+        """Return the channel while the camera streams locally, else None."""
+
+
+def adts_header(config: bytes, payload_size: int) -> bytes | None:
+    """Return the 7 byte ADTS header for one raw AAC frame, or None.
+
+    ``config`` is the AudioSpecificConfig from the FLV sequence header. ADTS
+    can only describe AAC Main, LC, SSR and LTP with a standard sample rate
+    and channel layout; anything else gives None and the frame is skipped.
+    """
+    if len(config) < 2:
+        return None
+    object_type = config[0] >> 3
+    rate_index = ((config[0] & 0x07) << 1) | (config[1] >> 7)
+    channels = (config[1] >> 3) & 0x0F
+    size = payload_size + 7
+    if not 1 <= object_type <= 4 or rate_index > 12 or not 1 <= channels <= 7:
+        return None
+    # 960 sample frames, a core coder dependency and the extension flag have
+    # no ADTS field.
+    if config[1] & 0x07:
+        return None
+    if size > _ADTS_MAX_FRAME:
+        return None
+    return bytes(
+        (
+            0xFF,
+            0xF1,  # sync word, MPEG-4, layer 0, no CRC
+            ((object_type - 1) << 6) | (rate_index << 2) | (channels >> 2),
+            ((channels & 0x03) << 6) | (size >> 11),
+            (size >> 3) & 0xFF,
+            ((size & 0x07) << 5) | 0x1F,  # buffer fullness 0x7FF: variable rate
+            0xFC,  # one raw data block
+        )
+    )
+
+
+def adts_frame(config: Tag | None, tag: Tag) -> bytes | None:
+    """Return an FLV AAC audio tag as one ADTS frame, or None to skip it."""
+    body = tag.body
+    if config is None or len(body) < 3 or body[0] >> 4 != _AAC or body[1] != 1:
+        return None
+    header = adts_header(config.body[2:], len(body) - 2)
+    if header is None:
+        return None
+    return header + body[2:]
+
+
+class NanitAudioView(CameraView):
+    """Serve a Nanit camera's local audio as an ADTS stream.
+
+    ``CameraView`` does the lookup, the authentication and the camera's
+    on check, exactly as for Home Assistant's camera proxy.
+    """
+
+    url = "/api/nanit/audio/{entity_id}"
+    name = "api:nanit:audio"
+
+    async def get(self, request: web.Request, entity_id: str) -> web.StreamResponse:
+        """Reject non-Nanit cameras before ``CameraView`` checks auth or power."""
+        if not isinstance(self.component.get_entity(entity_id), AudioSource):
+            if request[KEY_AUTHENTICATED]:
+                raise web.HTTPNotFound
+            if hdrs.AUTHORIZATION in request.headers:
+                raise web.HTTPUnauthorized
+            raise web.HTTPForbidden
+        return await super().get(request, entity_id)
+
+    async def handle(self, request: web.Request, camera: Camera) -> web.StreamResponse:
+        """Stream the camera's audio until the listener or the push goes away."""
+        if not isinstance(camera, AudioSource):
+            raise web.HTTPNotFound
+        channel = camera.local_audio_channel()
+        # The first reader starts the camera's push, as for the video.
+        if channel is None or not await channel.ensure_publishing():
+            raise web.HTTPServiceUnavailable
+        if camera.local_audio_channel() is not channel:
+            raise web.HTTPServiceUnavailable
+        # Ends with the camera's local push (a new publisher, the camera
+        # asleep): the listener has to reconnect. Live frames only: replaying
+        # the cached GOP would wrap pre-reconfiguration audio with the new
+        # sequence header.
+        sub = channel.subscribe(audio_only=True, replay_gop=False)
+        try:
+            config = channel.aac_header
+
+            async def next_frame() -> bytes | None:
+                nonlocal config
+                while not sub.closed:
+                    tag = await sub.get()
+                    if tag is None or sub.closed:
+                        return None
+                    if tag.is_aac_header:
+                        config = tag
+                    elif (frame := adts_frame(config, tag)) is not None:
+                        return frame
+                return None
+
+            try:
+                async with asyncio.timeout(FIRST_FRAME_WAIT):
+                    frame = await next_frame()
+            except TimeoutError:
+                frame = None
+            if frame is None or sub.closed:
+                raise web.HTTPServiceUnavailable
+            if camera.local_audio_channel() is not channel:
+                # Moved to the cloud or went to sleep while we waited.
+                raise web.HTTPServiceUnavailable
+            response = web.StreamResponse(
+                headers={hdrs.CONTENT_TYPE: "audio/aac", hdrs.CACHE_CONTROL: "no-store"}
+            )
+            await response.prepare(request)
+            try:
+                while (
+                    frame is not None
+                    and not sub.closed
+                    and (camera.local_audio_channel() is channel)
+                ):
+                    async with asyncio.timeout(WRITE_TIMEOUT):
+                        await response.write(frame)
+                    frame = await next_frame()
+                async with asyncio.timeout(WRITE_TIMEOUT):
+                    await response.write_eof()
+            except TimeoutError:
+                # Or the final drain would wait on the same stuck socket.
+                if request.transport is not None:
+                    request.transport.abort()
+            except ConnectionResetError:
+                pass
+        finally:
+            sub.close()
+        return response
+
+
+def async_register_audio_view(hass: HomeAssistant) -> None:
+    """Register the audio view once per Home Assistant run."""
+    # http is a dependency, so it is only missing in a bare test instance.
+    if hass.data.get(_REGISTERED) or hass.http is None:
+        return
+    hass.data[_REGISTERED] = True
+    async_mask_audio_urls_in_ban_log()
+    hass.http.register_view(NanitAudioView(hass.data[DATA_COMPONENT]))

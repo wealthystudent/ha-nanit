@@ -14,6 +14,7 @@ import threading
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
+from itertools import pairwise
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -30,20 +31,27 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.components.recorder.util import get_instance
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 from pytest_homeassistant_custom_component.components.recorder.common import (
     async_wait_recording_done,
 )
 
-from aionanit.exceptions import NanitConnectionError, NanitRateLimited, NanitRequestRefused
+from aionanit.exceptions import (
+    NanitAuthError,
+    NanitConnectionError,
+    NanitError,
+    NanitRateLimited,
+    NanitRequestRefused,
+)
 from aionanit.models import Baby, CareLog, CareLogFetch
 from custom_components.nanit import care_log_import
 from custom_components.nanit.baby_code import baby_code
-from custom_components.nanit.care_log_hours import CareLogSeries
+from custom_components.nanit.care_log_hours import DIAPER, SERIES_KINDS, CareLogSeries
 from custom_components.nanit.care_log_import import CareLogImporter, _shared
 from custom_components.nanit.care_log_statistics import statistic_id, statistic_metadata
 from custom_components.nanit.const import CONF_CARE_LOG_STATISTICS, DOMAIN
-from custom_components.nanit.coordinator import NanitCareLogCoordinator
+from custom_components.nanit.coordinator import CARE_LOG_REFUSED_RECHECK, NanitCareLogCoordinator
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nanit.hub import NanitHub
 
@@ -302,7 +310,14 @@ async def test_a_first_import_writes_every_hour_from_each_series_first_entry(
     assert {key: stored[key] for key in expected} == expected  # type: ignore[literal-required]
     assert sign.importer.diagnostics() == {
         "enabled": True,
-        "babies": [{"writer": True, "last_result": "ok", "hours_since_full_run": 0.0}],
+        "babies": [
+            {
+                "writer": True,
+                "last_result": "ok",
+                "full_run_kinds_held": 0,
+                "hours_since_full_run": 0.0,
+            }
+        ],
     }
 
 
@@ -461,24 +476,273 @@ async def test_a_moved_entry_is_written_once_both_reads_agree(
 
 
 @pytest.mark.parametrize("problem", ["unreadable_row", "counted_entry_outside"])
-async def test_a_read_that_cannot_be_trusted_cannot_confirm_a_lowering(
+async def test_a_read_that_cannot_be_trusted_holds_back_the_kind_it_would_lower(
     recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign], writes: list, problem: str
 ) -> None:
+    """Monday's diaper is deleted, and a bottle is logged late for Tuesday 4:00.
+
+    The read cannot confirm the deletion, so the diapers stay as stored. The
+    bottle is written, as no stored hour of the bottles would go down.
+    """
     nanit = FakeNanit(BASE)
     sign = await _start(hass, signs, nanit)
+    diapers = {series: await _rows(hass, series) for series in S if SERIES_KINDS[series] == DIAPER}
     writes.clear()
     nanit.logs.remove(D1)
+    nanit.logs.append(_bottle("late", _at(TUE, 4, 10), 30.0))
     if problem == "unreadable_row":
         nanit.dropped = 1
     else:
         nanit.extra = [_diaper("old", datetime(2026, 1, 1, tzinfo=UTC), "pee")]
     asked = len(nanit.requests)
 
-    assert await _run(hass, sign, full=True) == "deferred"
+    assert await _run(hass, sign, full=True) == "partial"
 
-    # No second read either: it could not confirm anything.
+    # No second read, as it could not confirm anything.
     assert len(nanit.requests) == asked + 1
-    assert writes == []
+    assert {sid for sid, _rows_sent in writes} == {
+        statistic_id(CODE, S.BOTTLE_FEEDS),
+        statistic_id(CODE, S.BOTTLE_VOLUME),
+    }
+    assert (_h(TUE, 4), 1.0, 2.0) in await _rows(hass, S.BOTTLE_FEEDS)
+    assert {series: await _rows(hass, series) for series in diapers} == diapers
+    assert sign.importer.diagnostics()["babies"][0]["full_run_kinds_held"] == 1
+
+
+async def test_an_unreadable_row_in_the_second_read_holds_back_the_kind_it_would_lower(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    nanit.logs.remove(D1)
+    nanit.logs.append(_bottle("late", _at(TUE, 4, 10), 30.0))
+    asked = len(nanit.requests)
+
+    def second_holds_an_unreadable_row(number: int) -> None:
+        nanit.dropped = int(number == asked + 2)
+
+    nanit.before_answer = second_holds_an_unreadable_row
+
+    assert await _run(hass, sign, full=True) == "partial"
+
+    assert len(nanit.requests) == asked + 2
+    assert (await _rows(hass, S.DIAPER_CHANGES))[0] == (_h(MON, 7), 1.0, 1.0)
+    assert (_h(TUE, 4), 1.0, 2.0) in await _rows(hass, S.BOTTLE_FEEDS)
+
+
+async def test_an_old_amount_turned_unusable_beside_an_unreadable_row_holds_back_only_the_bottles(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """Monday's 90 mL turns unusable, and Nanit keeps sending a row the library can't read.
+
+    A diaper logged late for Tuesday 3:00, older than 25 hours, can arrive
+    only with a full run. It does, and the bottles wait as they are stored.
+    """
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    volume = await _rows(hass, S.BOTTLE_VOLUME)
+    nanit.logs[1] = _log(
+        "b1", "bottle_feed", _at(MON, 9, 20), invalid_fields=frozenset({"feed_amount_ml"})
+    )
+    nanit.dropped = 1
+    nanit.logs.append(_diaper("late", _at(TUE, 3, 10), "pee"))
+    nanit.logs.append(_bottle("late_bottle", _at(TUE, 5, 10), 30.0))
+
+    with patch.object(care_log_import, "FULL_RETRY", timedelta(0)):
+        results = [await _run(hass, sign, full=True) for _ in range(3)]
+
+    assert results == ["partial"] * 3
+    assert (_h(TUE, 3), 1.0, 2.0) in await _rows(hass, S.DIAPER_CHANGES)
+    # The whole kind waits, its count included.
+    assert await _rows(hass, S.BOTTLE_VOLUME) == volume
+    assert await _rows(hass, S.BOTTLE_FEEDS) == _dense({_h(MON, 9): 1.0}, _h(MON, 9))
+    # An hourly run that ends well meanwhile leaves the count as the full run set it.
+    asked = len(nanit.requests)
+    assert await _run(hass, sign) == "ok"
+    assert nanit.requests[asked:] == [(END - 25 * H, END)]
+    assert sign.importer.diagnostics()["babies"][0]["full_run_kinds_held"] == 1
+
+    # The row reads again, so the amount is taken out and the late bottle arrives.
+    nanit.dropped = 0
+    with patch.object(care_log_import, "FULL_RETRY", timedelta(0)):
+        assert await _run(hass, sign, full=True) == "ok"
+    assert await _rows(hass, S.BOTTLE_VOLUME) == _dense({_h(TUE, 5): 30.0}, _h(MON, 9))
+    assert sign.importer.diagnostics()["babies"][0]["full_run_kinds_held"] == 0
+
+
+async def test_a_diaper_changed_from_pee_to_poo_beside_an_unreadable_row_waits_in_every_series(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """Held back series by series, the diaper would count as pee and as poo."""
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    nanit.logs[0] = _diaper("d1", _at(MON, 7, 10), "poo")
+    nanit.dropped = 1
+    nanit.logs.append(_diaper("late", _at(TUE, 3, 10), "pee"))
+    nanit.logs.append(_bottle("late_bottle", _at(TUE, 4, 10), 30.0))
+
+    assert await _run(hass, sign, full=True) == "partial"
+
+    assert (await _rows(hass, S.DIAPER_PEE))[0] == (_h(MON, 7), 1.0, 1.0)
+    assert await _rows(hass, S.DIAPER_POO) == []
+    assert (_h(TUE, 3), 0.0, 1.0) in await _rows(hass, S.DIAPER_CHANGES)
+    assert (_h(TUE, 4), 1.0, 2.0) in await _rows(hass, S.BOTTLE_FEEDS)
+
+    nanit.dropped = 0
+    with patch.object(care_log_import, "FULL_RETRY", timedelta(0)):
+        assert await _run(hass, sign, full=True) == "ok"
+    assert (await _rows(hass, S.DIAPER_PEE))[0] == (_h(MON, 7), 0.0, 0.0)
+    assert (await _rows(hass, S.DIAPER_POO))[0] == (_h(MON, 7), 1.0, 1.0)
+    assert (_h(TUE, 3), 1.0, 2.0) in await _rows(hass, S.DIAPER_CHANGES)
+
+
+async def test_a_moved_bottle_beside_an_unreadable_row_never_counts_twice(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """The hour it left can't be lowered, so the hour it moved to is not raised either."""
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    stored = {series: await _rows(hass, series) for series in (S.BOTTLE_FEEDS, S.BOTTLE_VOLUME)}
+    nanit.logs[1] = MOVED
+    nanit.dropped = 1
+    nanit.logs.append(_diaper("late", _at(TUE, 3, 10), "pee"))
+
+    assert await _run(hass, sign, full=True) == "partial"
+
+    assert {series: await _rows(hass, series) for series in stored} == stored
+    assert (_h(TUE, 3), 1.0, 2.0) in await _rows(hass, S.DIAPER_CHANGES)
+
+
+async def test_every_kind_a_read_would_lower_is_held_back_and_the_others_are_written(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """Monday's diaper and bottle are both deleted beside a row the library can't read.
+
+    A nursing session logged late for Tuesday 5:00 still arrives.
+    """
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    held = {
+        series: await _rows(hass, series)
+        for series in S
+        if SERIES_KINDS[series] in (DIAPER, "bottle_feed")
+    }
+    assert held[S.DIAPER_CHANGES] != []
+    assert held[S.BOTTLE_VOLUME] != []
+    nanit.logs.remove(D1)
+    nanit.logs.remove(B1)
+    nanit.dropped = 1
+    nanit.logs.append(_log("late", "nursing", _at(TUE, 5, 10), left_duration_s=600.0))
+
+    assert await _run(hass, sign, full=True) == "partial"
+
+    assert {series: await _rows(hass, series) for series in held} == held
+    assert (await _rows(hass, S.NURSING_SESSIONS))[0] == (_h(TUE, 5), 1.0, 1.0)
+    assert (_h(WED, 8), 15.0, 25.0) in await _rows(hass, S.NURSING_TIME)
+    assert sign.importer.diagnostics()["babies"][0]["full_run_kinds_held"] == 2
+
+
+async def test_a_full_run_that_holds_a_kind_back_is_not_the_days_full_run(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    freezer.tick(timedelta(hours=2))
+    nanit.logs.remove(D1)
+    nanit.dropped = 1
+    assert sign.importer.diagnostics()["babies"][0]["hours_since_full_run"] == 2.0
+    asked = len(nanit.requests)
+
+    assert await sign.importer.async_run_baby(BABY, full=True) == "partial"
+
+    assert nanit.requests[asked:] == [(HISTORY, END + 2 * H)]
+    assert sign.importer.diagnostics()["babies"][0]["hours_since_full_run"] == 2.0
+
+
+async def test_hourly_runs_that_keep_holding_a_kind_back_give_way_to_a_full_run_after_25_hours(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """No hourly run writes every kind for more than a day, so the hours covered run out.
+
+    A diaper of the last hour is deleted beside a row the library can't
+    read, so the diapers wait for 24 hours. The bottles logged meanwhile are
+    written, then deleted too, so the bottles wait after that.
+    """
+    last_hour = _diaper("d9", _at(THU, 9, 30), "pee")
+    nanit = FakeNanit([*BASE, last_hour])
+    sign = await _start(hass, signs, nanit)
+    nanit.logs.remove(last_hour)
+    nanit.dropped = 1
+
+    runs = []
+    with patch.object(care_log_import, "FULL_RUN_EVERY", timedelta(days=30)):
+        for hour in range(1, 27):
+            if hour < 20:
+                nanit.logs.append(_bottle(f"new{hour}", _at(THU, 9 + hour, 30), 30.0))
+            elif hour == 20:
+                nanit.logs = [log for log in nanit.logs if not log.uid.startswith("new")]
+            runs.append(await _hours_later(hass, freezer, sign))
+
+    assert runs[:25] == [
+        ("partial", [(END + (hour - 25) * H, END + hour * H)]) for hour in range(1, 26)
+    ]
+    assert runs[25] == ("partial", [(HISTORY, END + 26 * H)])
+
+
+async def test_diagnostics_count_the_kinds_a_full_run_held_back_not_those_of_a_short_run(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A short run ends ``partial`` while the last full run held nothing back."""
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    nanit.logs.remove(D2)
+    nanit.dropped = 1
+
+    assert await _hours_later(hass, freezer, sign) == ("partial", [(END - 24 * H, END + H)])
+
+    assert sign.importer.diagnostics()["babies"] == [
+        {
+            "writer": True,
+            "last_result": "partial",
+            "full_run_kinds_held": 0,
+            "hours_since_full_run": 1.0,
+        }
+    ]
+
+
+async def test_a_short_run_that_cannot_confirm_still_writes_the_other_kinds_newest_hour(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Wednesday's diaper is deleted, and a row of the last 25 hours can't be read."""
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    nanit.logs.remove(D2)
+    nanit.dropped = 1
+    nanit.logs.append(_bottle("new", _at(THU, 10, 30), 30.0))
+
+    assert await _hours_later(hass, freezer, sign) == ("partial", [(END - 24 * H, END + H)])
+
+    assert (await _rows(hass, S.BOTTLE_FEEDS))[-1] == (END, 1.0, 2.0)
+    # The diapers got no row for the hour, and Wednesday's is still counted.
+    diapers = await _rows(hass, S.DIAPER_CHANGES)
+    assert diapers[-1] == (END - H, 0.0, 2.0)
+    assert (_h(WED, 12), 1.0, 2.0) in diapers
+
+    nanit.dropped = 0
+    assert await _hours_later(hass, freezer, sign) == ("ok", [(END - 23 * H, END + 2 * H)] * 2)
+    assert (await _rows(hass, S.DIAPER_CHANGES))[-1] == (END + H, 0.0, 1.0)
 
 
 async def test_a_deletion_is_confirmed_although_every_answer_holds_an_earlier_sleep_session(
@@ -893,13 +1157,13 @@ async def test_a_disputed_full_run_is_tried_again_hours_later_not_at_every_tick(
     sign = await _start(hass, signs, nanit)
     nanit.logs.remove(D1)
     with patch.object(care_log_import, "FULL_RUN_EVERY", timedelta(0)):
-        assert await _run(hass, sign) == "deferred"
+        assert await _run(hass, sign) == "partial"
         asked = len(nanit.requests)
         # Short runs still go on, from the hours already covered.
         assert await _run(hass, sign) == "ok"
         assert nanit.requests[asked:] == [(END - 25 * H, END)]
         with patch.object(care_log_import, "FULL_RETRY", timedelta(0)):
-            assert await _run(hass, sign) == "deferred"
+            assert await _run(hass, sign) == "partial"
         assert nanit.requests[-1] == (HISTORY, END)
 
 
@@ -947,7 +1211,7 @@ async def test_after_a_restart_short_runs_go_on_while_a_deferred_full_run_waits(
     nanit.logs.remove(D1)
     nanit.dropped = 1
     await _restart(hass, sign)
-    assert sign.importer.diagnostics()["babies"][0]["last_result"] == "deferred"
+    assert sign.importer.diagnostics()["babies"][0]["last_result"] == "partial"
 
     runs = []
     for hour in range(1, 8):
@@ -955,7 +1219,7 @@ async def test_after_a_restart_short_runs_go_on_while_a_deferred_full_run_waits(
         runs.append(await _hours_later(hass, freezer, sign))
 
     def full(hour: int) -> tuple[str, list[tuple[int, int]]]:
-        return "deferred", [(HISTORY, END + hour * H)]
+        return "partial", [(HISTORY, END + hour * H)]
 
     assert runs == [_short(1), _short(2), full(3), _short(4), _short(5), full(6), _short(7)]
     # Every new bottle once, in its hour; Monday's diaper is still counted.
@@ -972,16 +1236,16 @@ async def test_after_a_restart_short_runs_go_on_while_a_deferred_full_run_waits(
     assert (await _rows(hass, S.DIAPER_CHANGES))[0] == (_h(MON, 7), 0.0, 0.0)
 
 
-async def test_entries_from_a_day_off_arrive_with_the_first_full_run_that_ends_well(
+async def test_entries_from_a_day_off_arrive_with_a_full_run_that_holds_another_kind_back(
     recorder_mock: Recorder,
     hass: HomeAssistant,
     signs: list[Sign],
     freezer: FrozenDateTimeFactory,
 ) -> None:
-    """Home Assistant was off 26 hours, and the full run can't confirm a deletion yet.
+    """Home Assistant was off 26 hours, and the full run can't confirm a diaper's deletion yet.
 
-    The hourly runs carry on with the last 25 hours; a bottle logged before
-    them arrives with the full run that ends well, once.
+    A bottle logged before the last 25 hours arrives with that full run all
+    the same, once. The diapers wait for the full run that ends well.
     """
     nanit = FakeNanit(BASE)
     sign = await _start(hass, signs, nanit)
@@ -995,13 +1259,14 @@ async def test_entries_from_a_day_off_arrive_with_the_first_full_run_that_ends_w
     # Back 26 hours later: the full run first, then a short run an hour on.
     freezer.tick(timedelta(hours=26))
     await _restart(hass, sign)
-    assert sign.importer.diagnostics()["babies"][0]["last_result"] == "deferred"
-    assert await _hours_later(hass, freezer, sign) == _short(27)
-    feeds = await _rows(hass, S.BOTTLE_FEEDS)
-    assert [hour for hour, _state, _sum in feeds if hour >= END] == list(
-        range(END + 2 * H, END + 27 * H, H)
+    assert sign.importer.diagnostics()["babies"][0]["last_result"] == "partial"
+    assert await _rows(hass, S.BOTTLE_FEEDS) == _dense(
+        {_h(MON, 9): 1.0, END: 1.0}, _h(MON, 9), END + 26 * H
     )
-    assert feeds[-1] == (END + 26 * H, 1.0, 2.0)
+    assert (await _rows(hass, S.DIAPER_CHANGES))[-1][0] == END - H
+    assert await _hours_later(hass, freezer, sign) == _short(27)
+    assert (await _rows(hass, S.BOTTLE_FEEDS))[-1] == (END + 26 * H, 1.0, 3.0)
+    assert (await _rows(hass, S.DIAPER_CHANGES))[0] == (_h(MON, 7), 1.0, 1.0)
 
     nanit.dropped = 0
     assert await _hours_later(hass, freezer, sign) == _short(28)
@@ -1032,7 +1297,7 @@ async def test_a_failed_full_run_stays_due_after_short_runs_that_end_well(
 
     with patch.object(care_log_import, "FULL_RUN_EVERY", timedelta(days=30)):
         assert await _hours_later(hass, freezer, sign, hours=26) == (
-            "deferred",
+            "partial",
             [(HISTORY, END + 26 * H)],
         )
         assert await _hours_later(hass, freezer, sign) == _short(27)
@@ -1073,7 +1338,7 @@ async def test_a_run_stopped_for_a_local_reason_keeps_an_earlier_retry_wait(
     sign = await _start(hass, signs, nanit)
     nanit.logs.remove(D1)
     with patch.object(care_log_import, "FULL_RUN_EVERY", timedelta(0)):
-        assert await _run(hass, sign) == "deferred"
+        assert await _run(hass, sign) == "partial"
         # A short run, stopped by polling turned off while Nanit answers.
         nanit.before_answer = lambda _number: hass.config_entries.async_update_entry(
             sign.entry, pref_disable_polling=True
@@ -1086,6 +1351,111 @@ async def test_a_run_stopped_for_a_local_reason_keeps_an_earlier_retry_wait(
         # Still within the wait: a short run again, not the whole history.
         assert await _run(hass, sign) == "ok"
         assert nanit.requests[asked:] == [(END - 25 * H, END)]
+
+
+OTHER = dataclasses.replace(BABY, uid="baby_other", name="Other", camera_uid="cam_other")
+
+
+def _slow_stored_rows_read(
+    freezer: FrozenDateTimeFactory, took: Callable[[int], timedelta]
+) -> Callable[..., bool]:
+    """Return a first database read of a run that takes time, as a real one does.
+
+    ``took`` gets the number of the read and returns how long it takes.
+    """
+    original = care_log_import._read_stored_from
+    reads = 0
+
+    def slow(*args: Any) -> bool:
+        nonlocal reads
+        reads += 1
+        freezer.tick(took(reads))
+        return original(*args)
+
+    return slow
+
+
+async def _full_runs_at_ticks(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    nanit: FakeNanit,
+    start: datetime,
+    hours: int,
+) -> list[int]:
+    """Return how many reads of the whole history each hourly tick after ``start`` began.
+
+    Each tick comes on the hour by the wall clock, however long the runs before it took.
+    """
+    began = []
+    for hour in range(1, hours + 1):
+        asked = len(nanit.requests)
+        freezer.move_to(start + timedelta(hours=hour))
+        async_fire_time_changed(hass)
+        await _settle(hass)
+        began.append(sum(low == HISTORY for low, _high in nanit.requests[asked:]))
+    return began
+
+
+async def test_a_failed_full_run_is_tried_again_at_the_tick_three_hours_later(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The run's first database read takes 50 ms, so it starts that much short of three hours."""
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit)
+    nanit.error = NanitConnectionError("offline")
+    slow = _slow_stored_rows_read(freezer, lambda _number: timedelta(milliseconds=50))
+    with patch.object(care_log_import, "_read_stored_from", slow):
+        start = dt_util.utcnow()
+        await _restart(hass, sign)
+        assert nanit.requests[-1] == (HISTORY, END)
+
+        assert await _full_runs_at_ticks(hass, freezer, nanit, start, 7) == [0, 0, 1, 0, 0, 1, 0]
+
+
+async def test_a_second_babys_full_run_is_tried_again_three_hours_later_whatever_the_first_took(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """The first baby's run takes two minutes at the start and a moment at every tick after.
+
+    So the second baby's run starts later in its hour at the start than at
+    the tick three hours on, when its wait is a little short of three hours.
+    """
+    nanit = FakeNanit(BASE)
+    sign = await _start(hass, signs, nanit, BABY, OTHER)
+    nanit.error = NanitConnectionError("offline")
+    slow = _slow_stored_rows_read(
+        freezer, lambda number: timedelta(minutes=2) if number <= 2 else timedelta(milliseconds=50)
+    )
+    with patch.object(care_log_import, "_read_stored_from", slow):
+        start = dt_util.utcnow()
+        await _restart(hass, sign)
+        assert nanit.requests[-2:] == [(HISTORY, END)] * 2
+
+        assert await _full_runs_at_ticks(hass, freezer, nanit, start, 4) == [0, 0, 2, 0]
+
+
+async def test_the_daily_full_run_comes_at_the_tick_a_day_later(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A full run ends a moment after its tick, so a day later its day is not quite over."""
+    nanit = FakeNanit(BASE)
+    slow = _slow_stored_rows_read(freezer, lambda _number: timedelta(milliseconds=50))
+    with patch.object(care_log_import, "_read_stored_from", slow):
+        start = dt_util.utcnow()
+        await _start(hass, signs, nanit)
+
+        began = await _full_runs_at_ticks(hass, freezer, nanit, start, 49)
+
+    assert [hour for hour, full in enumerate(began, 1) if full] == [24, 48]
 
 
 async def test_a_read_waits_a_second_after_the_last_and_the_second_read_five_minutes(
@@ -1381,6 +1751,185 @@ async def test_a_sign_in_that_has_read_comes_before_an_older_one_that_has_not(
     with pytest.raises(NanitConnectionError):
         await older.importer.async_run_baby(BABY, full=True)
     assert older.importer.is_writer(BABY.uid) is True
+
+
+async def test_a_writer_whose_read_fails_keeps_its_turn_unless_refused_for_long(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    first = await _start(hass, signs, FakeNanit(BASE))
+    second = await _start(hass, signs, FakeNanit(BASE))
+    first.nanit.error = NanitConnectionError("offline")
+
+    with pytest.raises(NanitConnectionError):
+        await first.importer.async_run_baby(BABY, full=False)
+
+    assert first.importer.is_writer(BABY.uid) is True
+    assert await _run(hass, second) == "not_writer"
+
+
+async def _try(hass: HomeAssistant, sign: Sign) -> str:
+    """Run once for the baby and return a failed read as a result, as the importer's loop does."""
+    try:
+        return await _run(hass, sign)
+    except NanitError:
+        return "read_failed"
+
+
+async def _both_refused_for_long(
+    hass: HomeAssistant, signs: list[Sign], freezer: FrozenDateTimeFactory, *, second_polls: bool
+) -> tuple[Sign, Sign, list[NanitCareLogCoordinator]]:
+    """Return two sign-ins that Nanit has kept refusing, the first added for longer.
+
+    The first loses access, the second takes over, then Nanit refuses the
+    second too. With ``second_polls`` False the second's care log entities
+    are disabled, as one would for a second sign-in on the same baby. Its
+    reader then has no listeners, so Home Assistant never polls it, and only
+    its importer asks Nanit.
+    """
+    first = Sign(hass, FakeNanit(BASE))
+    second = Sign(hass, FakeNanit(BASE))
+    readers = []
+    for sign in (first, second):
+        signs.append(sign)
+        readers.append(await _real_reader(hass, sign))
+        _shared(hass).importers[sign.entry.entry_id] = sign.importer
+    assert await _run(hass, first, full=True) == "ok"
+    refused = NanitRequestRefused("Calendar fetch", 403)
+
+    async def hour() -> None:
+        freezer.tick(timedelta(hours=1))
+        await readers[0].async_refresh()
+        if second_polls:
+            await readers[1].async_refresh()
+        await _try(hass, first)
+        await _try(hass, second)
+
+    first.nanit.error = refused
+    for _ in range(4):
+        await hour()
+    assert readers[0].refused_for_long
+    assert await _try(hass, second) == "ok"
+    second.nanit.error = refused
+    for _ in range(5):
+        await hour()
+    assert readers[1].refused_for_long
+    return first, second, readers
+
+
+async def test_a_refused_sign_in_with_no_failed_read_goes_before_one_whose_read_failed(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Nanit refuses both from the same moment, and both readers poll.
+
+    The first, added first, writes until both are refused for long, so only
+    its importer ran reads that failed. The second's importer never asked.
+    """
+    first = Sign(hass, FakeNanit(BASE))
+    second = Sign(hass, FakeNanit(BASE))
+    readers = []
+    for sign in (first, second):
+        signs.append(sign)
+        readers.append(await _real_reader(hass, sign))
+        _shared(hass).importers[sign.entry.entry_id] = sign.importer
+    assert await _run(hass, first, full=True) == "ok"
+    refused = NanitRequestRefused("Calendar fetch", 403)
+    first.nanit.error = second.nanit.error = refused
+
+    for hour in range(4):
+        freezer.tick(timedelta(hours=1))
+        for reader in readers:
+            await reader.async_refresh()
+        if hour < 3:
+            assert first.importer.is_writer(BABY.uid) is True
+            assert await _try(hass, first) == "read_failed"
+
+    assert readers[0].refused_for_long
+    assert readers[1].refused_for_long
+    assert second.importer.is_writer(BABY.uid) is True
+    assert first.importer.is_writer(BABY.uid) is False
+
+
+@pytest.mark.parametrize("second_polls", [False, True], ids=["no_listeners", "listeners"])
+async def test_a_sign_in_let_in_again_takes_over_when_both_were_refused_for_long(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+    second_polls: bool,
+) -> None:
+    """Nanit lets the second in again and never the first, which was added first."""
+    first, second, readers = await _both_refused_for_long(
+        hass, signs, freezer, second_polls=second_polls
+    )
+    second.nanit.error = None
+
+    results = []
+    for _ in range(4):
+        freezer.tick(timedelta(hours=1))
+        await readers[0].async_refresh()
+        if second_polls:
+            await readers[1].async_refresh()
+        await _try(hass, first)
+        results.append(await _try(hass, second))
+
+    assert "ok" in results, results
+    assert results[-1] == "ok"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [NanitConnectionError("offline"), NanitAuthError("expired"), NanitRateLimited("slow", 60)],
+    ids=["offline", "sign_in_expired", "slow_down"],
+)
+async def test_a_refused_sign_in_whose_reads_now_fail_another_way_does_not_keep_the_turn(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+    failure: NanitError,
+) -> None:
+    """Both were refused for long. The first now fails without a refusal, and the second is let in.
+
+    Nothing polls either reader, so only the importers ask Nanit.
+    """
+    first, second, _readers = await _both_refused_for_long(hass, signs, freezer, second_polls=False)
+    first.nanit.error = failure
+    second.nanit.error = None
+
+    results = []
+    for _ in range(4):
+        freezer.tick(timedelta(hours=1))
+        await _try(hass, first)
+        results.append(await _try(hass, second))
+
+    assert results[-1] == "ok", results
+
+
+async def test_sign_ins_refused_for_long_each_ask_again_but_never_within_an_hour_of_a_refusal(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Nothing polls either reader, so every request is an importer's."""
+    first, second, _readers = await _both_refused_for_long(hass, signs, freezer, second_polls=False)
+    asked: dict[int, list[datetime]] = {0: [], 1: []}
+
+    for _ in range(8):
+        freezer.tick(timedelta(hours=1))
+        for number, sign in enumerate((first, second)):
+            before = len(sign.nanit.requests)
+            assert await _try(hass, sign) in ("read_failed", "not_writer")
+            asked[number] += [dt_util.utcnow()] * (len(sign.nanit.requests) - before)
+
+    for times in asked.values():
+        assert 4 <= len(times) <= 8, asked
+        assert all(
+            later - earlier >= CARE_LOG_REFUSED_RECHECK for earlier, later in pairwise(times)
+        ), asked
 
 
 # ---------------------------------------------------------------------------

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib
+import logging
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -22,16 +25,21 @@ from aionanit.exceptions import (
     NanitRateLimited,
     NanitRequestRefused,
 )
+from custom_components.nanit import coordinator as nanit_coordinator
+from custom_components.nanit.baby_code import baby_code
 from custom_components.nanit.const import (
     ACTIVITY_FEED_GAP,
     ACTIVITY_FEED_MAX_ROWS,
     ACTIVITY_FEED_WINDOW,
+    ACTIVITY_LAPSE_FORGIVEN,
+    ACTIVITY_PLAN_RECHECK,
+    ACTIVITY_PLAN_RECHECK_LAPSED,
     ACTIVITY_POLL_INTERVAL,
     ACTIVITY_RESEED_INTERVAL,
     ACTIVITY_SEED_LIMIT,
     DOMAIN,
 )
-from custom_components.nanit.coordinator import NanitActivityCoordinator
+from custom_components.nanit.coordinator import NanitActivityCoordinator, NanitNetworkCoordinator
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nanit.hub import NanitHub
 from custom_components.nanit.sensor import NanitSleepStateSensor, NanitSleepStateSinceSensor
@@ -45,7 +53,7 @@ from custom_components.nanit.sleep_state import (
     update_sleep_log,
 )
 
-from .conftest import MOCK_BABY_1, MOCK_EMAIL, mock_entry_data_v2
+from .conftest import MOCK_BABY_1, MOCK_BABY_2, MOCK_EMAIL, mock_entry_data_v2
 
 _models = importlib.import_module("aionanit.models")
 ActivityEvent = _models.ActivityEvent
@@ -70,6 +78,34 @@ def _no_retry_wait() -> Iterator[None]:
         yield
 
 
+class _Mono:
+    """The loop's monotonic clock here: the (patched) wall clock plus ``offset``.
+
+    It moves at the wall clock's rate but sits far from Unix time, as the real
+    one does, so a value from one clock compared with one from the other fails.
+    A test moves ``offset`` to model a host clock step.
+    """
+
+    def __init__(self) -> None:
+        # Far from Unix time, as the real loop clock (seconds since boot) is,
+        # so a value from one clock compared with one from the other fails
+        # loudly. A whole number, so wall times shift exactly.
+        self.offset = -1_000_000_000.0
+
+    def __call__(self, hass: HomeAssistant) -> float:
+        return dt_util.utcnow().timestamp() + self.offset
+
+
+@pytest.fixture(autouse=True)
+def _mono() -> Iterator[_Mono]:
+    mono = _Mono()
+    with (
+        patch("custom_components.nanit.coordinator.loop_time", mono),
+        patch("custom_components.nanit.hub.loop_time", mono),
+    ):
+        yield mono
+
+
 def _entry(hass: HomeAssistant) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN, data=mock_entry_data_v2(), version=2, unique_id=MOCK_EMAIL
@@ -78,14 +114,63 @@ def _entry(hass: HomeAssistant) -> MockConfigEntry:
     return entry
 
 
-def _coordinator(
-    hass: HomeAssistant, fetch: AsyncMock, feed: AsyncMock | None = None
-) -> NanitActivityCoordinator:
+class _Plan:
+    """The hub's view of the baby's plan: a sleep window the test sets, and the reads."""
+
+    def __init__(self, days: int | None, hass: HomeAssistant) -> None:
+        self.days = days
+        self._hass = hass
+        # The max_age of each read that may ask Nanit (the hub decides).
+        self.reads: list[float] = []
+        # As if every read were a fresh answer: when one last showed tracking.
+        self.tracked_at: float | None = None
+
+    def _answer(self) -> int | None:
+        if self.days:
+            # On the loop clock, as the real hub stamps it.
+            self.tracked_at = nanit_coordinator.loop_time(self._hass)
+        return self.days
+
+    def sleep_window_days(self, baby_uid: str) -> int | None:
+        assert baby_uid == "baby_1"
+        return self._answer()
+
+    async def async_sleep_window_days(self, baby_uid: str, max_age: float) -> int | None:
+        assert baby_uid == "baby_1"
+        self.reads.append(max_age)
+        return self._answer()
+
+    def tracking_seen_at(self, baby_uid: str) -> float | None:
+        assert baby_uid == "baby_1"
+        return self.tracked_at
+
+    def subscription(self, baby_uid: str) -> tuple[str | None, str | None]:
+        assert baby_uid == "baby_1"
+        return (None, None) if self.days == 0 else ("active", "INSIGHTS_BASIC")
+
+
+def _planned(
+    hass: HomeAssistant,
+    fetch: AsyncMock,
+    feed: AsyncMock | None = None,
+    days: int | None = None,
+) -> tuple[NanitActivityCoordinator, _Plan]:
+    plan = _Plan(days, hass)
     hub = MagicMock()
     hub.client.async_get_activity_events = fetch
     hub.client.async_get_activity_feed = feed or AsyncMock(return_value=_feed([]))
+    hub.sleep_window_days = plan.sleep_window_days
+    hub.async_sleep_window_days = plan.async_sleep_window_days
+    hub.subscription = plan.subscription
+    hub.tracking_seen_at = plan.tracking_seen_at
     baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
-    return NanitActivityCoordinator(hass, _entry(hass), hub, baby)
+    return NanitActivityCoordinator(hass, _entry(hass), hub, baby), plan
+
+
+def _coordinator(
+    hass: HomeAssistant, fetch: AsyncMock, feed: AsyncMock | None = None
+) -> NanitActivityCoordinator:
+    return _planned(hass, fetch, feed)[0]
 
 
 # --- the state each event starts --------------------------------------------
@@ -592,15 +677,23 @@ async def test_auth_failure_at_setup_propagates(
 
 
 @pytest.mark.parametrize(
-    ("status", "has_state"),
+    ("status", "has_state", "days", "plan"),
     [
-        (SleepStatus(event=_event("a", "FELL_ASLEEP", 1.0)), True),
-        (SleepStatus(), False),
-        (None, False),
+        (
+            SleepStatus(event=_event("a", "FELL_ASLEEP", 1.0)),
+            True,
+            2,
+            ("active", "INSIGHTS_BASIC"),
+        ),
+        (SleepStatus(), False, 0, (None, None)),
+        (None, False, None, (None, None)),
     ],
 )
 async def test_diagnostics_report_only_whether_a_state_is_known(
-    status: SleepStatus | None, has_state: bool
+    status: SleepStatus | None,
+    has_state: bool,
+    days: int | None,
+    plan: tuple[str | None, str | None],
 ) -> None:
     activity = MagicMock(
         last_update_success=True,
@@ -608,6 +701,9 @@ async def test_diagnostics_report_only_whether_a_state_is_known(
         update_interval=timedelta(seconds=ACTIVITY_POLL_INTERVAL),
         requests_held=False,
         data=status,
+        sleep_window_days=days,
+        subscription_status=plan[0],
+        subscription_level=plan[1],
     )
     cam_data = MagicMock(
         baby=Baby(uid="baby_1", name="Nursery", camera_uid="cam_1"),
@@ -628,4 +724,956 @@ async def test_diagnostics_report_only_whether_a_state_is_known(
         "update_interval_s": float(ACTIVITY_POLL_INTERVAL),
         "requests_held": False,
         "has_state": has_state,
+        "sleep_window_days": days,
+        "subscription_status": plan[0],
+        "subscription_level": plan[1],
     }
+
+
+# --- the plan: no sleep tracking without Insights (#262) ----------------------
+
+_COORDINATOR_LOGGER = "custom_components.nanit.coordinator"
+
+
+def _plan_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The plan lines logged, each as '<LEVEL> <message>'."""
+    return [
+        f"{record.levelname} {record.getMessage()}"
+        for record in caplog.records
+        if record.name == _COORDINATOR_LOGGER and "plan" in record.getMessage()
+    ]
+
+
+async def test_a_plan_without_sleep_tracking_asks_for_no_timeline(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A lapsed plan: Nanit still answers, but the old state must not be shown."""
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
+    feed = AsyncMock(return_value=_feed([]))
+    coordinator, plan = _planned(hass, fetch, feed, days=0)
+    caplog.set_level(logging.INFO, logger=_COORDINATOR_LOGGER)
+
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+
+    fetch.assert_not_awaited()
+    feed.assert_not_awaited()
+    # Unknown, not unavailable: the poll succeeded.
+    assert coordinator.last_update_success is True
+    assert coordinator.data == SleepStatus()
+    assert NanitSleepStateSensor(coordinator).native_value is None
+    assert NanitSleepStateSinceSensor(coordinator).native_value is None
+    assert coordinator.sleep_window_days == 0
+    assert coordinator.update_interval == timedelta(seconds=ACTIVITY_POLL_INTERVAL)
+    # The first poll reads the window setup stored; the next may refresh it
+    # after a little over one network poll, so a renewal is seen soon.
+    assert plan.reads == [ACTIVITY_PLAN_RECHECK_LAPSED]
+    # Said once, as a warning (Home Assistant hides info by default), with
+    # the baby's code and never its uid.
+    (line,) = _plan_lines(caplog)
+    assert line.startswith("WARNING ")
+    assert baby_code("baby_1") in line
+    assert "baby_1" not in line
+
+
+async def test_without_a_window_the_timeline_is_read_as_before(hass: HomeAssistant) -> None:
+    """A /babies row that doesn't say: no plan check, the timeline as before."""
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
+    feed = AsyncMock(return_value=_feed([]))
+    coordinator, plan = _planned(hass, fetch, feed, days=None)
+
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+
+    assert (fetch.await_count, feed.await_count) == (1, 1)
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
+    assert coordinator.sleep_window_days is None
+    # Nothing that could ask Nanit for /babies.
+    assert plan.reads == []
+
+
+async def test_a_plan_with_sleep_tracking_reads_the_timeline(hass: HomeAssistant) -> None:
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
+    feed = AsyncMock(return_value=_feed([]))
+    coordinator, plan = _planned(hass, fetch, feed, days=2)
+
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+
+    assert (fetch.await_count, feed.await_count) == (1, 1)
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
+    assert coordinator.sleep_window_days == 2
+    # Rechecked only when the newest /babies answer is an hour old.
+    assert plan.reads == [ACTIVITY_PLAN_RECHECK]
+
+
+async def test_a_plan_that_lapses_and_comes_back_reads_the_newest_entries_again(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    t0 = dt_util.utcnow()
+    # The plan comes back 35 minutes after it was seen gone: not a blip.
+    at = [t0 + timedelta(minutes=m) for m in (0, 5, 10, 45)]
+    fetch = AsyncMock(
+        side_effect=[
+            [_event("a", "FELL_ASLEEP", t0.timestamp() - 600 * 60)],
+            # After the renewal: the newest entries still hold a wake from
+            # before the plan ended, and a new sleep since.
+            [
+                _event("w", "WOKE_UP", t0.timestamp() - 30 * 60),
+                _event("b", "FELL_ASLEEP", at[3].timestamp() - 60),
+            ],
+        ]
+    )
+    feed = AsyncMock(return_value=_feed([]))
+    coordinator, plan = _planned(hass, fetch, feed, days=2)
+    caplog.set_level(logging.INFO, logger=_COORDINATOR_LOGGER)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = at[0]
+        await coordinator.async_refresh()
+        now.return_value = at[1]
+        await coordinator.async_refresh()
+        assert (fetch.await_count, feed.await_count) == (1, 1)
+        assert coordinator.data.state == SLEEP_STATE_ASLEEP
+
+        # The plan ends: an enabled sensor goes unknown, still available.
+        plan.days = 0
+        now.return_value = at[2]
+        await coordinator.async_refresh()
+
+        assert (fetch.await_count, feed.await_count) == (1, 1)
+        assert coordinator.last_update_success is True
+        assert coordinator.data.state is None
+        assert len(_plan_lines(caplog)) == 1
+
+        # It comes back: the newest entries are read, not the hour's range
+        # on top of the old log, and only the event since the lapse counts.
+        plan.days = 30
+        now.return_value = at[3]
+        await coordinator.async_refresh()
+
+    assert (fetch.await_count, feed.await_count) == (2, 1)
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
+    assert coordinator.data.event is not None
+    assert coordinator.data.event.uid == "b"
+    assert coordinator.sleep_window_days == 30
+    lapse, renewal = _plan_lines(caplog)
+    assert lapse.startswith("WARNING ")
+    assert renewal.startswith("INFO ")
+    assert plan.reads == [
+        ACTIVITY_PLAN_RECHECK,
+        ACTIVITY_PLAN_RECHECK,
+        ACTIVITY_PLAN_RECHECK_LAPSED,
+    ]
+
+
+@pytest.mark.parametrize(("days", "enabled"), [(0, False), (2, True), (None, True)])
+async def test_sensors_of_a_plan_without_sleep_tracking_are_added_disabled(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, days: int | None, enabled: bool
+) -> None:
+    """Setup on a lapsed account: the timeline still holds old events, not trusted."""
+    entry = _entry(hass)
+    entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+    hub = NanitHub(hass, MagicMock(), entry)
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, days)]
+    events = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
+    mock_nanit_client.async_get_activity_events = events
+    with (
+        patch("custom_components.nanit.hub.NanitPushCoordinator") as push_cls,
+        patch("custom_components.nanit.hub.NanitActivityCoordinator", NanitActivityCoordinator),
+    ):
+        push_cls.return_value = MagicMock(async_setup=AsyncMock())
+        await hub.async_setup()
+
+    activity = hub.camera_data[MOCK_BABY_1.camera_uid].activity_coordinator
+    assert activity is not None
+    assert NanitSleepStateSensor(activity).entity_registry_enabled_default is enabled
+    assert NanitSleepStateSinceSensor(activity).entity_registry_enabled_default is enabled
+    assert events.await_count == (0 if days == 0 else 1)
+    await hub.async_close()
+
+
+# --- the hub keeps each baby's window from the /babies reads it makes ---------
+
+
+def _with_window(baby: Any, days: int | None) -> Any:
+    return dataclasses.replace(baby, sleep_window_days=days)
+
+
+async def test_the_hub_keeps_the_window_from_each_babies_read(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+
+    assert hub.sleep_window_days(MOCK_BABY_1.uid) is None
+    await hub.async_get_babies_tolerant()
+    assert hub.sleep_window_days(MOCK_BABY_1.uid) == 0
+
+    # A read that leaves the baby out keeps what it had.
+    mock_nanit_client.async_get_babies.return_value = []
+    await hub.async_get_babies_tolerant()
+    assert hub.sleep_window_days(MOCK_BABY_1.uid) == 0
+    assert hub.sleep_window_days("someone_else") is None
+    await hub.async_close()
+
+
+async def test_the_hub_reads_babies_only_when_its_answer_is_old(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    reads = mock_nanit_client.async_get_babies_result
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+    await hub.async_get_babies_tolerant()
+    assert reads.await_count == 1
+
+    # Fresh: no request.
+    assert await hub.async_sleep_window_days(MOCK_BABY_1.uid, 360) == 0
+    assert reads.await_count == 1
+
+    # Old: one request, and its answer.
+    hub._babies_fetched_at = hass.loop.time() - 361
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 2)]
+    assert await hub.async_sleep_window_days(MOCK_BABY_1.uid, 360) == 2
+    assert reads.await_count == 2
+
+    # A failed read keeps the window last read.
+    hub._babies_fetched_at = hass.loop.time() - 361
+    mock_nanit_client.async_get_babies.side_effect = NanitConnectionError("babies: x")
+    assert await hub.async_sleep_window_days(MOCK_BABY_1.uid, 360) == 2
+
+    # A rejected login is raised, for reauth.
+    hub._babies_fetched_at = hass.loop.time() - 361
+    mock_nanit_client.async_get_babies.side_effect = NanitAuthError("nope")
+    with pytest.raises(NanitAuthError):
+        await hub.async_sleep_window_days(MOCK_BABY_1.uid, 360)
+    await hub.async_close()
+
+
+async def test_with_tracking_the_plan_is_read_at_most_hourly(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """The reader's recheck while the plan has sleep tracking: an hour, not more."""
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    reads = mock_nanit_client.async_get_babies_result
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 2)]
+    await hub.async_get_babies_tolerant()
+
+    hub._babies_fetched_at = hass.loop.time() - 3599
+    await hub.async_sleep_window_days(MOCK_BABY_1.uid, ACTIVITY_PLAN_RECHECK)
+    assert reads.await_count == 1
+
+    hub._babies_fetched_at = hass.loop.time() - 3601
+    await hub.async_sleep_window_days(MOCK_BABY_1.uid, ACTIVITY_PLAN_RECHECK)
+    assert reads.await_count == 2
+    await hub.async_close()
+
+
+async def test_a_network_poll_tells_the_sleep_reader_the_plan_ended(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """End to end on a real hub: the plan rides on /babies reads already made."""
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 2)]
+    events = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
+    mock_nanit_client.async_get_activity_events = events
+    mock_nanit_client.async_get_activity_feed = AsyncMock(return_value=_feed([]))
+    babies_reads = mock_nanit_client.async_get_babies_result
+    network = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    activity = NanitActivityCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+
+    await network.async_refresh()
+    await activity.async_refresh()
+    assert activity.data.state == SLEEP_STATE_ASLEEP
+
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+    await network.async_refresh()
+    await activity.async_refresh()
+
+    assert activity.data.state is None
+    assert events.await_count == 1
+    # Only the network sensors' own polls read /babies.
+    assert babies_reads.await_count == 2
+    await hub.async_close()
+
+
+# --- fixes from review: what a renewal shows, rows without the block, holds ---
+
+
+def _age(hub: NanitHub, secs: float) -> None:
+    """Pretend ``secs`` passed since the hub's newest /babies read."""
+    assert hub._babies_fetched_at is not None
+    hub._babies_fetched_at -= secs
+
+
+async def test_a_renewal_does_not_bring_back_the_state_from_before_the_lapse(
+    hass: HomeAssistant,
+) -> None:
+    """The timeline has nothing after a lapse, so its newest entries are all from before."""
+    old = _event("a", "FELL_ASLEEP", _ts(5 * 24 * 60))
+    fetch = AsyncMock(return_value=[old])
+    coordinator, plan = _planned(hass, fetch, days=0)
+    await coordinator.async_refresh()
+    assert coordinator.data.state is None
+
+    plan.days = 30
+    await coordinator.async_refresh()
+    assert fetch.await_count == 1
+    assert coordinator.last_update_success is True
+    assert coordinator.data.state is None
+
+    # Nor at a later read of the newest entries.
+    coordinator._last_seed = _ts(ACTIVITY_RESEED_INTERVAL / 60 + 1)
+    await coordinator.async_refresh()
+    assert fetch.await_count == 2
+    assert coordinator.data.state is None
+
+
+async def test_a_row_without_the_block_does_not_end_the_lapse(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """0, then a /babies row without subscription.limits: still lapsed."""
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+    events = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(3 * 24 * 60))])
+    mock_nanit_client.async_get_activity_events = events
+    mock_nanit_client.async_get_activity_feed = AsyncMock(return_value=_feed([]))
+    network = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    activity = NanitActivityCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    await network.async_refresh()
+    await activity.async_refresh()
+    assert activity.data.state is None
+
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, None)]
+    await network.async_refresh()
+    await activity.async_refresh()
+
+    assert hub.sleep_window_days(MOCK_BABY_1.uid) == 0
+    assert activity.last_update_success, repr(activity.last_exception)
+    assert activity.sleep_window_days == 0
+    assert activity.data.state is None
+    events.assert_not_awaited()
+    await hub.async_close()
+
+
+async def test_a_hold_from_before_the_lapse_ends_with_it(hass: HomeAssistant) -> None:
+    fetch = AsyncMock(side_effect=NanitRequestRefused("Activity events fetch", 403))
+    coordinator, plan = _planned(hass, fetch, days=2)
+    await coordinator.async_refresh()
+    assert coordinator.requests_held
+
+    plan.days = 0
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    # Nothing is held while no timeline request goes out.
+    assert not coordinator.requests_held
+    assert coordinator.update_interval == timedelta(seconds=ACTIVITY_POLL_INTERVAL)
+
+    plan.days = 30
+    fetch.side_effect = None
+    fetch.return_value = [_event("a", "FELL_ASLEEP", _ts(-1))]
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success, repr(coordinator.last_exception)
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
+
+
+async def test_a_lapse_resets_a_throttled_interval(hass: HomeAssistant) -> None:
+    fetch = AsyncMock(side_effect=NanitRateLimited("Activity events fetch", 7200))
+    coordinator, plan = _planned(hass, fetch, days=2)
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == timedelta(seconds=7200)
+
+    plan.days = 0
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == timedelta(seconds=ACTIVITY_POLL_INTERVAL)
+
+
+async def test_an_empty_seed_after_a_renewal_shows_no_old_state(hass: HomeAssistant) -> None:
+    """The log from before the lapse is forgotten, not carried over the renewal."""
+    fetch = AsyncMock(side_effect=[[_event("a", "FELL_ASLEEP", _ts(60))], []])
+    coordinator, plan = _planned(hass, fetch, days=2)
+    await coordinator.async_refresh()
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
+
+    plan.days = 0
+    await coordinator.async_refresh()
+    plan.days = 2
+    await coordinator.async_refresh()
+
+    assert fetch.await_count == 2
+    assert coordinator.data.state is None
+
+
+async def test_the_plan_reaches_diagnostics_from_the_babies_row(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [
+        dataclasses.replace(
+            MOCK_BABY_1,
+            sleep_window_days=2,
+            subscription_status="active",
+            subscription_level="INSIGHTS_BASIC",
+        )
+    ]
+    mock_nanit_client.async_get_activity_events = AsyncMock(return_value=[])
+    activity = NanitActivityCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    await hub.async_get_babies_tolerant()
+    await activity.async_refresh()
+
+    assert (activity.subscription_status, activity.subscription_level) == (
+        "active",
+        "INSIGHTS_BASIC",
+    )
+    await hub.async_close()
+
+
+async def test_the_raw_babies_path_records_the_window(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies_result.side_effect = KeyError("camera")
+    raw = AsyncMock(
+        return_value=_models.BabiesFetch(babies=(_with_window(MOCK_BABY_1, 0),), dropped=0)
+    )
+    with patch.object(hub, "_async_get_babies_raw", raw):
+        await hub.async_get_babies_tolerant()
+
+    assert hub.sleep_window_days(MOCK_BABY_1.uid) == 0
+    await hub.async_close()
+
+
+async def test_two_babies_share_one_babies_read(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    babies = [_with_window(MOCK_BABY_1, 0), _with_window(MOCK_BABY_2, 0)]
+    gate = asyncio.Event()
+
+    async def slow() -> list[Any]:
+        await gate.wait()
+        return babies
+
+    mock_nanit_client.async_get_babies.side_effect = slow
+    first = asyncio.ensure_future(hub.async_sleep_window_days(MOCK_BABY_1.uid, 360))
+    second = asyncio.ensure_future(hub.async_sleep_window_days(MOCK_BABY_2.uid, 360))
+    await asyncio.sleep(0)
+    gate.set()
+
+    assert (await first, await second) == (0, 0)
+    assert mock_nanit_client.async_get_babies_result.await_count == 1
+    await hub.async_close()
+
+
+async def test_a_failed_babies_read_is_not_retried_at_every_poll(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+    await hub.async_get_babies_tolerant()
+    reads = mock_nanit_client.async_get_babies_result
+    _age(hub, 400)
+    mock_nanit_client.async_get_babies.side_effect = NanitRateLimited("Babies fetch", None)
+
+    assert await hub.async_sleep_window_days(MOCK_BABY_1.uid, 360) == 0
+    assert await hub.async_sleep_window_days(MOCK_BABY_1.uid, 360) == 0
+    assert reads.await_count == 2  # setup's, then one failed try
+
+    _age(hub, 400)
+    assert await hub.async_sleep_window_days(MOCK_BABY_1.uid, 360) == 0
+    assert reads.await_count == 3
+    await hub.async_close()
+
+
+async def test_a_rejected_login_on_the_plan_read_starts_reauth(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+    activity = NanitActivityCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    await hub.async_get_babies_tolerant()
+    await activity.async_refresh()
+    _age(hub, 400)
+    mock_nanit_client.async_get_babies.side_effect = NanitAuthError("x")
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await activity._async_update_data()
+    await hub.async_close()
+
+
+@pytest.mark.parametrize(
+    ("days", "network", "own_reads", "timeline"),
+    [
+        (0, True, 0, 0),  # lapsed, WiFi sensors polling
+        (0, False, 6, 0),  # lapsed, WiFi sensors disabled: every second poll
+        (2, True, 0, 13),  # active, WiFi sensors polling
+        (2, False, 1, 13),  # active, WiFi sensors disabled: hourly
+    ],
+)
+async def test_requests_over_an_hour(
+    hass: HomeAssistant,
+    mock_nanit_client: MagicMock,
+    days: int,
+    network: bool,
+    own_reads: int,
+    timeline: int,
+) -> None:
+    """Every request a real hub sends over 13 five-minute polls, per configuration."""
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, days)]
+    events = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(5))])
+    feed = AsyncMock(return_value=_feed([]))
+    mock_nanit_client.async_get_activity_events = events
+    mock_nanit_client.async_get_activity_feed = feed
+    net = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    act = NanitActivityCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    reads = mock_nanit_client.async_get_babies_result
+    await hub.async_get_babies_tolerant()  # setup's read
+    await act.async_refresh()  # the first poll, at setup
+    base = reads.await_count
+    net_reads = 0
+    t0 = dt_util.utcnow()
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        for i in range(1, 14):
+            _age(hub, ACTIVITY_POLL_INTERVAL)
+            now.return_value = t0 + timedelta(seconds=ACTIVITY_POLL_INTERVAL * i)
+            if network:
+                await net.async_refresh()
+                net_reads += 1
+            await act.async_refresh()
+            assert act.last_update_success, repr(act.last_exception)
+
+    assert reads.await_count - base - net_reads == own_reads
+    assert events.await_count + feed.await_count - (1 if days else 0) == timeline
+    await hub.async_close()
+
+
+# --- round three: blips, an active row without the window, a 429's wait -------
+
+
+def _poll_at(t0: datetime, minutes: float) -> datetime:
+    return t0 + timedelta(minutes=minutes)
+
+
+async def test_a_brief_lapse_hides_nothing(hass: HomeAssistant) -> None:
+    """One read saying 0 on a paid plan: once it is back, the timeline counts as it was."""
+    t0 = dt_util.utcnow()
+    asleep = _event("a", "FELL_ASLEEP", t0.timestamp() - 2 * 3600)
+    fetch = AsyncMock(return_value=[asleep])
+    feed = AsyncMock(return_value=_feed([]))
+    coordinator, plan = _planned(hass, fetch, feed, days=2)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = _poll_at(t0, 0)
+        await coordinator.async_refresh()
+        assert coordinator.data.state == SLEEP_STATE_ASLEEP
+        plan.days = 0
+        now.return_value = _poll_at(t0, 5)
+        await coordinator.async_refresh()
+        assert coordinator.data.state is None
+        plan.days = 2
+        now.return_value = _poll_at(t0, 10)
+        await coordinator.async_refresh()
+        assert coordinator.data.state == SLEEP_STATE_ASLEEP
+
+        # A wake from just before the blip, which Nanit records late, counts.
+        late = _event("w", "WOKE_UP", _poll_at(t0, 5).timestamp() - 300)
+        feed.return_value = _feed([late])
+        now.return_value = _poll_at(t0, 15)
+        await coordinator.async_refresh()
+
+    assert coordinator.data.state == SLEEP_STATE_AWAKE
+
+
+async def test_a_lapse_of_the_forgiven_length_hides_the_events_before_it(
+    hass: HomeAssistant,
+) -> None:
+    t0 = dt_util.utcnow()
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", t0.timestamp() - 2 * 3600)])
+    coordinator, plan = _planned(hass, fetch, days=2)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = _poll_at(t0, 0)
+        await coordinator.async_refresh()
+        plan.days = 0
+        now.return_value = _poll_at(t0, 5)
+        await coordinator.async_refresh()
+        plan.days = 2
+        now.return_value = _poll_at(t0, ACTIVITY_LAPSE_FORGIVEN / 60)
+        await coordinator.async_refresh()
+
+    assert fetch.await_count == 2
+    assert coordinator.data.state is None
+
+
+async def test_a_blip_after_a_long_lapse_keeps_its_floor(hass: HomeAssistant) -> None:
+    """A forgiven blip doesn't bring back what an earlier real lapse hid."""
+    t0 = dt_util.utcnow()
+    old = _event("a", "FELL_ASLEEP", t0.timestamp() - 3 * 24 * 3600)
+    fetch = AsyncMock(return_value=[old])
+    coordinator, plan = _planned(hass, fetch, days=0)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = _poll_at(t0, 0)
+        await coordinator.async_refresh()  # lapsed at the first read
+        plan.days = 2
+        now.return_value = _poll_at(t0, 5)
+        await coordinator.async_refresh()
+        plan.days = 0
+        now.return_value = _poll_at(t0, 10)
+        await coordinator.async_refresh()  # a blip
+        plan.days = 2
+        now.return_value = _poll_at(t0, 15)
+        await coordinator.async_refresh()
+
+    assert fetch.await_count == 2
+    assert coordinator.data.state is None
+
+
+async def test_a_pre_lapse_event_from_the_last_hour_is_dropped_at_renewal(
+    hass: HomeAssistant,
+) -> None:
+    """The stale event is minutes old, not days: the floor is the lapse, not an hour before."""
+    t0 = dt_util.utcnow()
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", t0.timestamp() - 600)])
+    coordinator, plan = _planned(hass, fetch, days=0)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = _poll_at(t0, 0)
+        await coordinator.async_refresh()
+        plan.days = 2
+        now.return_value = _poll_at(t0, 5)
+        await coordinator.async_refresh()
+
+    assert coordinator.data.state is None
+
+
+async def test_the_hour_range_after_a_renewal_is_filtered_too(hass: HomeAssistant) -> None:
+    t0 = dt_util.utcnow()
+    stale = _event("a", "FELL_ASLEEP", t0.timestamp() - 600)
+    fetch = AsyncMock(return_value=[])
+    feed = AsyncMock(return_value=_feed([stale]))
+    coordinator, plan = _planned(hass, fetch, feed, days=0)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = _poll_at(t0, 0)
+        await coordinator.async_refresh()
+        plan.days = 2
+        now.return_value = _poll_at(t0, 5)
+        await coordinator.async_refresh()  # the newest entries (none)
+        now.return_value = _poll_at(t0, 10)
+        await coordinator.async_refresh()  # the hour's range
+
+    assert feed.await_count == 1
+    assert coordinator.data.state is None
+
+
+async def test_the_hub_keeps_status_from_a_row_without_the_window(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [
+        dataclasses.replace(MOCK_BABY_1, sleep_window_days=None, subscription_status="active")
+    ]
+    await hub.async_get_babies_tolerant()
+
+    assert hub.subscription(MOCK_BABY_1.uid) == ("active", None)
+    await hub.async_close()
+
+
+@pytest.mark.parametrize(
+    ("minutes", "state"),
+    [(25, SLEEP_STATE_ASLEEP), (29.99, SLEEP_STATE_ASLEEP), (30, None), (90, None)],
+)
+async def test_only_a_lapse_under_half_an_hour_is_forgiven(
+    hass: HomeAssistant, minutes: int, state: str | None
+) -> None:
+    t0 = dt_util.utcnow()
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", t0.timestamp() - 2 * 3600)])
+    coordinator, plan = _planned(hass, fetch, days=2)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = _poll_at(t0, 0)
+        await coordinator.async_refresh()
+        plan.days = 0
+        now.return_value = _poll_at(t0, 5)
+        await coordinator.async_refresh()
+        plan.days = 2
+        now.return_value = _poll_at(t0, minutes)
+        await coordinator.async_refresh()
+
+    assert coordinator.data.state == state
+
+
+# --- round four: a lapse is measured from the last answer that showed tracking --
+
+
+def _hub_reading(
+    hass: HomeAssistant, client: MagicMock, asleep_at: float
+) -> tuple[NanitHub, NanitActivityCoordinator]:
+    """A real hub whose babies show a paid plan, and a reader whose timeline says asleep."""
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 2)]
+    client.async_get_activity_events = AsyncMock(
+        return_value=[_event("a", "FELL_ASLEEP", asleep_at)]
+    )
+    client.async_get_activity_feed = AsyncMock(return_value=_feed([]))
+    return hub, NanitActivityCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+
+
+async def test_a_lapse_noticed_late_is_measured_from_the_last_answer_with_tracking(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """WiFi sensors disabled: the plan is read hourly, so a long lapse is seen only briefly."""
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = t0
+        await hub.async_get_babies_tolerant()  # setup's read
+        await activity.async_refresh()
+        assert activity.data.state == SLEEP_STATE_ASLEEP
+
+        # The plan ends a minute later. The reader sees it at its hourly read.
+        mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+        minute = 0
+        while not activity.sleep_tracking_off:
+            minute += 5
+            _age(hub, ACTIVITY_POLL_INTERVAL + 1)
+            now.return_value = _poll_at(t0, minute)
+            await activity.async_refresh()
+        noticed = minute
+
+        # Back a few minutes after it was noticed.
+        mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 2)]
+        while activity.sleep_tracking_off:
+            minute += 5
+            _age(hub, ACTIVITY_POLL_INTERVAL + 1)
+            now.return_value = _poll_at(t0, minute)
+            await activity.async_refresh()
+
+    assert noticed >= 60
+    assert minute - noticed < ACTIVITY_LAPSE_FORGIVEN / 60
+    assert activity.data.state is None
+    await hub.async_close()
+
+
+async def test_a_blip_between_fresh_answers_is_still_forgiven(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """WiFi sensors polling: one answer says 0, the next says 2 again."""
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    network = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        for minute, days in ((0, 2), (5, 0), (10, 2)):
+            mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, days)]
+            now.return_value = _poll_at(t0, minute)
+            await network.async_refresh()
+            await activity.async_refresh()
+            assert activity.sleep_tracking_off is (days == 0)
+
+    assert activity.data.state == SLEEP_STATE_ASLEEP
+    await hub.async_close()
+
+
+async def test_failed_reads_do_not_shorten_a_lapse(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, _mono: _Mono
+) -> None:
+    """An hour and more of failed reads, then a lapse seen for one poll: not a blip."""
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = t0
+        await hub.async_get_babies_tolerant()
+        await activity.async_refresh()
+
+        mock_nanit_client.async_get_babies.side_effect = NanitConnectionError("babies: x")
+        for minute in range(60, 100, 10):
+            _age(hub, ACTIVITY_PLAN_RECHECK + 1)
+            now.return_value = _poll_at(t0, minute)
+            await activity.async_refresh()
+        assert hub.tracking_seen_at(MOCK_BABY_1.uid) == t0.timestamp() + _mono.offset
+
+        mock_nanit_client.async_get_babies.side_effect = None
+        for minute, days in ((100, 0), (105, 2)):
+            mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, days)]
+            _age(hub, ACTIVITY_PLAN_RECHECK + 1)
+            now.return_value = _poll_at(t0, minute)
+            await activity.async_refresh()
+            assert activity.sleep_tracking_off is (days == 0)
+
+    assert activity.data.state is None
+    await hub.async_close()
+
+
+async def test_the_hub_notes_when_an_answer_last_showed_tracking(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, _mono: _Mono
+) -> None:
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    t0 = dt_util.utcnow()
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        for minute, days in ((0, 2), (5, 0), (10, None)):
+            mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, days)]
+            now.return_value = _poll_at(t0, minute)
+            await hub.async_get_babies_tolerant()
+
+    assert hub.tracking_seen_at(MOCK_BABY_1.uid) == t0.timestamp() + _mono.offset
+    assert hub.tracking_seen_at("someone_else") is None
+    await hub.async_close()
+
+
+# --- round five: the lapse is measured on the loop's monotonic clock ----------
+
+
+async def _answer_then_poll(
+    network: NanitNetworkCoordinator,
+    activity: NanitActivityCoordinator,
+    client: MagicMock,
+    now: MagicMock,
+    t0: datetime,
+    minute: float,
+    days: int,
+) -> None:
+    """The WiFi sensors' poll reads a window of ``days``, then the sleep reader polls."""
+    client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, days)]
+    now.return_value = _poll_at(t0, minute)
+    await network.async_refresh()
+    await activity.async_refresh()
+
+
+async def test_a_wall_clock_step_back_does_not_shorten_a_lapse(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, _mono: _Mono
+) -> None:
+    """A 90 minute lapse while the host clock is set back 65 minutes: not a blip."""
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    network = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        await _answer_then_poll(network, activity, mock_nanit_client, now, t0, 0, 2)
+        assert activity.data.state == SLEEP_STATE_ASLEEP
+        await _answer_then_poll(network, activity, mock_nanit_client, now, t0, 5, 0)
+        assert activity.sleep_tracking_off
+        # 85 minutes on the loop's clock, 20 on the wall clock.
+        _mono.offset += 65 * 60
+        await _answer_then_poll(network, activity, mock_nanit_client, now, t0, 90 - 65, 2)
+
+    assert activity.data.state is None
+    await hub.async_close()
+
+
+async def test_a_blip_after_hours_of_tracking_is_forgiven(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """The lapse counts from the last answer with tracking, not the first."""
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    network = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        for minute in range(0, 120, 5):
+            await _answer_then_poll(network, activity, mock_nanit_client, now, t0, minute, 2)
+        await _answer_then_poll(network, activity, mock_nanit_client, now, t0, 120, 0)
+        assert activity.sleep_tracking_off
+        await _answer_then_poll(network, activity, mock_nanit_client, now, t0, 125, 2)
+
+    assert activity.data.state == SLEEP_STATE_ASLEEP
+    await hub.async_close()
+
+
+async def test_a_second_blip_is_measured_from_its_own_last_answer_with_tracking(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    network = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    answers = [(0, 2), (5, 0), (10, 2), *[(m, 2) for m in range(15, 140, 5)], (140, 0), (145, 2)]
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        for minute, days in answers:
+            await _answer_then_poll(network, activity, mock_nanit_client, now, t0, minute, days)
+
+    assert activity.data.state == SLEEP_STATE_ASLEEP
+    await hub.async_close()
+
+
+async def test_the_floor_is_when_the_lapse_was_noticed(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """WiFi sensors disabled: an event between the last answer with tracking and the
+    hourly read that saw the lapse is from before it, and stays hidden after the renewal."""
+    t0 = dt_util.utcnow()
+    hub = NanitHub(hass, MagicMock(), _entry(hass))
+    mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 2)]
+    asleep = _event("a", "FELL_ASLEEP", _poll_at(t0, 20).timestamp())
+    mock_nanit_client.async_get_activity_events = AsyncMock(return_value=[])
+    mock_nanit_client.async_get_activity_feed = AsyncMock(return_value=_feed([asleep]))
+    activity = NanitActivityCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = t0
+        await hub.async_get_babies_tolerant()
+        await activity.async_refresh()
+        minute = 0
+        while not activity.sleep_tracking_off:
+            minute += 5
+            if minute == 40:
+                mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+            _age(hub, ACTIVITY_POLL_INTERVAL)
+            now.return_value = _poll_at(t0, minute)
+            await activity.async_refresh()
+            if minute == 30:
+                assert activity.data.state == SLEEP_STATE_ASLEEP
+
+        mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 2)]
+        mock_nanit_client.async_get_activity_events.return_value = [asleep]
+        while activity.sleep_tracking_off:
+            minute += 5
+            _age(hub, ACTIVITY_POLL_INTERVAL)
+            now.return_value = _poll_at(t0, minute)
+            await activity.async_refresh()
+
+    assert activity.data.state is None
+    await hub.async_close()
+
+
+async def test_an_event_after_a_lapse_noticed_before_the_renewal_counts(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """The floor is when the lapse was noticed, not the renewal poll."""
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    network = NanitNetworkCoordinator(hass, _entry(hass), hub, MOCK_BABY_1)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        await _answer_then_poll(network, activity, mock_nanit_client, now, t0, 0, 2)
+        for minute in range(5, 120, 5):
+            await _answer_then_poll(network, activity, mock_nanit_client, now, t0, minute, 0)
+        mock_nanit_client.async_get_activity_events.return_value = [
+            _event("a", "FELL_ASLEEP", t0.timestamp() - 2 * 3600),
+            _event("b", "FELL_ASLEEP", _poll_at(t0, 118).timestamp()),
+        ]
+        await _answer_then_poll(network, activity, mock_nanit_client, now, t0, 120, 2)
+
+    assert activity.data.state == SLEEP_STATE_ASLEEP
+    assert activity.data.event is not None
+    assert activity.data.event.uid == "b"
+    await hub.async_close()
+
+
+async def test_an_active_row_without_the_window_keeps_the_plan_read(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """WiFi sensors disabled: after such a row the plan is still read, so a lapse is seen."""
+    t0 = dt_util.utcnow()
+    hub, activity = _hub_reading(hass, mock_nanit_client, t0.timestamp() - 2 * 3600)
+    with patch("custom_components.nanit.coordinator.dt_util.utcnow") as now:
+        now.return_value = t0
+        await hub.async_get_babies_tolerant()
+        await activity.async_refresh()
+        mock_nanit_client.async_get_babies.return_value = [
+            dataclasses.replace(MOCK_BABY_1, sleep_window_days=None, subscription_status="active")
+        ]
+        _age(hub, ACTIVITY_PLAN_RECHECK + 1)
+        now.return_value = _poll_at(t0, 65)
+        await activity.async_refresh()
+        assert activity.sleep_window_days == 2
+
+        reads = mock_nanit_client.async_get_babies_result
+        base = reads.await_count
+        mock_nanit_client.async_get_babies.return_value = [_with_window(MOCK_BABY_1, 0)]
+        _age(hub, ACTIVITY_PLAN_RECHECK + 1)
+        now.return_value = _poll_at(t0, 130)
+        await activity.async_refresh()
+
+    assert reads.await_count == base + 1
+    assert activity.sleep_tracking_off
+    await hub.async_close()

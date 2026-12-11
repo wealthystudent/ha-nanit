@@ -103,6 +103,11 @@ async def async_get_config_entry_diagnostics(
                 ),
                 "requests_held": activity.requests_held,
                 "has_state": activity.data is not None and activity.data.event is not None,
+                # Days of sleep history the plan shows (0: no sleep tracking).
+                "sleep_window_days": activity.sleep_window_days,
+                # The /babies row's plan, as given (recorded, not acted on).
+                "subscription_status": activity.subscription_status,
+                "subscription_level": activity.subscription_level,
             }
 
         cameras_diag[f"camera_{index}"] = cam_diag

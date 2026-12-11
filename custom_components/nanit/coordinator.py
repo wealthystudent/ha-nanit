@@ -63,6 +63,9 @@ from .const import (
     ACTIVITY_FEED_GAP,
     ACTIVITY_FEED_MAX_ROWS,
     ACTIVITY_FEED_WINDOW,
+    ACTIVITY_LAPSE_FORGIVEN,
+    ACTIVITY_PLAN_RECHECK,
+    ACTIVITY_PLAN_RECHECK_LAPSED,
     ACTIVITY_POLL_INTERVAL,
     ACTIVITY_RESEED_INTERVAL,
     ACTIVITY_SEED_LIMIT,
@@ -96,6 +99,15 @@ _POLL_RETRY_DELAYS: tuple[float, ...] = (5.0, 10.0)
 # throttling them, or answered with more than the library reads. They end
 # the poll at once.
 _NOT_RETRIED: tuple[type[NanitConnectionError], ...] = (NanitRequestRefused, NanitResponseTooLarge)
+
+
+def loop_time(hass: HomeAssistant) -> float:
+    """Return the event loop's monotonic clock, which a wall clock step doesn't move.
+
+    How long a plan lapse lasted is measured on it. Its own function so that
+    tests can drive it apart from the wall clock.
+    """
+    return hass.loop.time()
 
 
 async def _async_fetch_with_retries[T](
@@ -295,6 +307,19 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
     Care Log reader does (``care_log_hold``): an account without the
     feature is asked hourly, not every poll, and a manual refresh while
     held asks Nanit nothing.
+
+    When an Insights plan ends Nanit keeps answering but records no more
+    sleep events, so the last state would stay forever. Each baby's /babies
+    row says how many days of sleep history its plan shows
+    (``Baby.sleep_window_days``), and the hub keeps the newest answer. While
+    that is 0 the reader sends no timeline request and its state is unknown,
+    and once it is above 0 again it reads the newest entries afresh. Those
+    still hold the events from before the plan ended (Nanit records none
+    after), so events older than the lapse are ignored for the rest of the
+    run, and the state stays unknown until Nanit records a new one. A lapse
+    shorter than ACTIVITY_LAPSE_FORGIVEN, counted from the last answer that
+    showed sleep tracking, is taken for a blip and hides nothing. When
+    no row has said (None) it reads the timeline as before.
     """
 
     config_entry: NanitConfigEntry
@@ -329,6 +354,96 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self._held_until: float | None = None
         self._held_status: int | None = None
         self._held_retry_after: int | None = None
+        # Days of sleep history the baby's plan shows, as last read: 0 is a
+        # plan without sleep tracking, None a /babies row that doesn't say
+        # (and, until the first poll, not read yet).
+        self.sleep_window_days: int | None = None
+        # The row's subscription status and level, for diagnostics only.
+        self.subscription_status: str | None = None
+        self.subscription_level: str | None = None
+        # Timeline events from before this time (Unix time) are not trusted
+        # again this run: the start of the last lapse that was not a blip.
+        self._lapse_floor: float | None = None
+        # When the current lapse was first seen (Unix time), and when (on
+        # ``loop_time``) an answer last showed the plan with sleep tracking
+        # before it (None: not in this run, so the lapse's length is unknown).
+        self._lapse_seen_at: float | None = None
+        self._lapse_tracked_until: float | None = None
+
+    @property
+    def sleep_tracking_off(self) -> bool:
+        """Return whether the account's plan has no sleep tracking, as last read."""
+        return self.sleep_window_days == 0
+
+    async def _async_read_sleep_window(self) -> int | None:
+        """Return the baby's sleep window from the newest /babies answer.
+
+        The hub keeps it from the reads it already makes. Only when that
+        answer is old does it read /babies again: after a little over a poll
+        while the plan has no sleep tracking (in place of the timeline
+        request), after an hour otherwise. With no window to go on (None) it
+        asks nothing, as before the window was read.
+        """
+        uid = self.baby.uid
+        if self.sleep_window_days is None:
+            window = self._hub.sleep_window_days(uid)
+        else:
+            max_age = (
+                ACTIVITY_PLAN_RECHECK_LAPSED if self.sleep_tracking_off else ACTIVITY_PLAN_RECHECK
+            )
+            window = await self._hub.async_sleep_window_days(uid, max_age)
+        self.subscription_status, self.subscription_level = self._hub.subscription(uid)
+        return window
+
+    def _end_lapse(self, now: float) -> None:
+        """Note that the plan has sleep tracking again, and which events still count.
+
+        The lapse is measured from the last /babies answer that showed sleep
+        tracking, not from when it was noticed: with the network sensors
+        disabled the plan is read hourly, so a lapse can be noticed late. Under
+        ACTIVITY_LAPSE_FORGIVEN it was a blip, and the timeline counts as it
+        was, late events included. After a longer one, or one with no such
+        answer in this run (its start is unknown), events from before the
+        moment it was noticed don't. The length is measured on the loop's
+        monotonic clock, so a wall clock step can't shorten it. The floor is
+        wall time, since it is compared with Nanit's timestamps.
+        """
+        seen_at = self._lapse_seen_at if self._lapse_seen_at is not None else now
+        tracked_until = self._lapse_tracked_until
+        blip = (
+            tracked_until is not None
+            and loop_time(self.hass) - tracked_until < ACTIVITY_LAPSE_FORGIVEN
+        )
+        if not blip:
+            self._lapse_floor = seen_at
+        self._lapse_seen_at = None
+        _LOGGER.info(
+            "Nanit's plan for baby %s has sleep tracking again; reading its timeline",
+            baby_code(self.baby.uid),
+        )
+
+    def _without_sleep_tracking(self, now: float) -> SleepStatus:
+        """Forget the sleep log, and return an unknown state, while the plan has none."""
+        if not self.sleep_tracking_off:
+            # A warning, so it shows at Home Assistant's default log level.
+            _LOGGER.warning(
+                "Nanit's plan for baby %s has no sleep tracking, so Nanit records no sleep "
+                "events. The sleep state is unknown until the plan includes it again",
+                baby_code(self.baby.uid),
+            )
+            self._lapse_seen_at = now
+            self._lapse_tracked_until = self._hub.tracking_seen_at(self.baby.uid)
+        self.sleep_window_days = 0
+        # The log stops at the plan's end: once it is back, the newest
+        # entries are read afresh rather than trusting it.
+        self._log = {}
+        self._last_good = self._last_seed = None
+        # No timeline request goes out meanwhile, so a refusal or throttling
+        # from before has nothing left to hold back. Kept, it would turn the
+        # renewal's first poll into an unavailable one.
+        self._held_until = self._held_status = self._held_retry_after = None
+        self.update_interval = timedelta(seconds=ACTIVITY_POLL_INTERVAL)
+        return SleepStatus()
 
     @property
     def requests_held(self) -> bool:
@@ -384,6 +499,12 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         normal = timedelta(seconds=ACTIVITY_POLL_INTERVAL)
         now = dt_util.utcnow().timestamp()
         try:
+            window = await self._async_read_sleep_window()
+            if window == 0:
+                return self._without_sleep_tracking(now)
+            if self.sleep_tracking_off:
+                self._end_lapse(now)
+            self.sleep_window_days = window
             if self.requests_held:
                 # A manual refresh inside the wait: ask Nanit nothing.
                 raise self._held_error()
@@ -417,6 +538,12 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self.update_interval = normal
         self._held_until = self._held_status = self._held_retry_after = None
         self._last_good = now
+        if self._lapse_floor is not None:
+            # Nanit records nothing while a plan has lapsed, so what the
+            # newest entries hold from before it is a stale state: only
+            # events since the lapse count.
+            floor = self._lapse_floor
+            events = [event for event in events if event.timestamp >= floor]
         self._log = update_sleep_log(self._log, events, now, complete_after)
         return sleep_status(self._log.values())
 

@@ -51,6 +51,7 @@ from .coordinator import (
     NanitNetworkCoordinator,
     NanitPushCoordinator,
     NanitSoundLightCoordinator,
+    loop_time,
 )
 from .sanitize import display_name, speaker_display_name
 from .sl_discovery import make_local_host_resolver
@@ -169,6 +170,17 @@ class NanitHub:
         self._manual_speakers: dict[str, str] = {}
         self._sound_lights: dict[str, NanitSoundLight] = {}
         self._care_log_coordinators: dict[str, NanitCareLogCoordinator] = {}
+        # Each baby's sleep window from the newest /babies answer that gave
+        # one, its subscription status and level as last given, and when (on
+        # the loop's monotonic clock) /babies was last read or tried.
+        self._sleep_windows: dict[str, int | None] = {}
+        self._subscriptions: dict[str, tuple[str | None, str | None]] = {}
+        # When (on the loop's monotonic clock, ``loop_time``) a /babies answer
+        # last showed each baby's plan with sleep tracking (a window above 0).
+        # Failed reads don't move it.
+        self._tracking_seen_at: dict[str, float] = {}
+        self._babies_fetched_at: float | None = None
+        self._babies_refresh_lock = asyncio.Lock()
         self._unsubscribe_tokens: Callable[[], None] | None = None
         self._unsubscribe_failed_check: Callable[[], None] | None = None
 
@@ -578,17 +590,86 @@ class NanitHub:
         """
         return list((await self._async_get_babies_fetch()).babies)
 
+    def sleep_window_days(self, baby_uid: str) -> int | None:
+        """Return the days of sleep history the baby's plan shows, as last read.
+
+        From the newest /babies answer any fetch here got (setup, the network
+        sensors' poll, the failed camera check) that gave one: 0 when the
+        plan has no sleep tracking. A row that doesn't say keeps the window
+        last given, so a lapse doesn't end on a row missing the block. None
+        until a row has given one, or when the baby isn't known.
+        """
+        return self._sleep_windows.get(baby_uid)
+
+    def tracking_seen_at(self, baby_uid: str) -> float | None:
+        """Return when an answer last showed the baby's plan with sleep tracking.
+
+        On ``loop_time``, so a wall clock step doesn't move it. None when no
+        answer in this run has. The sleep state reader measures a lapse from
+        here, not from when it noticed it.
+        """
+        return self._tracking_seen_at.get(baby_uid)
+
+    def subscription(self, baby_uid: str) -> tuple[str | None, str | None]:
+        """Return the baby's subscription status and level, as the newest /babies row gave them.
+
+        Recorded for diagnostics only: the window decides what is read.
+        """
+        return self._subscriptions.get(baby_uid, (None, None))
+
+    async def async_sleep_window_days(self, baby_uid: str, max_age: float) -> int | None:
+        """Return the baby's sleep window, reading /babies first if the last read is old.
+
+        Nothing else asks Nanit when the newest answer is under ``max_age``
+        seconds old, so with the network sensors polling this sends no
+        request. A read that fails keeps the window last read, and counts as
+        a read for ``max_age``, so a failing /babies (a throttled one, say) is
+        not asked again by every baby's reader at every poll. Only a login
+        Nanit rejects is raised. The lock lets the babies of one account
+        share one read.
+        """
+        async with self._babies_refresh_lock:
+            fetched = self._babies_fetched_at
+            if fetched is None or self._hass.loop.time() - fetched > max_age:
+                try:
+                    await self._async_get_babies_fetch()
+                except NanitAuthError:
+                    raise
+                except NanitError as err:
+                    self._babies_fetched_at = self._hass.loop.time()
+                    _LOGGER.debug("Could not read the plan from /babies: %s", err)
+        return self.sleep_window_days(baby_uid)
+
     async def _async_get_babies_fetch(self) -> BabiesFetch:
         """Fetch babies as ``async_get_babies_tolerant`` does, with the rows skipped."""
         try:
-            return await self._client.async_get_babies_result()
+            fetch = await self._client.async_get_babies_result()
         except KeyError:
             _LOGGER.debug(
                 "aionanit could not parse /babies (baby without camera?); "
                 "falling back to raw parse",
                 exc_info=True,
             )
-            return await self._async_get_babies_raw()
+            fetch = await self._async_get_babies_raw()
+        # Every /babies answer carries each baby's plan, so the sleep state
+        # readers learn of a plan that ended or came back without a request
+        # of their own. A baby missing from the answer, or a row without the
+        # window, keeps the window it had. (getattr: a Baby from an older
+        # aionanit wheel lacks the fields.)
+        for baby in fetch.babies:
+            if not baby.uid:
+                continue
+            days = getattr(baby, "sleep_window_days", None)
+            if days is not None or baby.uid not in self._sleep_windows:
+                self._sleep_windows[baby.uid] = days
+            if days:
+                self._tracking_seen_at[baby.uid] = loop_time(self._hass)
+            self._subscriptions[baby.uid] = (
+                getattr(baby, "subscription_status", None),
+                getattr(baby, "subscription_level", None),
+            )
+        self._babies_fetched_at = self._hass.loop.time()
+        return fetch
 
     async def _async_get_babies_raw(self) -> BabiesFetch:
         """Parse /babies directly, allowing camera-less babies.

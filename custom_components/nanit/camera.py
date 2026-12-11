@@ -31,6 +31,7 @@ from aionanit.exceptions import NanitRequestTimeout, NanitTransportError
 from aionanit.models import ConnectionState
 
 from . import NanitConfigEntry
+from .audio import async_register_audio_view
 from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_native_webrtc, is_read_only, is_stream_stills
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity
@@ -47,6 +48,8 @@ from .webrtc import NanitWebRTCProvider
 
 if TYPE_CHECKING:
     from homeassistant.components.stream import Stream
+
+    from aionanit.local_stream import StreamChannel
 
 PARALLEL_UPDATES = 0
 
@@ -152,6 +155,7 @@ async def async_setup_entry(
             {},
             "async_reset_stream",
         )
+    async_register_audio_view(hass)
     read_only = is_read_only(entry)
     local_stream = entry.runtime_data.local_stream
     if local_stream is not None:
@@ -797,6 +801,12 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._stream_source_started_at = time.monotonic()
         self._schedule_stream_expiry_timer()
         self._schedule_stream_keepalive_timer()
+
+    def local_audio_channel(self) -> StreamChannel | None:
+        """Return the receiver channel for the audio view, on the local route only."""
+        if self._removed or self._local is None or not self.is_on or not self._local.active:
+            return None
+        return self._local.channel
 
     def _local_stream_source(self) -> str | None:
         """Return the receiver's FLV URL while local streaming is active.
@@ -1506,6 +1516,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         A changed route refreshes the WebRTC provider first, and the state is
         written when that is done.
         """
+        if self._local is not None and not self._local.active:
+            self._local.channel.close_subscribers(audio_only=True)
         if getattr(self, "hass", None) is None or not self.entity_id or not self.platform:
             return
         route = self._stream_route()

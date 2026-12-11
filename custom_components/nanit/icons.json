@@ -37,6 +37,21 @@
       "pumped_volume_today": {
         "default": "mdi:cup-water"
       },
+      "last_sleep_start": {
+        "default": "mdi:sleep"
+      },
+      "last_sleep_end": {
+        "default": "mdi:weather-sunny"
+      },
+      "last_sleep_length": {
+        "default": "mdi:timer-outline"
+      },
+      "sleep_today": {
+        "default": "mdi:bed"
+      },
+      "sleep_sessions_today": {
+        "default": "mdi:bed-outline"
+      },
       "last_diaper_change_baby": {
         "default": "mdi:human-baby-changing-table"
       },
@@ -60,6 +75,21 @@
       },
       "pumped_volume_today_baby": {
         "default": "mdi:cup-water"
+      },
+      "last_sleep_start_baby": {
+        "default": "mdi:sleep"
+      },
+      "last_sleep_end_baby": {
+        "default": "mdi:weather-sunny"
+      },
+      "last_sleep_length_baby": {
+        "default": "mdi:timer-outline"
+      },
+      "sleep_today_baby": {
+        "default": "mdi:bed"
+      },
+      "sleep_sessions_today_baby": {
+        "default": "mdi:bed-outline"
       },
       "sleep_state": {
         "default": "mdi:sleep",

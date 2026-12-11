@@ -1264,7 +1264,7 @@ async def test_care_log_entities_of_a_baby_no_longer_listed_are_removed(
         assert ent_reg.async_get_entity_id(domain, DOMAIN, unique_id) == entity_id
     # A count, and no entity id: those hold baby names.
     assert [r.getMessage() for r in caplog.records if r.name == _NANIT_LOGGER] == [
-        "Removed 9 stale care log entities"
+        "Removed 14 stale care log entities"
     ]
 
 

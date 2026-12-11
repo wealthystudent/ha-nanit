@@ -390,6 +390,21 @@
       "pumped_volume_today": {
         "name": "Pumped volume today"
       },
+      "last_sleep_start": {
+        "name": "Last sleep start"
+      },
+      "last_sleep_end": {
+        "name": "Last sleep end"
+      },
+      "last_sleep_length": {
+        "name": "Last sleep length"
+      },
+      "sleep_today": {
+        "name": "Sleep today"
+      },
+      "sleep_sessions_today": {
+        "name": "Sleep sessions today"
+      },
       "last_diaper_change_baby": {
         "name": "{baby_name} last diaper change",
         "state_attributes": {
@@ -472,6 +487,21 @@
       },
       "pumped_volume_today_baby": {
         "name": "{baby_name} pumped volume today"
+      },
+      "last_sleep_start_baby": {
+        "name": "{baby_name} last sleep start"
+      },
+      "last_sleep_end_baby": {
+        "name": "{baby_name} last sleep end"
+      },
+      "last_sleep_length_baby": {
+        "name": "{baby_name} last sleep length"
+      },
+      "sleep_today_baby": {
+        "name": "{baby_name} sleep today"
+      },
+      "sleep_sessions_today_baby": {
+        "name": "{baby_name} sleep sessions today"
       },
       "sleep_state": {
         "name": "Sleep state",
@@ -562,7 +592,9 @@
               "diaper_change": "Diaper",
               "bottle_feed": "Bottle",
               "nursing": "Nursing",
-              "pumping": "Pumping"
+              "pumping": "Pumping",
+              "sleep": "Sleep",
+              "nap": "Nap"
             }
           },
           "event_detail": {
@@ -573,7 +605,9 @@
               "duration": "Duration",
               "logged_at": "Logged at",
               "note": "Note",
-              "logged_by": "Logged by"
+              "logged_by": "Logged by",
+              "sleep_by_camera": "Detected by the camera",
+              "sleep_ended_by_hand": "Started by the camera, ended by hand"
             }
           },
           "diaper_type": {
@@ -590,7 +624,8 @@
             "state": {
               "milliliters": "mL",
               "fluid_ounces": "fl oz",
-              "minutes": "min"
+              "minutes": "min",
+              "hours": "h"
             }
           },
           "statistic_name": {

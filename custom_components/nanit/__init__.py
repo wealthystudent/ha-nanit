@@ -668,6 +668,11 @@ _CARE_LOG_ENTITY_KEYS: dict[str, frozenset[str]] = {
             "bottle_volume_today",
             "nursing_time_today",
             "pumped_volume_today",
+            "last_sleep_start",
+            "last_sleep_end",
+            "last_sleep_length",
+            "sleep_today",
+            "sleep_sessions_today",
         }
     ),
     "calendar": frozenset({"care_log_calendar"}),

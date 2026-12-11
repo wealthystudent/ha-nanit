@@ -55,8 +55,10 @@ from custom_components.nanit.calendar import (
     CARE_LOG_CACHE_SIZE,
     CARE_LOG_CACHE_TTL,
     CARE_LOG_MAX_PIECE,
+    CARE_LOG_SLEEP_PAD,
     NanitCareLogCalendar,
 )
+from custom_components.nanit.care_log_sleep import SleepRecord, SleepSource
 from custom_components.nanit.const import (
     CONF_READ_ONLY,
     CONF_SHOW_CARE_LOG_NOTES,
@@ -117,9 +119,21 @@ def _log(
 
 @dataclass
 class FakeNanit:
-    """Answers /calendar like Nanit does: by start time, both ends inclusive."""
+    """Answers /calendar like Nanit does: by start time, both ends inclusive.
+
+    Camera sleep sessions (``sessions``) are answered instead by any part of
+    them inside the range, cut at its edges. A request starting inside one
+    returns it under another uid, starting at the request's start; one
+    ending inside it returns it ending at the request's end. Nanit itself
+    cuts at a break point of its own, at or outside the edge, so a cut
+    exactly at the edge is the closest one the calendar must still leave
+    out. A session whose uid is in ``renamed`` comes back under another uid
+    from every request, even whole.
+    """
 
     entries: list[CareLogEntry] = field(default_factory=list)
+    sessions: list[CareLogEntry] = field(default_factory=list)
+    renamed: set[str] = field(default_factory=set)
     calls: list[tuple[str, str, int, int]] = field(default_factory=list)
     error: BaseException | None = None
     gate: asyncio.Event | None = None
@@ -131,6 +145,12 @@ class FakeNanit:
     # outside, after the rows that belong in it or, if strays_first, before.
     strays: list[CareLogEntry] = field(default_factory=list)
     strays_first: bool = False
+    # By a request's start: an event its answer waits for, and a note every
+    # row in its answer carries instead of its own.
+    held: dict[int, asyncio.Event] = field(default_factory=dict)
+    notes_from: dict[int, str] = field(default_factory=dict)
+    # The starts of the requests answered, in the order the answers went out.
+    answered: list[int] = field(default_factory=list)
 
     def add(
         self,
@@ -141,6 +161,28 @@ class FakeNanit:
     ) -> None:
         detail = CareLogDetail(comment=note, user_name=name, user_relation=relation)
         self.entries.append(CareLogEntry(log=log, detail=detail))
+
+    def add_session(self, log: CareLog, note: str | None = NOTE_MARKER) -> None:
+        """Answer a camera sleep session (it needs an end) by its overlap, cut."""
+        detail = CareLogDetail(comment=note, user_name=NAME_MARKER, user_relation=RELATION_MARKER)
+        self.sessions.append(CareLogEntry(log=log, detail=detail))
+
+    def _as_returned(self, entry: CareLogEntry, start: int, end: int) -> CareLogEntry | None:
+        """The session as a request for [start, end] returns it, or None if none of it is inside."""
+        log = entry.log
+        uid, begins, ends = log.uid, log.timestamp, log.end_timestamp
+        assert ends is not None
+        if ends < start or begins > end:
+            return None
+        if uid in self.renamed:
+            uid = f"{log.uid}@{start}"
+        if begins < start:
+            uid, begins = f"{log.uid}~{start}", float(start)
+        ends = min(ends, float(end))
+        if ends <= begins:
+            return None
+        cut = dataclasses.replace(log, uid=uid, timestamp=begins, end_timestamp=ends)
+        return CareLogEntry(log=cut, detail=entry.detail)
 
     def add_stray(self, log: CareLog) -> None:
         """Return log, wrongly, with every answer whose range it lies outside."""
@@ -156,6 +198,8 @@ class FakeNanit:
         try:
             if self.gate is not None:
                 await self.gate.wait()
+            if (held := self.held.get(start)) is not None:
+                await held.wait()
             if self.error is not None:
                 raise self.error
             # Only the asked baby's entries, as Nanit answers for one baby.
@@ -164,7 +208,19 @@ class FakeNanit:
                 for e in self.entries
                 if e.log.baby_uid == baby_uid and start <= e.log.timestamp <= end
             ]
+            inside += [
+                returned
+                for e in self.sessions
+                if e.log.baby_uid == baby_uid
+                and (returned := self._as_returned(e, start, end)) is not None
+            ]
+            if (note := self.notes_from.get(start)) is not None:
+                inside = [
+                    dataclasses.replace(e, detail=dataclasses.replace(e.detail, comment=note))
+                    for e in inside
+                ]
             strays = [e for e in self.strays if not start <= e.log.timestamp <= end]
+            self.answered.append(start)
             return strays + inside if self.strays_first else inside + strays
         finally:
             self.in_flight -= 1
@@ -304,6 +360,44 @@ def _day_of_entries(fake: FakeNanit, baby_uid: str = BABY_MARKER) -> None:
     )
 
 
+def _session(
+    uid: str,
+    kind: str,
+    start: datetime,
+    end: datetime,
+    status: str | None = "eligible",
+    **fields: Any,
+) -> CareLog:
+    """A sleep row: a camera session (add_session) or a nap logged by hand (add)."""
+    return _log(uid, kind, start, end_timestamp=_ts(end), status=status, **fields)
+
+
+# A camera session Nanit doesn't mark eligible: its note and uid must never
+# surface anywhere, whatever the notes option.
+INELIGIBLE_NOTE = "zqineligiblenote3307"
+INELIGIBLE_UID = "zqineligibleuid6618"
+
+
+def _sleep_of_the_day(fake: FakeNanit) -> None:
+    """A nap, a camera session and one not marked eligible on 20 November, with notes."""
+    fake.add(
+        _session("nap1", "sleep", _local("2026-11-20T05:00:00"), _local("2026-11-20T06:00:00"))
+    )
+    fake.add_session(
+        _session("cam1", "auto_sleep", _local("2026-11-20T01:00:00"), _local("2026-11-20T02:00:00"))
+    )
+    fake.add_session(
+        _session(
+            INELIGIBLE_UID,
+            "auto_sleep",
+            _local("2026-11-20T03:00:00"),
+            _local("2026-11-20T04:00:00"),
+            status="not_eligible",
+        ),
+        note=INELIGIBLE_NOTE,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Privacy markers (written first)
 # ---------------------------------------------------------------------------
@@ -381,10 +475,19 @@ async def test_privacy_markers(
     caplog.set_level(logging.DEBUG)
     fake = FakeNanit()
     _day_of_entries(fake)
+    _sleep_of_the_day(fake)
     entry = await _set_up(hass, client, fake, notes=notes)
     calendar = _calendar(hass, entry)
 
     surfaces = await _surfaces(hass, hass_client, entry, calendar)
+    # The sleep entries are there, the one not marked eligible nowhere.
+    assert '"Nap, 1 h"' in surfaces["action"]
+    assert surfaces["action"].count('"Sleep, 1 h"') == 1
+    for surface, text in surfaces.items():
+        for marker in (INELIGIBLE_NOTE, INELIGIBLE_UID):
+            assert marker not in text, (surface, marker)
+    for marker in (INELIGIBLE_NOTE, INELIGIBLE_UID):
+        assert marker not in caplog.text, marker
     # No registry entry of the sign-in (care sensors and calendar among them)
     # holds the baby's uid in its unique id, entity id or name.
     registered = er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
@@ -423,16 +526,18 @@ async def test_the_baby_uid_never_reaches_an_event_field(
 ) -> None:
     fake = FakeNanit()
     _day_of_entries(fake)
+    _sleep_of_the_day(fake)
     fake.add(_log("x1", "temperature", _local("2026-11-20T11:00:00"), duration_s=60.0))
     entry = await _set_up(hass, client, fake, notes=notes)
     calendar = _calendar(hass, entry)
 
     surfaces = await _surfaces(hass, hass_client, entry, calendar)
 
+    assert '"Nap, 1 h"' in surfaces["action"]
     for surface in ("events", "rest", "action"):
         assert BABY_MARKER not in surfaces[surface], surface
         # Nor the entry uids or the camera uid.
-        for uid in ("d1", "b1", "n1", "p1", "x1", "cam_1"):
+        for uid in ("d1", "b1", "n1", "p1", "x1", "nap1", "cam1", "cam_1"):
             assert f'"{uid}"' not in surfaces[surface], (surface, uid)
         assert "cam_1" not in surfaces[surface], surface
     # The cache does not hold the baby's uid either.
@@ -922,11 +1027,15 @@ async def test_a_refusal_drops_kept_and_in_flight_answers(
     answer = fake.details
     sent: list[int] = []
 
+    def asked_from(view: tuple[datetime, datetime]) -> int:
+        # Told apart by where they start: a past view's request ends later.
+        return int(_ts(view[0] - timedelta(hours=24)))
+
     async def details(baby_uid: str, start: int, end: int) -> CareLogDetailFetch:
         sent.append(end)
-        if end == int(_ts(on_its_way[1])):
+        if start == asked_from(on_its_way):
             await way_may_answer.wait()
-        if end == int(_ts(refused[1])):
+        if start == asked_from(refused):
             raise error
         return await answer(baby_uid, start, end)
 
@@ -1148,7 +1257,8 @@ async def test_a_long_range_is_fetched_in_pieces_two_at_a_time(
     start = RANGE_START - timedelta(days=299)
     entry, calendar = await _one_calendar(hass, client, fake)
     fetch_start = int(_ts(start - timedelta(hours=24)))
-    step = int(CARE_LOG_MAX_PIECE.total_seconds())
+    step = int((CARE_LOG_MAX_PIECE - CARE_LOG_SLEEP_PAD).total_seconds())
+    pad = int(CARE_LOG_SLEEP_PAD.total_seconds())
     # An entry at a piece boundary comes back twice and is shown once.
     fake.add(_log("edge", "diaper_change", dt_util.utc_from_timestamp(fetch_start + step)))
     fake.gate = asyncio.Event()
@@ -1167,9 +1277,12 @@ async def test_a_long_range_is_fetched_in_pieces_two_at_a_time(
     bounds = sorted((s, e) for _m, s, e in calls)
     assert bounds[0][0] == fetch_start
     assert bounds[-1][1] == int(_ts(RANGE_END))
+    # Pieces of 88 days 23 hours, each asked for with 25 hours more, so
+    # neighbouring requests overlap by those hours and none is over 90 days.
+    assert [low for low, _high in bounds] == [fetch_start + i * step for i in range(4)]
     for (_low, high), (next_low, _next_high) in pairwise(bounds):
-        assert high == next_low
-    assert all(high - low <= step for low, high in bounds)
+        assert high == next_low + pad
+    assert all(high - low <= CARE_LOG_MAX_PIECE.total_seconds() for low, high in bounds)
     assert _summaries(events) == ["Diaper"]
     assert await hass.config_entries.async_unload(entry.entry_id)
 
@@ -1206,8 +1319,11 @@ async def test_a_30_year_range_adds_no_more_tasks_than_its_workers(
     assert len(calls) > 50
     assert fake.most_in_flight == 2
     bounds = sorted((s, e) for _m, s, e in calls)
+    # No gap, and each overlaps the next by at most the hours asked past its piece.
+    pad = int(CARE_LOG_SLEEP_PAD.total_seconds())
     for (_low, high), (next_low, _next_high) in pairwise(bounds):
-        assert high == next_low
+        assert next_low <= high <= next_low + pad
+    assert all(high - low <= CARE_LOG_MAX_PIECE.total_seconds() for low, high in bounds)
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -1233,7 +1349,7 @@ async def test_a_thousand_year_range_asks_only_where_care_logs_can_exist(
 
     calls = fake.calendar_calls()
     bounds = sorted((s, e) for _m, s, e in calls)
-    step = int(CARE_LOG_MAX_PIECE.total_seconds())
+    step = int((CARE_LOG_MAX_PIECE - CARE_LOG_SLEEP_PAD).total_seconds())
     span = int(_ts(LATEST)) - int(_ts(EARLIEST))
     assert len(calls) == -(-span // step)
     assert len(calls) < 60
@@ -1373,6 +1489,482 @@ async def test_a_calendar_fetches_a_bounded_number_of_ranges_at_once(
     assert len(answers[0]) == 4
     assert len(await shared) == 4
     assert len(fake.calendar_calls()) == limit
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+# ---------------------------------------------------------------------------
+# Sleep
+# ---------------------------------------------------------------------------
+
+HOUR = 3600
+DAY = 24 * HOUR
+PAD = int(CARE_LOG_SLEEP_PAD.total_seconds())
+
+
+def _past_day() -> tuple[datetime, datetime]:
+    """10 November in Home Assistant's time zone, a day well before NOW.
+
+    Worked out when a test runs: the time zone is set by then.
+    """
+    return _local("2026-11-10T00:00:00"), _local("2026-11-11T00:00:00")
+
+
+def _at(seconds: float) -> datetime:
+    return dt_util.utc_from_timestamp(seconds)
+
+
+def _shown(events: list[Any]) -> list[tuple[str, datetime, datetime]]:
+    return [(e.summary, dt_util.as_utc(e.start), dt_util.as_utc(e.end)) for e in events]
+
+
+async def test_each_sleep_kind_title_description_and_length(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to(NOW)  # 10:00 local
+    fake = FakeNanit()
+    fake.add_session(
+        _session("c1", "auto_sleep", _local("2026-11-20T01:00:00"), _local("2026-11-20T02:20:00"))
+    )
+    fake.add_session(
+        _session(
+            "c2", "semi_auto_sleep", _local("2026-11-20T03:00:00"), _local("2026-11-20T03:45:00")
+        )
+    )
+    # Nanit's net duration is never shown, even one shorter than the nap.
+    fake.add(
+        _session(
+            "s1",
+            "sleep",
+            _local("2026-11-20T05:00:00"),
+            _local("2026-11-20T07:00:00"),
+            status=None,
+            net_duration_s=5400.0,
+            logged_at=_ts(_local("2026-11-20T07:05:00")),
+        )
+    )
+    # A nap's status, if it has one, makes no difference.
+    fake.add(
+        _session(
+            "s2",
+            "sleep",
+            _local("2026-11-20T08:00:00"),
+            _local("2026-11-20T08:30:00"),
+            status="not_eligible",
+        )
+    )
+
+    events = await _day(hass, client, fake)
+
+    assert [(e.summary, e.description, e.start, e.end - e.start) for e in events] == [
+        (
+            "Sleep, 1 h 20 min",
+            "Detected by the camera",
+            _local("2026-11-20T01:00:00"),
+            timedelta(minutes=80),
+        ),
+        (
+            "Sleep, 45 min",
+            "Started by the camera, ended by hand",
+            _local("2026-11-20T03:00:00"),
+            timedelta(minutes=45),
+        ),
+        (
+            "Nap, 2 h",
+            "Logged at 2026-11-20 07:05",
+            _local("2026-11-20T05:00:00"),
+            timedelta(hours=2),
+        ),
+        ("Nap, 30 min", None, _local("2026-11-20T08:00:00"), timedelta(minutes=30)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "status"),
+    [
+        ("auto_sleep", "not_eligible"),
+        ("auto_sleep", None),
+        ("auto_sleep", "pending"),
+        ("semi_auto_sleep", "not_eligible"),
+        ("semi_auto_sleep", None),
+    ],
+)
+async def test_a_camera_session_not_marked_eligible_is_never_shown_or_kept(
+    hass: HomeAssistant,
+    client: Any,
+    freezer: FrozenDateTimeFactory,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+    status: str | None,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    start, end = _local("2026-11-20T01:00:00"), _local("2026-11-20T02:00:00")
+    fake.add_session(_session(INELIGIBLE_UID, kind, start, end, status=status))
+    fake.add(_log("d1", "diaper_change", start))
+    entry, calendar = await _one_calendar(hass, client, fake, notes=True)
+
+    events = await _events(hass, calendar, RANGE_START, RANGE_END)
+
+    assert _summaries(events) == ["Diaper"]
+    (cached,) = calendar._cache.values()
+    assert [row.log.uid for row in cached.rows] == ["d1"]
+    assert INELIGIBLE_UID not in caplog.text
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_sleep_without_a_usable_end_or_longer_than_a_day_is_not_shown(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to(NOW)  # 10:00 local
+    fake = FakeNanit()
+    at = _local("2026-11-20T01:00:00")
+    fake.add(_log("s1", "sleep", at, duration_s=3600.0))  # no end
+    fake.add(_log("s2", "sleep", at, end_timestamp=_ts(at)))  # no length
+    fake.add(_session("s3", "sleep", at, NOW + timedelta(minutes=30)))  # ends after now
+    # Still running: Nanit returns it up to the end of the view, after now.
+    fake.add_session(_session("c1", "auto_sleep", at, NOW + timedelta(minutes=30)))
+    # Finished, but longer than a day: left out rather than shown on only
+    # some of the days it covers. A day exactly is shown.
+    fake.add(_session("s4", "sleep", _local("2026-11-19T08:00:00"), _local("2026-11-20T09:00:00")))
+    fake.add_session(
+        _session("c2", "auto_sleep", _local("2026-11-19T08:00:00"), _local("2026-11-20T09:00:00"))
+    )
+    fake.add_session(
+        _session("c3", "auto_sleep", _local("2026-11-19T09:00:00"), _local("2026-11-20T09:00:00"))
+    )
+
+    events = await _day(hass, client, fake)
+
+    assert [(e.summary, e.start) for e in events] == [
+        ("Sleep, 24 h", _local("2026-11-19T09:00:00"))
+    ]
+
+
+async def test_a_past_view_asks_up_to_25_hours_more_and_shows_a_sleep_across_its_end_whole(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    """A view reaching an hour from now asks what it asked before; the cache key is the same."""
+    freezer.move_to(NOW)  # 2026-11-20 10:00 local
+    fake = FakeNanit()
+    evening_before = (_local("2026-11-09T19:30:00"), _local("2026-11-10T06:00:00"))
+    night = (_local("2026-11-10T19:00:00"), _local("2026-11-11T05:30:00"))
+    fake.add_session(_session("c1", "auto_sleep", *evening_before))
+    fake.add_session(_session("c2", "auto_sleep", *night))
+    # Inside the hours asked for, but outside the view: not shown.
+    fake.add_session(
+        _session("c3", "auto_sleep", _local("2026-11-11T13:00:00"), _local("2026-11-11T14:00:00"))
+    )
+    entry, calendar = await _one_calendar(hass, client, fake)
+    back = timedelta(hours=24)
+    past_start, past_end = _past_day()
+
+    past = await _events(hass, calendar, past_start, past_end)
+    await _events(hass, calendar, RANGE_START, NOW)
+    await _events(hass, calendar, RANGE_START, RANGE_END)
+
+    assert _shown(past) == [
+        ("Sleep, 10 h 30 min", *map(dt_util.as_utc, evening_before)),
+        ("Sleep, 10 h 30 min", *map(dt_util.as_utc, night)),
+    ]
+    assert fake.calendar_calls() == [
+        ("result", int(_ts(past_start - back)), int(_ts(past_end)) + PAD),
+        # Up to now: an hour on. Into the future: the view itself, as before.
+        ("result", int(_ts(RANGE_START - back)), int(_ts(NOW)) + HOUR),
+        ("result", int(_ts(RANGE_START - back)), int(_ts(RANGE_END))),
+    ]
+    assert sorted(calendar._cache) == [
+        (int(_ts(past_start - back)), int(_ts(past_end)), False),
+        (int(_ts(RANGE_START - back)), int(_ts(NOW)), False),
+        (int(_ts(RANGE_START - back)), int(_ts(RANGE_END)), False),
+    ]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_care_entries_in_the_extra_hours_are_judged_as_before(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    """Codex's two cases: a later-dated copy in the extra hours, and a nap sharing a uid."""
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    bottle = _local("2026-11-10T08:00:00")
+    fake.add(_log("b1", "bottle_feed", bottle, feed_amount_ml=30.0))
+    # A copy of it dated in the hours asked past the view, which the request
+    # returns too.
+    fake.add(_log("b1", "bottle_feed", _local("2026-11-11T03:00:00"), feed_amount_ml=90.0))
+    # A bottle and a nap under one uid: both shown.
+    fake.add(_log("b2", "bottle_feed", bottle + timedelta(hours=1), feed_amount_ml=60.0))
+    fake.add(_session("b2", "sleep", bottle + timedelta(hours=2), bottle + timedelta(hours=3)))
+    # A nap in the extra hours under a bottle's uid hides nothing either.
+    fake.add(_log("b3", "bottle_feed", bottle + timedelta(hours=4), feed_amount_ml=10.0))
+    fake.add(_session("b3", "sleep", _local("2026-11-11T02:00:00"), _local("2026-11-11T03:00:00")))
+    entry, calendar = await _one_calendar(hass, client, fake)
+    past_start, past_end = _past_day()
+
+    events = await _events(hass, calendar, past_start, past_end)
+
+    assert [(e.summary, e.start) for e in events] == [
+        ("Bottle, 30 mL", bottle),
+        ("Bottle, 60 mL", bottle + timedelta(hours=1)),
+        ("Nap, 1 h", bottle + timedelta(hours=2)),
+        ("Bottle, 10 mL", bottle + timedelta(hours=4)),
+    ]
+    ((_method, _low, high),) = fake.calendar_calls()
+    assert high == int(_ts(past_end)) + PAD
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_sleep_at_piece_boundaries_is_shown_once_and_whole(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    start = RANGE_START - timedelta(days=100)
+    fetch_start = int(_ts(start - timedelta(hours=24)))
+    pieces = list(calendar_module._pieces(fetch_start, int(_ts(RANGE_END))))
+    assert len(pieces) == 2
+    boundary = pieces[0][1]
+    assert boundary == pieces[1][0]
+
+    def sleep(uid: str, kind: str, begins: float, ends: float) -> CareLog:
+        return _session(uid, kind, _at(boundary + begins), _at(boundary + ends))
+
+    # Across the boundary: cut by the second request, whole from the first.
+    fake.add_session(sleep("across", "auto_sleep", -HOUR, 2 * HOUR))
+    # Starts just under 30 minutes after it and lasts the full 24 hours: not
+    # trusted from the second request, whole from the first.
+    fake.add_session(sleep("margin", "auto_sleep", 1799, 1799 + DAY))
+    # Whole from both, under one uid, then under two.
+    fake.add_session(sleep("both", "semi_auto_sleep", 2 * HOUR, 3 * HOUR))
+    fake.add_session(sleep("renamed", "auto_sleep", 4 * HOUR, 5 * HOUR))
+    fake.renamed.add("renamed")
+    # Cut by the end of the first request, whole from the second.
+    fake.add_session(sleep("late", "auto_sleep", DAY, DAY + 2 * HOUR))
+    # A nap at the boundary itself, which both pieces take, in two copies:
+    # the one that ends later is shown. One inside the first request's
+    # extra hours, which only the second piece takes.
+    fake.add(sleep("nap1", "sleep", 0, HOUR))
+    fake.add(sleep("nap1", "sleep", 0, 2 * HOUR))
+    fake.add(sleep("nap2", "sleep", 6 * HOUR, 7 * HOUR))
+    # A nap moved across the boundary: a copy in each piece, the later
+    # start shown.
+    fake.add(sleep("moved", "sleep", -3 * HOUR, -2 * HOUR))
+    fake.add(sleep("moved", "sleep", 8 * HOUR, 9 * HOUR))
+    entry, calendar = await _one_calendar(hass, client, fake)
+
+    events = await _events(hass, calendar, start, RANGE_END)
+
+    assert sorted((s, e) for _m, s, e in fake.calendar_calls()) == [
+        (fetch_start, boundary + PAD),
+        (boundary, int(_ts(RANGE_END))),
+    ]
+    assert _shown(events) == [
+        ("Sleep, 3 h", _at(boundary - HOUR), _at(boundary + 2 * HOUR)),
+        ("Nap, 2 h", _at(boundary), _at(boundary + 2 * HOUR)),
+        ("Sleep, 24 h", _at(boundary + 1799), _at(boundary + 1799 + DAY)),
+        ("Sleep, 1 h", _at(boundary + 2 * HOUR), _at(boundary + 3 * HOUR)),
+        ("Sleep, 1 h", _at(boundary + 4 * HOUR), _at(boundary + 5 * HOUR)),
+        ("Nap, 1 h", _at(boundary + 6 * HOUR), _at(boundary + 7 * HOUR)),
+        ("Nap, 1 h", _at(boundary + 8 * HOUR), _at(boundary + 9 * HOUR)),
+        ("Sleep, 2 h", _at(boundary + DAY), _at(boundary + DAY + 2 * HOUR)),
+    ]
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_where_two_pieces_return_an_entry_differently_the_first_pieces_copy_wins(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    """The second piece answers first, with other notes on a nap and a session both pieces return."""
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    start = RANGE_START - timedelta(days=100)
+    fetch_start = int(_ts(start - timedelta(hours=24)))
+    pieces = list(calendar_module._pieces(fetch_start, int(_ts(RANGE_END))))
+    assert len(pieces) == 2
+    boundary = pieces[0][1]
+    fake.add(_session("nap", "sleep", _at(boundary), _at(boundary + HOUR)))
+    fake.add_session(
+        _session("cam", "auto_sleep", _at(boundary + 2 * HOUR), _at(boundary + 3 * HOUR))
+    )
+    other = "zqsecondpiecenote"
+    fake.notes_from[boundary] = other
+    first_piece = fake.held[fetch_start] = asyncio.Event()
+    entry, calendar = await _one_calendar(hass, client, fake, notes=True)
+
+    pending = hass.async_create_task(_events(hass, calendar, start, RANGE_END))
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if boundary in fake.answered:
+            break
+    # The second piece has answered; the first is still on its way.
+    assert [s for s in fake.answered if s in (fetch_start, boundary)] == [boundary]
+    assert fake.in_flight == 1
+    for _ in range(10):
+        await asyncio.sleep(0)
+    first_piece.set()
+    events = await pending
+
+    assert _summaries(events) == ["Nap, 1 h", "Sleep, 1 h"]
+    for event in events:
+        assert NOTE_MARKER in event.description
+        assert other not in event.description
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_kept_answers_rows_print_only_their_kind(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    fake.add_session(
+        _session(
+            "zquidmarker1",
+            "auto_sleep",
+            _local("2026-11-20T01:00:00"),
+            _local("2026-11-20T02:00:00"),
+        )
+    )
+    fake.add(
+        _session(
+            "zquidmarker2", "sleep", _local("2026-11-20T05:00:00"), _local("2026-11-20T06:00:00")
+        )
+    )
+    fake.add(
+        _log("zquidmarker3", "bottle_feed", _local("2026-11-20T07:00:00"), feed_amount_ml=30.0)
+    )
+    entry, calendar = await _one_calendar(hass, client, fake, notes=True)
+
+    await _events(hass, calendar, RANGE_START, RANGE_END)
+
+    (cached,) = calendar._cache.values()
+    assert sorted(repr(row) for row in cached.rows) == [
+        "<care log row: auto_sleep>",
+        "<care log row: bottle_feed>",
+        "<care log row: sleep>",
+    ]
+    assert "zquidmarker" not in repr(cached.rows)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_the_extra_hours_never_reach_past_the_last_second_the_view_was_checked_against(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    """Read once, by the view: a fetch can't move it by reading the clock again."""
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    entry, calendar = await _one_calendar(hass, client, fake)
+    past_start, past_end = _past_day()
+    ceiling = int(_ts(past_end)) + HOUR
+    earliest = int(_ts(calendar_module.CARE_LOG_EARLIEST))
+
+    with patch.object(
+        calendar_module,
+        "_fetch_bounds",
+        side_effect=[(earliest, ceiling), (earliest, ceiling + 10 * DAY)],
+    ):
+        await _events(hass, calendar, past_start, past_end)
+
+    ((_method, _low, high),) = fake.calendar_calls()
+    assert high == ceiling
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [NanitConnectionError("Calendar fetch failed"), NanitRequestRefused("Calendar fetch", 403)],
+    ids=["connection", "refused"],
+)
+async def test_a_failed_request_fails_a_view_with_sleep_as_before(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory, error: Exception
+) -> None:
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    fake.add_session(
+        _session("c1", "auto_sleep", _local("2026-11-10T01:00:00"), _local("2026-11-10T02:00:00"))
+    )
+    fake.add(_session("s1", "sleep", _local("2026-11-10T05:00:00"), _local("2026-11-10T06:00:00")))
+    entry, calendar = await _one_calendar(hass, client, fake)
+    fake.error = error
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await _events(hass, calendar, *_past_day())
+
+    assert raised.value.translation_key == "care_log_calendar_unavailable"
+    assert calendar._cache == {}
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_naps_note_is_not_delivered_when_the_notes_option_changed_meanwhile(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    fake.add(_session("s1", "sleep", _local("2026-11-20T05:00:00"), _local("2026-11-20T06:00:00")))
+    entry, calendar = await _one_calendar(hass, client, fake)
+    answers = iter([True, False])
+
+    with (
+        patch.object(
+            calendar_module, "is_show_care_log_notes", side_effect=lambda _e: next(answers)
+        ),
+        pytest.raises(HomeAssistantError) as raised,
+    ):
+        await _events(hass, calendar, RANGE_START, RANGE_END)
+
+    assert [m for m, _s, _e in fake.calendar_calls()] == ["details"]
+    for marker in PRIVATE_MARKERS:
+        assert marker not in str(raised.value)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("notes", [False, True], ids=["notes_off", "notes_on"])
+async def test_a_naps_note_and_logger_follow_the_notes_option(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory, notes: bool
+) -> None:
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    _sleep_of_the_day(fake)
+
+    events = await _day(hass, client, fake, notes=notes)
+
+    if notes:
+        assert [(e.summary, e.description) for e in events] == [
+            # A camera session: its note, but nobody logged it.
+            ("Sleep, 1 h", f"Detected by the camera\nNote: {NOTE_MARKER}"),
+            ("Nap, 1 h", f"Note: {NOTE_MARKER}\nLogged by {NAME_MARKER} ({RELATION_MARKER})"),
+        ]
+    else:
+        assert [(e.summary, e.description) for e in events] == [
+            ("Sleep, 1 h", "Detected by the camera"),
+            ("Nap, 1 h", None),
+        ]
+        client.async_get_calendar_details.assert_not_awaited()
+
+
+async def test_a_sleep_reversed_on_the_wall_clock_shows_as_a_moment_with_its_length(
+    hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
+) -> None:
+    """US/Pacific, 1 November 2026: from 01:45 PDT to 01:15 PST reads backwards."""
+    freezer.move_to(NOW)
+    fake = FakeNanit()
+    camera = datetime.fromisoformat("2026-11-01T08:45:00+00:00")
+    fake.add_session(_session("c1", "auto_sleep", camera, camera + timedelta(minutes=30)))
+    nap = datetime.fromisoformat("2026-11-01T08:50:00+00:00")
+    fake.add(_session("s1", "sleep", nap, nap + timedelta(minutes=30)))
+    # Inside the second 01:00 hour: an ordinary interval.
+    inside = datetime.fromisoformat("2026-11-01T09:20:00+00:00")
+    fake.add_session(_session("c2", "auto_sleep", inside, inside + timedelta(minutes=20)))
+    entry, calendar = await _one_calendar(hass, client, fake)
+
+    events = await _events(
+        hass, calendar, _local("2026-11-01T00:00:00"), _local("2026-11-02T00:00:00")
+    )
+
+    assert _shown(events) == [
+        ("Sleep, 30 min", camera, camera + timedelta(minutes=1)),
+        ("Nap, 30 min", nap, nap + timedelta(minutes=1)),
+        ("Sleep, 20 min", inside, inside + timedelta(minutes=20)),
+    ]
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -1620,9 +2212,10 @@ async def test_measurements_whose_sum_overflows_leave_the_rest_of_the_range(
         assert event.end - event.start == timedelta(minutes=1)
 
 
-async def test_an_unknown_kind_is_shown_generically_and_sleep_is_skipped(
+async def test_an_unknown_kind_is_shown_generically_and_sleep_never_as_one(
     hass: HomeAssistant, client: Any, freezer: FrozenDateTimeFactory
 ) -> None:
+    """Sleep rows are shown only as sleep: these have no end, so not at all."""
     freezer.move_to(NOW)
     fake = FakeNanit()
     at = _local("2026-11-20T12:00:00")
@@ -1965,7 +2558,11 @@ async def test_the_reach_back_is_24_elapsed_hours_whatever_the_clocks_do(
 
     ((_method, fetch_start, fetch_end),) = fake.calendar_calls()
     assert int(_ts(range_start)) - fetch_start == 24 * 3600
-    assert fetch_end == int(_ts(range_start + timedelta(days=1)))
+    # A range that ends in the past is asked for with 25 hours more, though
+    # never past an hour from now.
+    range_end = int(_ts(range_start + timedelta(days=1)))
+    hour_from_now = int(_ts(NOW)) + 3600
+    assert fetch_end == max(range_end, min(range_end + 25 * 3600, hour_from_now))
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
@@ -2087,10 +2684,19 @@ def test_the_labels_are_plain_text_and_the_same_in_both_files() -> None:
     assert _labels("en.json") == labels
     # The statistics' labels share the group; test_care_log_statistics pins them.
     assert {group: set(keys) for group, keys in labels.items() if group != "statistic_name"} == {
-        "event_title": {"diaper_change", "bottle_feed", "nursing", "pumping"},
-        "event_detail": {"left_side", "right_side", "duration", "logged_at", "note", "logged_by"},
+        "event_title": {"diaper_change", "bottle_feed", "nursing", "pumping", "sleep", "nap"},
+        "event_detail": {
+            "left_side",
+            "right_side",
+            "duration",
+            "logged_at",
+            "note",
+            "logged_by",
+            "sleep_by_camera",
+            "sleep_ended_by_hand",
+        },
         "diaper_type": {"pee", "poo", "mixed", "dry"},
-        "measurement": {"milliliters", "fluid_ounces", "minutes"},
+        "measurement": {"milliliters", "fluid_ounces", "minutes", "hours"},
     }
     for group, keys in labels.items():
         for key, label in keys.items():
@@ -2159,6 +2765,63 @@ async def test_the_english_text_is_put_together_from_the_labels(hass: HomeAssist
     assert metric.description(pumped, show_notes=True) == (
         "Right side: 30 mL\nDuration: 12 min\nLogged by Sam"
     )
+
+    def sleep(
+        kind: str, source: SleepSource, minutes: int
+    ) -> tuple[calendar_module._Row, SleepRecord]:
+        end = _ts(at) + minutes * 60
+        log = _log("s1", kind, at, end_timestamp=end, logged_at=_ts(at))
+        record = SleepRecord(source, _ts(at), end, True, True)
+        detail = CareLogDetail(comment="Restless", user_name="Sam", user_relation="dad")
+        return calendar_module._Row(log, detail, record), record
+
+    sleeps = [
+        sleep("auto_sleep", SleepSource.CAMERA, 645),
+        sleep("semi_auto_sleep", SleepSource.CAMERA_STARTED, 120),
+        sleep("sleep", SleepSource.MANUAL, 45),
+    ]
+    assert [metric.sleep_summary(record) for _row, record in sleeps] == [
+        "Sleep, 10 h 45 min",
+        "Sleep, 2 h",
+        "Nap, 45 min",
+    ]
+    assert [
+        metric.sleep_description(row, record, show_notes)
+        for row, record in sleeps
+        for show_notes in (False, True)
+    ] == [
+        "Detected by the camera",
+        "Detected by the camera\nNote: Restless",
+        "Started by the camera, ended by hand",
+        "Started by the camera, ended by hand\nNote: Restless",
+        "Logged at 2026-11-20 15:05",
+        "Logged at 2026-11-20 15:05\nNote: Restless\nLogged by Sam (dad)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("seconds", "shown"),
+    [
+        (1, "1 min"),
+        (29, "1 min"),
+        (89, "1 min"),
+        (91, "2 min"),
+        (59 * 60 + 29, "59 min"),
+        (59 * 60 + 31, "1 h"),
+        (3600, "1 h"),
+        (3600 + 60, "1 h 1 min"),
+        (7 * 3600 + 30 * 60, "7 h 30 min"),
+        (10 * 3600 + 45 * 60, "10 h 45 min"),
+        (24 * 3600, "24 h"),
+    ],
+)
+async def test_a_sleep_length_reads_in_hours_and_minutes(
+    hass: HomeAssistant, seconds: int, shown: str
+) -> None:
+    """Whole minutes, at least one, and hours from an hour on."""
+    formatter = calendar_module._Formatter(hass, calendar_module._Texts(_english_strings()))
+
+    assert formatter.sleep_length(seconds) == shown
 
 
 def test_the_fallback_holds_no_english_text() -> None:
@@ -2666,7 +3329,7 @@ async def test_a_result_landing_after_removal_is_not_kept(
     key = (0, 10, False)
     calendar._removed = True
 
-    rows = await calendar._async_fetch_and_keep(key)
+    rows = await calendar._async_fetch_and_keep(key, 10)
 
     assert rows == ()
     assert calendar._cache == {}
@@ -2763,7 +3426,7 @@ async def test_care_log_entities_of_babies_no_longer_listed_are_removed(
     fake = FakeNanit()
     entry = await _set_up(hass, client, fake, babies=[BABY, no_camera])
     old = {**_care_rows(hass, entry, BABY_MARKER), **_care_rows(hass, entry, "baby_4")}
-    assert len(old) == 18
+    assert len(old) == 28
     assert await hass.config_entries.async_unload(entry.entry_id)
 
     # The camera now belongs to a sibling of the same name; the other two are gone.
@@ -2777,7 +3440,7 @@ async def test_care_log_entities_of_babies_no_longer_listed_are_removed(
         assert registry.async_get(entity_id) is None
         assert hass.states.get(entity_id) is None
     new = _care_rows(hass, entry, sibling.uid)
-    assert len(new) == 9
+    assert len(new) == 14
     # The sibling took none of the first baby's entity ids, the calendar's included.
     assert not set(new.values()) & set(old.values())
     calendar = _calendar(hass, entry)

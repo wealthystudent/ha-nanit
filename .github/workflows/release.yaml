@@ -96,6 +96,17 @@ jobs:
             fi
           fi
 
+          # Fail closed: nothing reaches PyPI or HACS, betas included, until
+          # the owner approves the pypi environment's gate. A missing reviewer
+          # would let any merged, labelled PR publish on its own.
+          reviewers=$(gh api "repos/${GITHUB_REPOSITORY}/environments/pypi" \
+            --jq '[.protection_rules[] | select(.type == "required_reviewers")] | length' \
+            2> /dev/null || echo 0)
+          if [ "$reviewers" -lt 1 ]; then
+            echo "::error::The pypi environment needs a required reviewer (docs/RELEASING.md)"
+            exit 1
+          fi
+
           {
             echo "tag=$TAG"
             echo "is_stable=$is_stable"
@@ -186,6 +197,9 @@ jobs:
           if-no-files-found: error
 
   publish-pypi:
+    # Waits for the owner's approval (the pypi environment's required
+    # reviewer), for betas and stables alike. `just release` → Approve release
+    # shows what the release contains and approves it.
     name: Publish aionanit to PyPI
     needs: [resolve, build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
@@ -240,7 +254,8 @@ jobs:
           IS_STABLE: ${{ needs.resolve.outputs.is_stable }}
         run: |
           if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" nanit.zip --clobber
+            # Releases are immutable once published: the zip and tag never
+            # change, so a rerun only refreshes the notes.
             gh release edit "$TAG" --notes-file notes.md
           elif [ "$IS_STABLE" = "true" ]; then
             gh release create "$TAG" nanit.zip --verify-tag --title "$TAG" \

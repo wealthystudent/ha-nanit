@@ -172,8 +172,8 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: frontend/.nvmrc
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          # No npm cache: the release gate would restore one a different run
+          # wrote and build with it (cache poisoning). The build takes seconds.
 
       - name: Build card
         working-directory: frontend
@@ -231,9 +231,10 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      # Deliberately unpinned: hassfest validates against current Home
-      # Assistant rules, and freezing it would freeze the rule set.
-      - uses: home-assistant/actions/hassfest@master
+      # Pinned like every other action: it runs in the release gate, so a
+      # moving branch would let upstream change what a release runs. Move the
+      # pin to master's newest commit when Home Assistant's rules change.
+      - uses: home-assistant/actions/hassfest@9e9565e68f5a70d874202871f4c4064d23814235 # master 2026-11-23
 
   hacs-validation:
     # Informational, not part of CI OK: it validates repository metadata
@@ -250,8 +251,8 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      # Deliberately unpinned, same reasoning as hassfest.
-      - uses: hacs/action@main
+      # Pinned, same reasoning as hassfest.
+      - uses: hacs/action@1ebf01c408f29afcb6406bd431bc98fd8cbb15aa # main 2026-06-08
         with:
           category: integration
           # topics: repository topics are a GitHub setting (maintainer).

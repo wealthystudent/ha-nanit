@@ -185,6 +185,17 @@ def mock_nanit_client():
 
         client.rest_client = MagicMock()
         client.rest_client.async_get_events = AsyncMock(return_value=[])
+        # The hub's raw /babies read for speaker ids (_discover_speaker_uids):
+        # an aiohttp response whose raise_for_status is sync. Left to the
+        # MagicMock default, the response came from an AsyncMock, so the
+        # unawaited raise_for_status() call warned in every setup.
+        raw_babies = MagicMock()
+        raw_babies.raise_for_status = MagicMock()
+        raw_babies.json = AsyncMock(return_value={"babies": []})
+        raw_babies_cm = MagicMock()
+        raw_babies_cm.__aenter__ = AsyncMock(return_value=raw_babies)
+        raw_babies_cm.__aexit__ = AsyncMock(return_value=False)
+        client.rest_client.session.get = MagicMock(return_value=raw_babies_cm)
 
         mock_cloud_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())
         mock_net_cls.return_value = MagicMock(async_config_entry_first_refresh=AsyncMock())

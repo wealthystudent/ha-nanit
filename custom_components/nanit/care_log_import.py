@@ -12,9 +12,13 @@ baby, it is the one that has read the baby's care logs at least once and
 was added to Home Assistant first (the entry's creation time, then its id),
 leaving aside one that Nanit has kept refusing for three hours
 (``refused_for_long`` of its care log reader): that one comes after the
-others that have read, and before those that have not. While none has read
-them yet, the first added of them reads, so a failed first read is tried
-again. Nothing about this is stored: it is worked out at every run, under a
+others that have read, and before those that have not. While every
+sign-in that has read is refused for that long, each asks Nanit again at
+its first run after its own hour's wait after a refusal. At each run the
+one whose last run ended in a failed read longest ago goes first, and one
+with no such run goes before all. Whichever Nanit lets in writes. While
+none has read them yet, the first added of them reads, so a failed first
+read is tried again. Nothing about this is stored: it is worked out at every run, under a
 lock per baby that all sign-ins share and that is held for the whole run,
 the wait for a second read included. When the writer goes, the next one
 carries on the same series: its next run updates the recent hours, and its
@@ -32,7 +36,10 @@ day, and in place of a short run that would not join up with the hours
 already covered (kept in memory, so after a restart the first run is a full
 one). A full run that failed, or whose two reads disagreed, is tried again
 ``FULL_RETRY`` later, not at every tick; the ticks before then run short
-runs, so new entries arrive with the next one that ends well. An importer runs one run at a time,
+runs, so new entries arrive with the next one that ends well. So is a full
+run that held a kind back (step 3). A run starts a little earlier or later
+in its hour than the one before it, so this wait and the day between full
+runs both count as over ``TICK_SLACK`` early. An importer runs one run at a time,
 babies one after another, at least a second between its requests, each
 through the baby's care log reader and its hold. Ticks that come due
 meanwhile are merged into one, and a full run that is due replaces a short
@@ -65,7 +72,16 @@ A run, per baby:
    clock. When the two reads agree on every entry (its id, and what it adds
    to which hour), every hour is accepted; otherwise nothing is written for
    the baby in this run, so an entry moved between two hours of the stretch
-   never counts in both.
+   never counts in both. A read that cannot confirm a lowering is not
+   read again. Each kind of entry (diaper, bottle, nursing, pumping) with a
+   stored hour that would go down is held back whole, and the other kinds
+   are written. A row the library could not read can only take an entry out
+   of a read, so a kind with no hour going down gets nothing but entries
+   that were read. An entry keeps its kind, so one that was moved or edited
+   lowers and raises within one kind and is held back or written as a
+   whole. Holding back single series would not do, since a diaper changed
+   from pee to poo would count in both. Such a run ends ``partial`` and
+   counts as one that did not end well.
 4. The running sums are worked out from the accepted hourly amounts,
    starting from the stored sum before the stretch, and every row that
    differs from what is stored is written, with both values: a value left
@@ -125,6 +141,7 @@ from .care_log_hours import (
     HOUR_SECONDS,
     NURSING,
     PUMPING,
+    SERIES_KINDS,
     CareLogSeries,
     EntryContribution,
     HourlyAmounts,
@@ -150,8 +167,12 @@ _LOGGER = logging.getLogger(__name__)
 
 SHORT_RUN_HOURS = 25
 FULL_RUN_EVERY = timedelta(days=1)
-# After a full run that failed or whose reads disagreed, the next one waits this long.
+# After a full run that failed, whose reads disagreed or that held a kind
+# back, the next one waits this long.
 FULL_RETRY = timedelta(hours=3)
+# A run starts a little earlier or later in its hour than the one before it,
+# so a wait between full runs that is this close to over counts as over.
+TICK_SLACK = timedelta(minutes=30)
 # How long after the first read finished the second one may start.
 CONFIRM_DELAY = 300.0
 # The least time between two requests of one importer, in seconds.
@@ -372,8 +393,8 @@ def _read_sums_before(hass: HomeAssistant, sids: list[str], hour: int) -> dict[s
 class _Survey:
     """What the stored rows of a stretch say, read once before anything is written."""
 
-    # Whether a stored hour of any series would go down.
-    lowering: bool
+    # The kinds of entry with a series of which a stored hour would go down.
+    lowering: frozenset[str]
     first_stored: Mapping[CareLogSeries, int]
     sums_before: Mapping[CareLogSeries, float | None]
     # One fingerprint per chunk of stored rows, all series.
@@ -412,16 +433,24 @@ def _shared(hass: HomeAssistant) -> _Shared:
 class _BabyState:
     """What an importer remembers about one baby, in memory only."""
 
-    # The end of the last run that wrote everything it accepted.
+    # The end of the last run that wrote every kind.
     covered_until: int | None = None
     # When the last full run finished, on the loop's monotonic clock.
     last_full: float | None = None
-    # When a full run that failed or whose reads disagreed started; None after one that ended well.
+    # When a full run that failed, whose reads disagreed or that held a kind
+    # back started. None after one that ended well.
     full_attempt: float | None = None
     # Whether a read of this importer succeeded.
     has_read: bool = False
     # How the last run ended, for diagnostics.
     result: str | None = None
+    # How many kinds of entry the last full run that wrote held back. A
+    # short run leaves it as it is.
+    full_run_kinds_held: int = 0
+    # When a run of this importer last ended in a failed read, on the loop's
+    # monotonic clock. Stamped for any writer, and read only for one that
+    # Nanit has refused for long (``is_writer``).
+    read_failed_at: float | None = None
 
 
 class CareLogImporter:
@@ -516,7 +545,7 @@ class CareLogImporter:
 
     def is_writer(self, baby_uid: str) -> bool:
         """Return whether this sign-in writes a baby's statistics now (see the module docstring)."""
-        best: tuple[tuple[bool, bool, datetime, str], CareLogImporter] | None = None
+        best: tuple[tuple[bool, bool, float, datetime, str], CareLogImporter] | None = None
         for importer in _shared(self.hass).importers.values():
             entry = importer.entry
             if importer._stopping or entry.pref_disable_polling:
@@ -527,7 +556,11 @@ class CareLogImporter:
             state = importer._babies.get(baby_uid)
             has_read = coordinator.data is not None or (state is not None and state.has_read)
             refused = has_read and coordinator.refused_for_long
-            key = (not has_read, refused, entry.created_at, entry.entry_id)
+            # Among those refused for long, the oldest failed read goes first.
+            turn = -math.inf
+            if refused and state is not None and state.read_failed_at is not None:
+                turn = state.read_failed_at
+            key = (not has_read, refused, turn, entry.created_at, entry.entry_id)
             if best is None or key < best[0]:
                 best = (key, importer)
         return best is not None and best[1] is self
@@ -561,6 +594,9 @@ class CareLogImporter:
                 # count, and an earlier one's wait stays as it was.
                 state.full_attempt = attempt
                 return stop.reason
+            except NanitError:
+                state.read_failed_at = self.hass.loop.time()
+                raise
 
     async def _async_run(self, baby: Baby, state: _BabyState, *, full: bool) -> str:
         self._check()
@@ -570,13 +606,13 @@ class CareLogImporter:
         short_start = end - SHORT_RUN_HOURS * HOUR_SECONDS
         covered = state.covered_until is not None and state.covered_until >= short_start
         due = state.last_full is None or (
-            loop.time() - state.last_full >= FULL_RUN_EVERY.total_seconds()
+            loop.time() - state.last_full >= (FULL_RUN_EVERY - TICK_SLACK).total_seconds()
         )
         # A full run that failed stays due until one ends well: short runs
         # meanwhile cover only the last 25 hours.
         full = full or due or not covered or state.full_attempt is not None
         if state.full_attempt is not None and (
-            loop.time() - state.full_attempt < FULL_RETRY.total_seconds()
+            loop.time() - state.full_attempt < (FULL_RETRY - TICK_SLACK).total_seconds()
         ):
             # A short run meanwhile, also when it does not join up with the
             # hours covered: the full run that ends well fills the gap.
@@ -602,16 +638,26 @@ class CareLogImporter:
         state.has_read = True
         first_done = loop.time()
         survey = await self._async_survey(code, first, start, end)
+        held: frozenset[str] = frozenset()
         if survey.lowering:
-            if not first.confirmable:
-                return "deferred"
-            await asyncio.sleep(max(0.0, first_done + CONFIRM_DELAY - loop.time()))
-            second = await self._async_read(coordinator, start, end)
-            if not second.confirmable or second.entries != first.entries:
-                return "deferred"
+            confirmable = first.confirmable
+            if confirmable:
+                await asyncio.sleep(max(0.0, first_done + CONFIRM_DELAY - loop.time()))
+                second = await self._async_read(coordinator, start, end)
+                if second.entries != first.entries:
+                    return "deferred"
+                confirmable = second.confirmable
+            if not confirmable:
+                held = survey.lowering
         self._check(end)
         names = await async_statistic_names(self.hass, statistic_baby_name(baby.name, code))
-        await self._async_write(code, names, first, start, end, survey)
+        await self._async_write(code, names, first, start, end, survey, held)
+        if full:
+            state.full_run_kinds_held = len(held)
+        if held:
+            # Nothing else is kept, as after a run that wrote nothing, so a
+            # full run is tried again FULL_RETRY later.
+            return "partial"
         state.covered_until = end
         if full:
             state.last_full = loop.time()
@@ -663,10 +709,10 @@ class CareLogImporter:
             raise
 
     async def _async_survey(self, code: str, read: StretchRead, start: int, end: int) -> _Survey:
-        """Read the stored rows once: whether an hour would go down, and where series start."""
+        """Read the stored rows once for the kinds with a lowered hour and where series start."""
         sids = {series: statistic_id(code, series) for series in CareLogSeries}
         sums = await self._async_db(_read_sums_before, self.hass, list(sids.values()), start)
-        lowering = False
+        lowering: set[str] = set()
         first_stored: dict[CareLogSeries, int] = {}
         digests: list[int] = []
         for low, high in _chunks(start, end):
@@ -677,13 +723,14 @@ class CareLogImporter:
                 if not stored:
                     continue
                 first_stored.setdefault(series, min(stored))
-                lowering = lowering or any(
+                if SERIES_KINDS[series] not in lowering and any(
                     state is not None and _amount(read.amounts, series, hour) < state - TOLERANCE
                     for hour, (state, _sum) in stored.items()
-                )
+                ):
+                    lowering.add(SERIES_KINDS[series])
             await asyncio.sleep(0)
         return _Survey(
-            lowering=lowering,
+            lowering=frozenset(lowering),
             first_stored=first_stored,
             sums_before={series: sums[sid] for series, sid in sids.items()},
             digests=tuple(digests),
@@ -697,11 +744,14 @@ class CareLogImporter:
         start: int,
         end: int,
         survey: _Survey,
+        held: frozenset[str] = frozenset(),
     ) -> None:
-        """Write every row of the stretch that differs from what is stored."""
+        """Write every row of the stretch that differs from what is stored, held kinds aside."""
         # Per series: the first hour it has a row in, and the running sum.
         series_from: dict[CareLogSeries, list[Any]] = {}
         for series in CareLogSeries:
+            if SERIES_KINDS[series] in held:
+                continue
             before = survey.sums_before[series]
             if before is not None:
                 series_from[series] = [start, before]
@@ -743,7 +793,12 @@ class CareLogImporter:
             await asyncio.sleep(0)
 
     def diagnostics(self) -> dict[str, Any]:
-        """Return, per baby by position, whether this sign-in writes, and how its runs went."""
+        """Return, per baby by position, whether this sign-in writes, and how its runs went.
+
+        ``full_run_kinds_held`` is how many kinds of entry the last full run
+        that wrote held back. The hourly runs leave it as it is, so it can
+        differ from what ``last_result`` says about the last run.
+        """
         now = self.hass.loop.time()
         babies = []
         for coordinator in self.hub.care_log_coordinators.values():
@@ -752,6 +807,7 @@ class CareLogImporter:
                 {
                     "writer": self.is_writer(coordinator.baby.uid),
                     "last_result": state.result,
+                    "full_run_kinds_held": state.full_run_kinds_held,
                     "hours_since_full_run": (
                         None
                         if state.last_full is None

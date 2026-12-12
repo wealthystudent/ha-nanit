@@ -17,6 +17,7 @@ import pytest
 from aionanit.models import CareLog, CareLogFetch
 from custom_components.nanit import care_log_hours, coordinator
 from custom_components.nanit.care_log_hours import (
+    SERIES_KINDS,
     SERIES_UNITS,
     CareLogSeries,
     EntryContribution,
@@ -109,6 +110,53 @@ def test_the_kinds_match_the_coordinator() -> None:
         care_log_hours.NURSING,
         care_log_hours.PUMPING,
     } == coordinator.CARE_LOG_TYPES
+
+
+def test_every_series_is_made_from_one_kind_of_entry() -> None:
+    assert set(SERIES_KINDS) == set(CareLogSeries)
+    assert set(SERIES_KINDS.values()) == coordinator.CARE_LOG_TYPES
+    for series, kind in SERIES_KINDS.items():
+        assert series.value.startswith(
+            {
+                care_log_hours.DIAPER: "diaper_",
+                care_log_hours.BOTTLE: "bottle_",
+                care_log_hours.NURSING: "nursing_",
+                care_log_hours.PUMPING: ("pumping_", "pumped_"),
+            }[kind]
+        )
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        CareLog(
+            uid="d", log_type="diaper_change", timestamp=0.0, baby_uid="b", change_type="mixed"
+        ),
+        CareLog(uid="f", log_type="bottle_feed", timestamp=0.0, baby_uid="b", feed_amount_ml=90.0),
+        CareLog(
+            uid="n",
+            log_type="nursing",
+            timestamp=0.0,
+            baby_uid="b",
+            left_duration_s=60.0,
+            right_duration_s=60.0,
+        ),
+        CareLog(
+            uid="p",
+            log_type="pumping",
+            timestamp=0.0,
+            baby_uid="b",
+            left_amount_ml=10.0,
+            right_amount_ml=10.0,
+            duration_s=60.0,
+        ),
+    ],
+    ids=["diaper", "bottle", "nursing", "pumping"],
+)
+def test_an_entry_adds_only_to_series_of_its_own_kind(log: CareLog) -> None:
+    contribution = entry_contribution(log)
+    assert contribution is not None
+    assert {SERIES_KINDS[series] for series, _amount in contribution.raw} == {log.log_type}
 
 
 def test_hour_start_is_the_utc_hour() -> None:

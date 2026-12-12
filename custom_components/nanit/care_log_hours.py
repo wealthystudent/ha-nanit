@@ -132,6 +132,18 @@ _COUNTS: Mapping[str, CareLogSeries] = {
     PUMPING: CareLogSeries.PUMPING_SESSIONS,
 }
 
+# The kind of entry each series is made from. Every series has exactly one.
+SERIES_KINDS: Mapping[CareLogSeries, str] = {
+    **{series: kind for kind, series in _COUNTS.items()},
+    **{series: DIAPER for targets in _DIAPER_TYPES.values() for series in targets},
+    **{
+        series: kind
+        for kind, fields in _MEASUREMENTS.items()
+        for _name, targets in fields
+        for series in targets
+    },
+}
+
 
 @dataclass(frozen=True)
 class HourlyAmounts:

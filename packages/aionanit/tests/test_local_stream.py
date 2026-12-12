@@ -885,6 +885,41 @@ class TestChannel:
         ch.close()
         assert await waiter is False
 
+    async def test_subscribe_without_gop_replay(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        ch.publish_started(1, "127.0.0.1", lambda: None)
+        ch.tag_received(1, Tag(TAG_VIDEO, 0, KEYFRAME))
+        ch.tag_received(1, Tag(TAG_AUDIO, 20, AAC_FRAME))
+        sub = ch.subscribe(audio_only=True, replay_gop=False)
+        live = Tag(TAG_AUDIO, 40, b"\xaf\x01live")
+        ch.tag_received(1, live)
+        assert await sub.get() == live
+        sub.close()
+
+    async def test_close_audio_only_subscribers_keeps_video(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        video = ch.subscribe()
+        audio = ch.subscribe(audio_only=True, replay_gop=False)
+        ch.close_subscribers(audio_only=True)
+        assert await audio.get() is None
+        assert not video.closed
+        assert ch.consumer_count == 1
+        video.close()
+
+    async def test_slow_subscriber_dropped_on_changing_aac_headers(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        ch.publish_started(1, "127.0.0.1", lambda: None)
+        sub = ch.subscribe(audio_only=True, replay_gop=False)
+        # Alternate two large AAC sequence headers so every tag is treated as a change.
+        first = b"\xaf\x00" + b"a" * (1024 * 1024)
+        second = b"\xaf\x00" + b"b" * (1024 * 1024)
+        for i in range(10):
+            ch.tag_received(1, Tag(TAG_AUDIO, i, first if i % 2 == 0 else second))
+            if sub.closed:
+                break
+        assert sub.closed
+        assert ch.consumer_count == 0
+
 
 # ----------------------------------------------------------------------
 # Server: caps, timeouts, gates

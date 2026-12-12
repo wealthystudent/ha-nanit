@@ -102,6 +102,22 @@ GENERATED = [
 ]
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
+MANIFEST = "custom_components/nanit/manifest.json"
+
+
+def looks_like_image(suffix: str, head: bytes) -> bool:
+    """The blob starts the way its extension says, so it is not some other binary."""
+    if suffix == ".webp":
+        return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    magic = {
+        ".png": (b"\x89PNG\r\n\x1a\n",),
+        ".jpg": (b"\xff\xd8\xff",),
+        ".jpeg": (b"\xff\xd8\xff",),
+        ".gif": (b"GIF87a", b"GIF89a"),
+        ".ico": (b"\x00\x00\x01\x00",),
+    }
+    return head.startswith(magic.get(suffix, ()))
+
 
 # Bidirectional overrides, invisible formatters, unassigned/private-use
 # codepoints, line/paragraph separators, variation selectors (GlassWorm) and
@@ -316,6 +332,7 @@ class FileDiff:
     binary: bool = False
     expected_added: int | None = None
     head_start: list[str] = field(default_factory=list)
+    magic: bytes = b""
     added: list[tuple[int, str]] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
 
@@ -466,6 +483,7 @@ def read_diff(repo: Path, base: str, head: str) -> dict[str, FileDiff]:
                 f.removed = _split_git_lines(raw_old.decode("utf-8", errors="replace"))
             continue
         raw_new = show_blob(repo, f.new_oid)
+        f.magic = raw_new[:16] if raw_new else b""
         # The whole blob, not git's 8000 byte window: a zip is read from its end.
         if raw_new is not None and b"\x00" in raw_new:
             f.binary = True
@@ -509,7 +527,9 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
         if f.status == "D":
             yield from check_removed(f)
             continue
-        if hidden := hidden_chars(path):
+        # Any control character too: a name has no line ending to excuse a CR.
+        controls = [f"U+{ord(c):04X}" for c in path if unicodedata.category(c) == "Cc"]
+        if hidden := sorted(set(hidden_chars(path) + controls)):
             yield Finding(
                 BLOCK, "hidden unicode", path, 0, f"in the file name ({', '.join(hidden)})"
             )
@@ -529,7 +549,7 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
         if path.rsplit("/", 1)[-1] in {"sitecustomize.py", "usercustomize.py"}:
             yield Finding(BLOCK, "startup hook", path, 0, "runs in every Python process")
         if f.binary:
-            if Path(path).suffix.lower() in IMAGE_EXTENSIONS:
+            if looks_like_image(Path(path).suffix.lower(), f.magic):
                 yield Finding(REVIEW, "image", path, 0, "binary image: open it and check it")
             else:
                 yield Finding(BLOCK, "binary", path, 0, "binary file that cannot be reviewed")
@@ -848,11 +868,56 @@ def check_lock(
     return findings, changed
 
 
+def manifest_requirements(text: str | None) -> list[str]:
+    if not text:
+        return []
+    requirements = json.loads(text).get("requirements", [])
+    if not isinstance(requirements, list) or not all(isinstance(r, str) for r in requirements):
+        raise ValueError("requirements is not a list of strings")
+    return requirements
+
+
+def check_manifest(
+    old: list[str], new: list[str], path: str = MANIFEST
+) -> tuple[list[Finding], list[Package]]:
+    """Home Assistant installs these from PyPI by name: only plain name==version pins."""
+    findings: list[Finding] = []
+    changed: list[Package] = []
+    old_pins = {canonical(n): v for n, _, v in (r.partition("==") for r in old)}
+    for req in new:
+        if req in old:
+            continue
+        name, _, version = req.partition("==")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name.strip()) or not re.fullmatch(
+            r"[A-Za-z0-9._+!-]+", version.strip()
+        ):
+            findings.append(
+                Finding(BLOCK, "package source", path, 0, f"{req}: not a plain name==version pin")
+            )
+            continue
+        name, version = name.strip(), version.strip()
+        new_pkg = canonical(name) not in old_pins
+        changed.append(Package("PyPI", name, version, f"registry {PYPI_REGISTRY}", (), new_pkg))
+        rule, label = ("new package", req) if new_pkg else ("bumped package", req)
+        findings.append(Finding(REVIEW, rule, path, 0, label))
+    return findings, changed
+
+
 def check_lockfiles(
     repo: Path, base: str, head: str, files: dict[str, FileDiff]
 ) -> tuple[list[Finding], list[Package]]:
     findings: list[Finding] = []
     changed: list[Package] = []
+    if MANIFEST in files and files[MANIFEST].status != "D":
+        try:
+            old_reqs = manifest_requirements(show(repo, base, MANIFEST))
+            new_reqs = manifest_requirements(show(repo, head, MANIFEST))
+        except (ValueError, AttributeError) as err:
+            findings.append(Finding(BLOCK, "unreadable manifest", MANIFEST, 0, str(err)[:160]))
+        else:
+            manifest_findings, manifest_changed = check_manifest(old_reqs, new_reqs)
+            findings += manifest_findings
+            changed += manifest_changed
     for path, parse in (("uv.lock", uv_packages), ("frontend/package-lock.json", npm_packages)):
         if path not in files:
             continue

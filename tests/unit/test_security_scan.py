@@ -531,3 +531,39 @@ def test_osv_paging_that_never_ends_blocks(monkeypatch: pytest.MonkeyPatch) -> N
     )
     pkgs = [scan.Package("PyPI", "aiohttp", "3.13.0", "registry https://pypi.org/simple", ("a",))]
     assert "osv incomplete" in rules(scan.online_findings(pkgs), scan.BLOCK)
+
+
+def test_a_binary_named_like_an_image_blocks(repo: Repo) -> None:
+    repo.write("custom_components/nanit/brand.png", b"PK\x03\x04\x00\x00evil")
+    found = repo.findings()
+    assert "binary" in rules(found, scan.BLOCK)
+    assert "image" not in rules(found)
+
+
+def test_a_file_name_ending_in_a_bare_cr_blocks(repo: Repo) -> None:
+    repo.write("custom_components/nanit/sensor.py\r", "VALUE = 1\n")
+    assert "hidden unicode" in rules(repo.findings(), scan.BLOCK)
+
+
+MANIFEST = '{{"domain": "nanit", "requirements": [{reqs}]}}\n'
+
+
+@pytest.mark.parametrize(
+    "req",
+    [
+        "aionanit @ git+https://github.com/someone/aionanit",
+        "aionanit==1.0 --index-url https://evil.example",
+        "https://evil.example/aionanit.whl",
+    ],
+)
+def test_a_manifest_requirement_from_outside_pypi_blocks(repo: Repo, req: str) -> None:
+    repo.write("custom_components/nanit/manifest.json", MANIFEST.format(reqs='"aionanit==0.0.0"'))
+    repo.commit("manifest")
+    repo.write("custom_components/nanit/manifest.json", MANIFEST.format(reqs=json.dumps(req)))
+    assert "package source" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_a_new_manifest_pin_is_listed_and_looked_up() -> None:
+    findings, changed = scan.check_manifest(["aionanit==0.0.0"], ["aionanit==0.0.0", "pyx==1.2"])
+    assert rules(findings, scan.REVIEW) == {"new package"}
+    assert [(p.name, p.version, p.new) for p in changed] == [("pyx", "1.2", True)]

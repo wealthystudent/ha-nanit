@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -180,3 +181,51 @@ async def test_show_contents_stops_when_the_tag_moved_on_origin(
     out = capsys.readouterr().out
     assert "not the one on origin" in out
     assert not any(call[:2] == ("git", "log") for call in fake.git_calls)
+
+
+async def test_a_moved_tag_is_never_approved(gh: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = gh("v1.2.0-beta.3", ["pypi"])
+    fake.remote_oid = "b" * 40
+    await cli._approve_gates(cli.State(repo="o/r"), "v1.2.0-beta.3")
+    monkeypatch.setattr(cli.Prompt, "ask", staticmethod(lambda *a, **k: "1"))
+    await cli.action_approve(cli.State(repo="o/r"))
+    assert fake.approved == []
+
+
+async def test_show_contents_counts_from_the_previous_stable_ancestor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
+            cwd=tmp_path,
+            check=True,
+            capture_output=True,
+        )
+
+    git("init", "-q", "-b", "main")
+    for subject, tag in (
+        ("one", "v1.13.0"),
+        ("two", "v1.14.0-beta.3"),
+        ("three", "v1.14.0-beta.4"),
+        ("four", "v1.14.1"),
+    ):
+        git(
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            subject,
+        )
+        git("tag", tag)
+    git("remote", "add", "origin", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    assert await cli._show_contents("v1.14.0-beta.4")
+    out = capsys.readouterr().out
+    assert "since v1.13.0" in out
+    assert "three" in out and "two" in out
+    assert "four" not in out

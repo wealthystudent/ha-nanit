@@ -722,8 +722,11 @@ async def _pending(state: State, run_id: int) -> list[dict[str, Any]]:
 COMMIT_PREVIEW_LIMIT = 30
 
 
-async def _show_contents(tag: str) -> None:
-    """What a release ships: its commits since the stable before it."""
+async def _show_contents(tag: str) -> bool:
+    """What a release ships: its commits since the stable before it.
+
+    False when it cannot show them for the tag on origin: nothing is approved then.
+    """
     ref = f"refs/tags/{tag}"
     has_tag, local = await sh_result("git", "rev-parse", "--verify", "--quiet", ref)
     if not has_tag:
@@ -734,7 +737,7 @@ async def _show_contents(tag: str) -> None:
             console.print(
                 f"  [red]✗ Could not fetch tag {tag} from origin; cannot list commits.[/]"
             )
-            return
+            return False
     # The run builds what the tag points at on origin now, so list that or nothing.
     ok_remote, remote = await sh_result("git", "ls-remote", "origin", ref)
     remote_oid = next(
@@ -742,30 +745,34 @@ async def _show_contents(tag: str) -> None:
     )
     if not ok_remote or not remote_oid:
         console.print(f"  [red]✗ Could not read tag {tag} on origin; cannot list commits.[/]")
-        return
+        return False
     if remote_oid != local:
         console.print(
             f"  [red]✗ Tag {tag} here is not the one on origin, which the run builds. "
             f"Check why it moved before approving.[/]"
         )
-        return
+        return False
+    # The newest stable among the tag's ancestors, as release_notes.py finds it.
     ok_prev, previous = await sh_result(
-        "git", "describe", "--tags", "--abbrev=0", "--match", "v*[0-9]", f"{tag}^"
+        "git",
+        "describe",
+        "--tags",
+        "--abbrev=0",
+        "--match",
+        "v[0-9]*.[0-9]*.[0-9]*",
+        "--exclude",
+        "*-*",
+        f"{local}^",
     )
     if not ok_prev or not STABLE_RE.match(previous):
-        ok_tags, tags_out = await sh_result("git", "tag", "--list", "v*", "--sort=-v:refname")
-        if not ok_tags:
-            console.print(f"  [red]✗ Could not read local tags to diff {tag}.[/]")
-            return
-        stables = [t for t in tags_out.splitlines() if STABLE_RE.match(t)]
-        previous = next((t for t in stables if t != tag), "")
-    span = f"{previous}..{tag}" if previous else tag
+        previous = ""
+    span = f"{previous}..{local}" if previous else local
     ok_log, log = await sh_result(
         "git", "log", "--oneline", "--no-decorate", "-n", str(COMMIT_PREVIEW_LIMIT + 1), span
     )
     if not ok_log:
         console.print(f"  [red]✗ Could not list commits for {span}.[/]")
-        return
+        return False
     lines = log.splitlines()
     truncated = len(lines) > COMMIT_PREVIEW_LIMIT
     shown = lines[:COMMIT_PREVIEW_LIMIT]
@@ -774,6 +781,7 @@ async def _show_contents(tag: str) -> None:
         console.print(f"    [dim]{line}[/]")
     if truncated:
         console.print(f"    [dim]… truncated to {COMMIT_PREVIEW_LIMIT} commits[/]")
+    return True
 
 
 async def _approve(
@@ -810,7 +818,9 @@ async def _approve_gates(state: State, tag: str) -> None:
     """
     title = RELEASE_RUN_NAME.format(tag=tag)
     wanted = {PUBLISH_ENVIRONMENT} | ({STABLE_ENVIRONMENT} if STABLE_RE.match(tag) else set())
-    await _show_contents(tag)
+    if not await _show_contents(tag):
+        console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
+        return
     while wanted:
         found: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
         with console.status(f"  [bold]Waiting for the {' and '.join(sorted(wanted))} gate..."):
@@ -863,7 +873,9 @@ async def action_approve(state: State) -> None:
     )
     run, gates = waiting[int(choice) - 1]
     tag = run["displayTitle"].removeprefix("Release ").strip()
-    await _show_contents(tag)
+    if not await _show_contents(tag):
+        console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
+        return
     if await _approve(state, run, tag, gates) and STABLE_RE.match(tag):
         names = {g["environment"]["name"] for g in gates}
         if PUBLISH_ENVIRONMENT not in names:

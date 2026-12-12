@@ -219,7 +219,7 @@ jobs:
       - name: zizmor
         env:
           GH_TOKEN: ${{ github.token }}
-        run: uvx zizmor@1.30.1 --format=github .github/workflows
+        run: uv run --locked --only-group workflow-lint zizmor --format=github .github/workflows
 
   hassfest:
     name: Hassfest
@@ -258,6 +258,69 @@ jobs:
           # brands passes: the committed brand/ assets satisfy it.
           ignore: topics
 
+  dep-audit:
+    name: Dependency Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out base branch auditor
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+          sparse-checkout: tools
+          sparse-checkout-cone-mode: false
+
+      - name: Check out PR as data
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Audit PR dependency and pin changes
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          auditor=base/tools/dep_audit.py
+          if [ ! -f "$auditor" ]; then
+            auditor=pr/tools/dep_audit.py
+          fi
+          python3 -I "$auditor" --repo pr --diff "$BASE_SHA" --head "$HEAD_SHA" --online
+
+      - name: Check out main auditor
+        if: github.event_name != 'pull_request'
+        # No ref: on release gates (including retries of pre-audit tags such as
+        # v1.15.0-beta.20) always run main's auditor and waivers against the
+        # target tree as data.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: base
+          persist-credentials: false
+          sparse-checkout: |
+            tools
+            .github/dep-audit-waivers.toml
+          sparse-checkout-cone-mode: false
+
+      - name: Check out target ref
+        if: github.event_name != 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: target
+          persist-credentials: false
+
+      - name: Audit full lockfiles and pins
+        if: github.event_name != 'pull_request'
+        run: python3 -I base/tools/dep_audit.py --repo target --waivers base/.github/dep-audit-waivers.toml --online
+
   ci-ok:
     # The single required status check. Adding or renaming a job above only
     # means listing it here, not editing the branch ruleset.
@@ -271,6 +334,7 @@ jobs:
       - protobuf-drift
       - frontend-drift
       - workflow-lint
+      - dep-audit
       - hassfest
     runs-on: ubuntu-latest
     timeout-minutes: 10

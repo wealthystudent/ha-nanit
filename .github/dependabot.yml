@@ -3,7 +3,11 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
+    # Soak new releases for 10 days before proposing a bump. Security updates
+    # bypass this window so urgent fixes still surface immediately.
+    cooldown:
+      default-days: 10
     # Conventional PR titles: they become the squash commit on main.
     commit-message:
       prefix: chore
@@ -15,11 +19,17 @@ updates:
   - package-ecosystem: uv
     directory: /
     schedule:
-      interval: monthly
+      interval: weekly
+    cooldown:
+      default-days: 10
     commit-message:
       prefix: chore
       include: scope
     groups:
+      # Separate linters/typecheckers so a new ruff or mypy rule does not block
+      # unrelated Python library updates.
+      python-tools:
+        patterns: ["ruff", "mypy", "pre-commit", "zizmor"]
       python:
         patterns: ["*"]
 
@@ -28,8 +38,20 @@ updates:
   - package-ecosystem: npm
     directory: /frontend
     schedule:
-      interval: monthly
+      interval: weekly
+    cooldown:
+      default-days: 10
     open-pull-requests-limit: 0
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: docker-compose
+    directory: /dev
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 10
     commit-message:
       prefix: chore
       include: scope

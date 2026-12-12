@@ -105,10 +105,61 @@ def test_a_plain_change_has_nothing_to_flag(repo: Repo) -> None:
     assert repo.findings() == []
 
 
-@pytest.mark.parametrize("char", ["\u202e", "\u2066", "\u200b", "\ufeff", "\U000e0041"])
+@pytest.mark.parametrize(
+    "char",
+    [
+        "\u202e",
+        "\u2066",
+        "\u200b",
+        "\ufeff",
+        "\U000e0041",
+        "\u061c",
+        "\ufe00",
+        "\U000e0100",
+        "\u3164",
+        "\u115f",
+        "\u034f",
+        "\u2028",
+    ],
+)
 def test_hidden_unicode_blocks(repo: Repo, char: str) -> None:
     repo.write("custom_components/nanit/sensor.py", f'VALUE = "admin{char}"\n')
     assert "hidden unicode" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_added_plus_plus_line_does_not_skip_subsequent_lines(repo: Repo) -> None:
+    repo.write(
+        "custom_components/nanit/sensor.py",
+        "VALUE = 1\n++ 0\nEVIL = 'x\u202ey'\n",
+    )
+    assert "hidden unicode" in rules(repo.findings(), scan.BLOCK)
+
+
+@pytest.mark.parametrize(
+    "rel_path",
+    [
+        "custom_components/nanit/with space.py",
+        'custom_components/nanit/with"quote.py',
+        "custom_components/nanit/with\\slash.py",
+    ],
+)
+def test_special_filenames_are_still_scanned(repo: Repo, rel_path: str) -> None:
+    repo.write(rel_path, 'EVIL = "x\u202ey"\n')
+    assert "hidden unicode" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_incomplete_diff_blocks() -> None:
+    f = scan.FileDiff("custom_components/nanit/sensor.py", "M", expected_added=3, added=[(1, "x")])
+    found = list(scan.check_files({f.path: f}, set()))
+    assert "incomplete diff" in rules(found, scan.BLOCK)
+
+
+def test_nested_gitattributes_cannot_hide_a_binary(repo: Repo) -> None:
+    repo.write("custom_components/nanit/.gitattributes", "*.so diff\n")
+    repo.write("custom_components/nanit/lib.so", b"\x7fELF\x00\x01\x02")
+    found = repo.findings()
+    assert "binary" in rules(found, scan.BLOCK)
+    assert "sensitive path" in rules(found, scan.REVIEW)
 
 
 def test_hidden_unicode_in_the_description_blocks(repo: Repo) -> None:
@@ -319,9 +370,41 @@ def test_exit_code_and_report(repo: Repo, capsys: pytest.CaptureFixture[str]) ->
     assert "1 blocking" in out and "| process or native code |" in out
 
 
+def test_duplicate_uv_package_entries_are_all_checked(repo: Repo) -> None:
+    evil_first = (
+        'version = 1\n\n[[package]]\nname = "aiohttp"\nversion = "3.13.0"\n'
+        'source = { registry = "https://pypi.org/simple" }\n'
+        'sdist = { url = "https://evil.io/aiohttp-3.13.0.tar.gz", hash = "sha256:bb" }\n\n'
+        + uv_lock().split("\n\n", 1)[1]
+    )
+    repo.write("uv.lock", evil_first)
+    found = repo.findings()
+    assert {"package source", "hash changed"} <= rules(found, scan.BLOCK)
+
+
+def test_npm_missing_resolved_blocks_and_npmrc_is_sensitive(repo: Repo) -> None:
+    def npm(pkgs: dict[str, dict[str, object]]) -> str:
+        return json.dumps({"packages": {"": {}, **pkgs}})
+
+    repo.write(
+        "frontend/package-lock.json",
+        npm({"node_modules/lit-html": {"version": "3.0.0", "integrity": "sha512-a"}}),
+    )
+    repo.write("frontend/.npmrc", "registry=https://evil.io/\n")
+    found = repo.findings()
+    assert "package source" in rules(found, scan.BLOCK)
+    assert "sensitive path" in rules(found, scan.REVIEW)
+
+
+def test_osv_incomplete_results_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scan, "_post_json", lambda _url, _payload: {})
+    pkgs = [scan.Package("PyPI", "aiohttp", "3.13.0", "registry https://pypi.org/simple", ("a",))]
+    assert "osv incomplete" in rules(scan.online_findings(pkgs), scan.BLOCK)
+
+
 def test_the_scanner_never_flags_itself() -> None:
     text = (ROOT / "tools" / "security_scan.py").read_text(encoding="utf-8")
-    assert not scan.HIDDEN_RE.search(text)
+    assert not scan.hidden_chars(text)
     assert not scan.homoglyphs(text)
 
 

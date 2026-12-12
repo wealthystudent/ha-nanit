@@ -73,8 +73,10 @@ jobs:
       contents: read
     steps:
       # The scanner comes from the base branch and reads the PR as data: no
-      # code from the PR is imported, built or run, so a PR cannot change the
-      # scan that judges it.
+      # code from the PR is imported, built or run. Because this workflow file
+      # still comes from the PR under pull_request, preventing a PR from
+      # altering the job itself relies on code owner review of .github/ and
+      # Security Scan being a required check in main's ruleset.
       - name: Check out the base branch's scanner
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

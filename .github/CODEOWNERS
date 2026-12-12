@@ -15,8 +15,9 @@
 /uv.lock                                @wealthystudent
 /.python-version                        @wealthystudent
 /.pre-commit-config.yaml                @wealthystudent
-/.gitattributes                         @wealthystudent
+**/.gitattributes                       @wealthystudent
 /.gitmodules                            @wealthystudent
+**/.npmrc                               @wealthystudent
 /packages/aionanit/pyproject.toml       @wealthystudent
 /frontend/package.json                  @wealthystudent
 /frontend/package-lock.json             @wealthystudent

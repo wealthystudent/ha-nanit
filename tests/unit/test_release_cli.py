@@ -37,6 +37,11 @@ class Gh:
         self.gates = list(gates)
         self.approved: list[list[str]] = []
         self.reviewers: dict[str, int] = {"release-stable": 1, "pypi": 1}
+        self.git_calls: list[tuple[str, ...]] = []
+        self.has_tag = True
+        self.fetch_ok = True
+        self.log_ok = True
+        self.log_output = "abc1234 feat: something"
 
     async def sh(self, *args: str) -> str:
         if args[:3] == ("gh", "run", "list"):
@@ -55,6 +60,22 @@ class Gh:
         self.gates = [g for g in self.gates if g not in ids]
         return True
 
+    async def sh_result(self, *args: str) -> tuple[bool, str]:
+        self.git_calls.append(args)
+        if args[:2] == ("git", "rev-parse"):
+            return self.has_tag, ""
+        if args[:2] == ("git", "fetch"):
+            if self.fetch_ok:
+                self.has_tag = True
+            return self.fetch_ok, ""
+        if args[:2] == ("git", "describe"):
+            return True, "v1.1.0"
+        if args[:2] == ("git", "tag"):
+            return True, "v1.1.0"
+        if args[:2] == ("git", "log"):
+            return self.log_ok, self.log_output
+        return False, ""
+
 
 @pytest.fixture
 def gh(monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -62,6 +83,7 @@ def gh(monkeypatch: pytest.MonkeyPatch) -> Any:
         fake = Gh(tag, gates)
         monkeypatch.setattr(cli, "sh", fake.sh)
         monkeypatch.setattr(cli, "sh_ok", fake.sh_ok)
+        monkeypatch.setattr(cli, "sh_result", fake.sh_result)
         monkeypatch.setattr(cli.Confirm, "ask", staticmethod(lambda *a, **k: answer))
         monkeypatch.setattr(cli.asyncio, "sleep", _no_sleep)
         return fake
@@ -117,3 +139,28 @@ def test_release_yaml_fails_closed_without_a_pypi_reviewer() -> None:
     workflow = (ROOT / ".github" / "workflows" / "release.yaml").read_text()
     assert 'environments/pypi"' in workflow
     assert "The pypi environment needs a required reviewer" in workflow
+
+
+async def test_show_contents_fetches_missing_tag_and_reports_truncation(
+    gh: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = gh("v1.2.0-beta.4", [])
+    fake.has_tag = False
+    fake.log_output = "\n".join(f"{i:07x} commit {i}" for i in range(31))
+    await cli._show_contents("v1.2.0-beta.4")
+    assert ("git", "fetch", "origin", "tag", "v1.2.0-beta.4", "--quiet") in fake.git_calls
+    out = capsys.readouterr().out
+    assert "truncated to 30 commits" in out
+    assert "(nothing new)" not in out
+
+
+async def test_show_contents_reports_git_failure_instead_of_nothing_new(
+    gh: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = gh("v1.2.0-beta.4", [])
+    fake.has_tag = False
+    fake.fetch_ok = False
+    await cli._show_contents("v1.2.0-beta.4")
+    out = capsys.readouterr().out
+    assert "Could not fetch tag v1.2.0-beta.4" in out
+    assert "(nothing new)" not in out

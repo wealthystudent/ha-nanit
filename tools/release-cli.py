@@ -160,6 +160,17 @@ async def sh_ok(*args: str) -> bool:
     return proc.returncode == 0
 
 
+async def sh_result(*args: str) -> tuple[bool, str]:
+    """Run a command, returning (succeeded, stripped stdout)."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await proc.communicate()
+    return proc.returncode == 0, stdout.decode().strip()
+
+
 # ─── State fetching ──────────────────────────────────────────────────
 
 
@@ -708,21 +719,44 @@ async def _pending(state: State, run_id: int) -> list[dict[str, Any]]:
     )
 
 
+COMMIT_PREVIEW_LIMIT = 30
+
+
 async def _show_contents(tag: str) -> None:
     """What a release ships: its commits since the stable before it."""
-    previous = await sh("git", "describe", "--tags", "--abbrev=0", "--match", "v*[0-9]", f"{tag}^")
-    if not STABLE_RE.match(previous):
-        stables = [
-            t
-            for t in (await sh("git", "tag", "--list", "v*", "--sort=-v:refname")).splitlines()
-            if STABLE_RE.match(t)
-        ]
+    has_tag, _ = await sh_result("git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}")
+    if not has_tag:
+        fetched, _ = await sh_result("git", "fetch", "origin", "tag", tag, "--quiet")
+        if not fetched:
+            console.print(
+                f"  [red]✗ Could not fetch tag {tag} from origin; cannot list commits.[/]"
+            )
+            return
+    ok_prev, previous = await sh_result(
+        "git", "describe", "--tags", "--abbrev=0", "--match", "v*[0-9]", f"{tag}^"
+    )
+    if not ok_prev or not STABLE_RE.match(previous):
+        ok_tags, tags_out = await sh_result("git", "tag", "--list", "v*", "--sort=-v:refname")
+        if not ok_tags:
+            console.print(f"  [red]✗ Could not read local tags to diff {tag}.[/]")
+            return
+        stables = [t for t in tags_out.splitlines() if STABLE_RE.match(t)]
         previous = next((t for t in stables if t != tag), "")
     span = f"{previous}..{tag}" if previous else tag
-    log = await sh("git", "log", "--oneline", "--no-decorate", "-n", "30", span)
+    ok_log, log = await sh_result(
+        "git", "log", "--oneline", "--no-decorate", "-n", str(COMMIT_PREVIEW_LIMIT + 1), span
+    )
+    if not ok_log:
+        console.print(f"  [red]✗ Could not list commits for {span}.[/]")
+        return
+    lines = log.splitlines()
+    truncated = len(lines) > COMMIT_PREVIEW_LIMIT
+    shown = lines[:COMMIT_PREVIEW_LIMIT]
     console.print(f"  [bold]{tag}[/] contains, since {previous or 'the start'}:")
-    for line in log.splitlines() or ["(nothing new)"]:
+    for line in shown or ["(nothing new)"]:
         console.print(f"    [dim]{line}[/]")
+    if truncated:
+        console.print(f"    [dim]… truncated to {COMMIT_PREVIEW_LIMIT} commits[/]")
 
 
 async def _approve(

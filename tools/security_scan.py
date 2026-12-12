@@ -71,8 +71,9 @@ SENSITIVE = [
     "uv.lock",
     ".python-version",
     ".pre-commit-config.yaml",
-    ".gitattributes",
+    "*.gitattributes",
     ".gitmodules",
+    "*.npmrc",
     "packages/aionanit/pyproject.toml",
     "frontend/package.json",
     "frontend/package-lock.json",
@@ -101,11 +102,27 @@ GENERATED = [
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
 
-# Bidirectional overrides and invisible characters: they make code read
-# differently from how it runs (Trojan Source, CVE-2021-42574).
-HIDDEN_RE = re.compile(
-    "[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]"
-)
+# Bidirectional overrides, invisible formatters, unassigned/private-use
+# codepoints, line/paragraph separators, variation selectors (GlassWorm) and
+# invisible fillers: they make code read differently from how it runs.
+HIDDEN_CATEGORIES = frozenset({"Cf", "Co", "Cn", "Zl", "Zp"})
+HIDDEN_CODEPOINTS = frozenset({0x034F, 0x115F, 0x1160, 0x180E, 0x3164, 0xFFA0})
+
+
+def hidden_chars(text: str) -> list[str]:
+    """Return sorted U+XXXX codes for any invisible or deceptive characters."""
+    found: set[str] = set()
+    for c in text:
+        cp = ord(c)
+        if (
+            unicodedata.category(c) in HIDDEN_CATEGORIES
+            or 0xFE00 <= cp <= 0xFE0F
+            or 0xE0100 <= cp <= 0xE01EF
+            or cp in HIDDEN_CODEPOINTS
+        ):
+            found.add(f"U+{cp:04X}")
+    return sorted(found)
+
 
 PY_RULES: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -249,7 +266,10 @@ class FileDiff:
     status: str
     old_mode: str = ""
     new_mode: str = ""
+    old_oid: str = ""
+    new_oid: str = ""
     binary: bool = False
+    expected_added: int | None = None
     added: list[tuple[int, str]] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
 
@@ -290,6 +310,27 @@ def show(repo: Path, rev: str, path: str) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def show_blob(repo: Path, oid: str) -> bytes | None:
+    if not oid or set(oid) == {"0"}:
+        return None
+    result = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "blob", oid],
+        capture_output=True,
+        check=False,
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def _split_git_lines(text: str) -> list[str]:
+    """Split on LF only so U+2028/U+2029 stay visible to hidden_chars()."""
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def matches(path: str, patterns: Iterable[str]) -> bool:
     return any(fnmatch.fnmatchcase(path, p) for p in patterns)
 
@@ -298,7 +339,7 @@ def matches(path: str, patterns: Iterable[str]) -> bool:
 
 
 def parse_raw(raw: str) -> dict[str, FileDiff]:
-    """Parse `git diff --raw -z` into file entries with their modes."""
+    """Parse `git diff --raw --full-index -z` into file entries with modes and OIDs."""
     files: dict[str, FileDiff] = {}
     parts = raw.split("\0")
     i = 0
@@ -311,7 +352,14 @@ def parse_raw(raw: str) -> dict[str, FileDiff]:
         else:
             path = parts[i + 1]
             i += 2
-        files[path] = FileDiff(path, status[0], old_mode=meta[0], new_mode=meta[1])
+        files[path] = FileDiff(
+            path,
+            status[0],
+            old_mode=meta[0],
+            new_mode=meta[1],
+            old_oid=meta[2],
+            new_oid=meta[3],
+        )
     return files
 
 
@@ -326,41 +374,78 @@ def parse_numstat(numstat: str, files: dict[str, FileDiff]) -> None:
         else:  # rename: old and new path follow
             path = parts[i + 2]
             i += 3
-        if added == "-" and path in files:
+        if path not in files:
+            continue
+        if added == "-":
             files[path].binary = True
+        else:
+            files[path].expected_added = int(added)
 
 
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
-def parse_patch(patch: str, files: dict[str, FileDiff]) -> None:
-    current: FileDiff | None = None
+def parse_file_patch(patch: str, f: FileDiff) -> None:
+    """Parse a single-file unified diff using hunk line counts."""
     line_no = 0
+    rem_left = 0
+    add_left = 0
     for line in patch.split("\n"):
-        if line.startswith("diff --git "):
-            current = None
-        elif line.startswith("+++ "):
-            target = line[4:]
-            path = target[2:] if target.startswith("b/") else None
-            current = files.get(path) if path else None
-        elif line.startswith("--- "):
-            continue
+        if rem_left > 0 or add_left > 0:
+            if line.startswith("+") and add_left > 0:
+                f.added.append((line_no, line[1:]))
+                line_no += 1
+                add_left -= 1
+            elif line.startswith("-") and rem_left > 0:
+                f.removed.append(line[1:])
+                rem_left -= 1
+            elif line.startswith("\\"):
+                continue
+            elif line.startswith(" ") and rem_left > 0 and add_left > 0:
+                line_no += 1
+                rem_left -= 1
+                add_left -= 1
         elif m := HUNK_RE.match(line):
-            line_no = int(m.group(1))
-        elif current is None:
-            continue
-        elif line.startswith("+"):
-            current.added.append((line_no, line[1:]))
-            line_no += 1
-        elif line.startswith("-"):
-            current.removed.append(line[1:])
+            rem_left = int(m.group(2)) if m.group(2) is not None else 1
+            line_no = int(m.group(3))
+            add_left = int(m.group(4)) if m.group(4) is not None else 1
 
 
 def read_diff(repo: Path, base: str, head: str) -> dict[str, FileDiff]:
     common = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"]
-    files = parse_raw(git(repo, "diff", *common, "--raw", "-z", base, head))
+    files = parse_raw(git(repo, "diff", *common, "--raw", "--full-index", "-z", base, head))
     parse_numstat(git(repo, "diff", *common, "--numstat", "-z", base, head), files)
-    parse_patch(git(repo, "diff", *common, "-U0", base, head), files)
+    for f in files.values():
+        if f.new_mode in {"120000", "160000"}:
+            continue
+        if f.status == "D":
+            raw_old = show_blob(repo, f.old_oid)
+            if raw_old is not None and b"\x00" not in raw_old[:8000]:
+                f.removed = _split_git_lines(raw_old.decode("utf-8", errors="replace"))
+            continue
+        raw_new = show_blob(repo, f.new_oid)
+        if raw_new is not None and b"\x00" in raw_new[:8000]:
+            f.binary = True
+        if f.binary:
+            continue
+        if f.status == "A":
+            if raw_new is not None:
+                lines = _split_git_lines(raw_new.decode("utf-8", errors="replace"))
+                f.added = list(enumerate(lines, 1))
+            continue
+        if f.old_oid == f.new_oid:
+            continue
+        patch = git(
+            repo,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-U0",
+            f.old_oid,
+            f.new_oid,
+        )
+        parse_file_patch(patch, f)
     return files
 
 
@@ -400,6 +485,14 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
             else:
                 yield Finding(BLOCK, "binary", path, 0, "binary file that cannot be reviewed")
             continue
+        if f.expected_added is not None and len(f.added) < f.expected_added:
+            yield Finding(
+                BLOCK,
+                "incomplete diff",
+                path,
+                0,
+                f"parsed {len(f.added)} of {f.expected_added} added lines",
+            )
         yield from check_added(f, base_hosts)
         yield from check_removed(f)
 
@@ -421,8 +514,10 @@ def check_added(f: FileDiff, base_hosts: set[str]) -> Iterator[Finding]:
     in_tests = "tests/" in path or path.rsplit("/", 1)[-1].startswith("test_")
     rules = [(r, p) for r, p in rules_for(path) if not (in_tests and r in NOT_IN_TESTS)]
     for line_no, line in f.added:
-        if path != "custom_components/nanit/frontend/nanit-card.js" and HIDDEN_RE.search(line):
-            chars = ", ".join(sorted({f"U+{ord(c):04X}" for c in HIDDEN_RE.findall(line)}))
+        if path != "custom_components/nanit/frontend/nanit-card.js" and (
+            hidden := hidden_chars(line)
+        ):
+            chars = ", ".join(hidden)
             yield Finding(BLOCK, "hidden unicode", path, line_no, f"invisible or bidi ({chars})")
         if generated:
             continue
@@ -518,9 +613,15 @@ def known_hosts(repo: Path, rev: str) -> set[str]:
 
 def text_findings(text: str, where: str) -> Iterator[Finding]:
     """The PR description: hidden characters and text aimed at AI reviewers."""
-    for n, line in enumerate(text.splitlines(), 1):
-        if HIDDEN_RE.search(line):
-            yield Finding(BLOCK, "hidden unicode", where, n, "invisible or bidi characters")
+    for n, line in enumerate(text.split("\n"), 1):
+        if hidden := hidden_chars(line):
+            yield Finding(
+                BLOCK,
+                "hidden unicode",
+                where,
+                n,
+                f"invisible or bidi ({', '.join(hidden)})",
+            )
         if INJECTION_RE.search(line):
             yield Finding(
                 REVIEW, "text aimed at AI", where, n, "reads like an instruction to a reviewer"
@@ -535,8 +636,12 @@ def text_findings(text: str, where: str) -> Iterator[Finding]:
 def uv_packages(text: str | None) -> dict[str, Package]:
     if not text:
         return {}
+    raw_packages = tomllib.loads(text).get("package", [])
+    counts: dict[str, int] = {}
+    for p in raw_packages:
+        counts[p["name"]] = counts.get(p["name"], 0) + 1
     packages: dict[str, Package] = {}
-    for p in tomllib.loads(text).get("package", []):
+    for p in raw_packages:
         source = p.get("source", {})
         if "registry" in source:
             origin = f"registry {source['registry']}"
@@ -551,7 +656,15 @@ def uv_packages(text: str | None) -> dict[str, Package]:
         foreign = [u for u in urls if u and urllib.parse.urlsplit(u).hostname != PYPI_FILES_HOST]
         if foreign:
             origin = f"url {foreign[0]}"
-        packages[p["name"]] = Package("PyPI", p["name"], p.get("version", ""), origin, hashes)
+        name = p["name"]
+        version = p.get("version", "")
+        key = name if counts[name] == 1 else f"{name}=={version}"
+        if key in packages:
+            suffix = 2
+            while f"{key}#{suffix}" in packages:
+                suffix += 1
+            key = f"{key}#{suffix}"
+        packages[key] = Package("PyPI", name, version, origin, hashes)
     return packages
 
 
@@ -564,8 +677,10 @@ def npm_packages(text: str | None) -> dict[str, Package]:
             continue
         name = p.get("name") or key.rsplit("node_modules/", 1)[-1]
         resolved = p.get("resolved", "")
-        if p.get("link") or not resolved:
+        if p.get("link"):
             origin = "local"
+        elif not resolved:
+            origin = "missing resolved"
         elif resolved.startswith(NPM_REGISTRY):
             origin = f"registry {NPM_REGISTRY}"
         else:
@@ -601,6 +716,11 @@ def check_lock(
 ) -> tuple[list[Finding], list[Package]]:
     findings: list[Finding] = []
     changed: list[Package] = []
+    old_by_name_ver: dict[tuple[str, str, str], set[tuple[str, ...]]] = {}
+    for old_pkg in old.values():
+        old_by_name_ver.setdefault((old_pkg.ecosystem, old_pkg.name, old_pkg.version), set()).add(
+            old_pkg.hashes
+        )
     for key, pkg in sorted(new.items()):
         before = old.get(key)
         label = f"{pkg.name} {pkg.version}"
@@ -616,6 +736,19 @@ def check_lock(
         ):
             findings.append(Finding(REVIEW, "install script", path, 0, f"{label} has one"))
         if before is None:
+            prev_hashes = old_by_name_ver.get((pkg.ecosystem, pkg.name, pkg.version))
+            if prev_hashes is not None:
+                if pkg.hashes not in prev_hashes and pkg.source != "local":
+                    findings.append(
+                        Finding(
+                            BLOCK,
+                            "hash changed",
+                            path,
+                            0,
+                            f"{label}: same version, different artifact",
+                        )
+                    )
+                continue
             changed.append(replace(pkg, new=True))
             near = sorted({p.name for p in old.values() if similar(p.name, pkg.name)})
             note = f" (close to {', '.join(near)}: typosquat?)" if near else ""
@@ -696,8 +829,19 @@ def online_findings(packages: list[Package]) -> list[Finding]:
         results = _post_json("https://api.osv.dev/v1/querybatch", {"queries": queries})
     except (OSError, ValueError, http.client.HTTPException) as err:
         return [Finding(BLOCK, "osv unreachable", "osv.dev", 0, f"could not check: {err}")]
-    assert isinstance(results, dict)
-    for pkg, result in zip(packages, results.get("results", []), strict=False):
+    batch = results.get("results") if isinstance(results, dict) else None
+    if not isinstance(batch, list) or len(batch) != len(packages):
+        got = len(batch) if isinstance(batch, list) else "none"
+        return [
+            Finding(
+                BLOCK,
+                "osv incomplete",
+                "osv.dev",
+                0,
+                f"expected {len(packages)} results, got {got}",
+            )
+        ]
+    for pkg, result in zip(packages, batch, strict=True):
         ids = [v["id"] for v in result.get("vulns", [])]
         malicious = [i for i in ids if i.startswith("MAL-")]
         label = f"{pkg.name} {pkg.version}"

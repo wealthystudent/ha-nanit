@@ -32,10 +32,15 @@ fix:
     uv run ruff check --fix .
     uv run ruff format .
 
-# Upgrade all locked dependencies within their pinned ranges
+# Upgrade all locked dependencies within their pinned ranges (respects uv exclude-newer soak window).
+# For an urgent CVE fix: uv lock --upgrade-package <pkg> --exclude-newer-package <pkg>=false
 upgrade:
     uv lock --upgrade
-    echo "Review the uv.lock diff, then run 'just check'."
+    echo "Review the uv.lock diff, then run 'just audit' and 'just check'."
+
+# Verify locked Python/npm deps, workflow pins and dev Docker image (OSV + PyPI yanks)
+audit *args:
+    python3 -I tools/dep_audit.py --online {{ args }}
 
 # ─── Testing ──────────────────────────────────────────────────────────
 

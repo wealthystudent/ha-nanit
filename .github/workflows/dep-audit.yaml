@@ -1,0 +1,92 @@
+name: Daily Dependency Security Audit
+
+# Daily passive audit on main: catches newly disclosed CVEs, OpenSSF MAL-*
+# malware reports and yanked PyPI releases in already-locked dependencies,
+# maintaining one bot-owned GitHub Issue when action is needed.
+# PR and release gating runs in ci.yaml (part of required CI OK).
+
+on:
+  schedule:
+    # Daily at 06:17 UTC (off-peak minute).
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+# Shared concurrency group so scheduled and manual runs never race on issue sync.
+concurrency:
+  group: dep-audit-daily
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  daily-audit:
+    name: Daily Dependency Security Audit
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run full dependency audit
+        id: audit
+        run: |
+          set +e
+          python3 -I tools/dep_audit.py --online --markdown-out dep-audit-report.md
+          code=$?
+          set -e
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync security alert issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDIT_EXIT: ${{ steps.audit.outputs.exit_code }}
+          ISSUE_TITLE: "chore(security): dependency security audit findings"
+          ISSUE_MARKER: "<!-- ha-nanit-dep-audit-alert -->"
+          RUN_URL: "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+        run: |
+          # Match only a bot-owned alert issue carrying our hidden marker.
+          existing=$(gh issue list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --state open \
+            --author "app/github-actions" \
+            --limit 50 \
+            --json number,body \
+            --jq "[.[] | select(.body | contains(\"${ISSUE_MARKER}\"))][0].number // empty")
+
+          if [ "${AUDIT_EXIT}" = "0" ]; then
+            if [ -n "${existing}" ]; then
+              gh issue close "${existing}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --comment "Resolved: the daily dependency security audit completed cleanly (${RUN_URL})."
+            fi
+            exit 0
+          fi
+
+          # Exit code 2 (incomplete online coverage) or missing report (scanner crash):
+          # fail the workflow without closing any existing alert issue.
+          if [ "${AUDIT_EXIT}" != "1" ] || [ ! -s dep-audit-report.md ]; then
+            echo "::error::Dependency audit did not complete cleanly (exit=${AUDIT_EXIT}); leaving existing alert issue untouched."
+            exit "${AUDIT_EXIT:-1}"
+          fi
+
+          {
+            echo "${ISSUE_MARKER}"
+            cat dep-audit-report.md
+            echo ""
+            echo "Run: ${RUN_URL}"
+          } > issue-body.md
+
+          if [ -n "${existing}" ]; then
+            gh issue edit "${existing}" --repo "${GITHUB_REPOSITORY}" --body-file issue-body.md
+          else
+            gh issue create \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "${ISSUE_TITLE}" \
+              --body-file issue-body.md
+          fi
+          exit 1

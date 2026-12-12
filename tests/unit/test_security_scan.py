@@ -559,11 +559,58 @@ MANIFEST = '{{"domain": "nanit", "requirements": [{reqs}]}}\n'
 def test_a_manifest_requirement_from_outside_pypi_blocks(repo: Repo, req: str) -> None:
     repo.write("custom_components/nanit/manifest.json", MANIFEST.format(reqs='"aionanit==0.0.0"'))
     repo.commit("manifest")
+    repo.git("branch", "-f", "main")
     repo.write("custom_components/nanit/manifest.json", MANIFEST.format(reqs=json.dumps(req)))
     assert "package source" in rules(repo.findings(), scan.BLOCK)
 
 
-def test_a_new_manifest_pin_is_listed_and_looked_up() -> None:
-    findings, changed = scan.check_manifest(["aionanit==0.0.0"], ["aionanit==0.0.0", "pyx==1.2"])
-    assert rules(findings, scan.REVIEW) == {"new package"}
+def test_a_new_manifest_requirement_is_listed_and_a_pin_looked_up() -> None:
+    findings, changed = scan.check_manifest(
+        ["aionanit==0.0.0"], ["aionanit==0.0.0", "pyx==1.2", "pyz>=2,<3"]
+    )
+    assert [f.message for f in findings if f.severity == scan.REVIEW] == ["pyx==1.2", "pyz>=2,<3"]
+    assert rules(findings, scan.BLOCK) == set()
     assert [(p.name, p.version, p.new) for p in changed] == [("pyx", "1.2", True)]
+
+
+def test_a_shrinkwrap_blocks(repo: Repo) -> None:
+    repo.write("frontend/npm-shrinkwrap.json", "{}\n")
+    assert "shrinkwrap" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_text_that_is_not_utf8_is_treated_as_binary(repo: Repo) -> None:
+    repo.write("custom_components/nanit/data.txt", "caf\u00e9 \u00ff\n".encode("latin-1"))
+    assert "binary" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_a_package_moved_to_another_slot_keeps_its_hash() -> None:
+    def pkg(version: str, digest: str) -> object:
+        return scan.Package("npm", "foo", version, f"registry {scan.NPM_REGISTRY}", (digest,))
+
+    old = {
+        "node_modules/foo": pkg("1.0.0", "a"),
+        "node_modules/b/node_modules/foo": pkg("2.0.0", "b"),
+    }
+    new = {
+        "node_modules/foo": pkg("1.0.0", "a"),
+        "node_modules/b/node_modules/foo": pkg("1.0.0", "x"),
+    }
+    findings, _ = scan.check_lock("frontend/package-lock.json", old, new)
+    assert "hash changed" in rules(findings, scan.BLOCK)
+
+
+def test_a_new_local_uv_source_blocks(repo: Repo) -> None:
+    repo.write("uv.lock", uv_lock().replace('virtual = "."', 'editable = "vendor/evil"'))
+    assert "package source" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_annotations_and_report_cannot_start_a_workflow_command(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    f = scan.Finding(scan.BLOCK, "package source", "a,b:c\n::x", 0, "x\r\n::add-mask::y")
+    scan.annotate([f])
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert "file=a%2Cb%3Ac?%3A%3Ax," in out
+    text = scan.report([f], base="b", head="h")
+    assert not any(line.startswith("::") for line in text.splitlines())

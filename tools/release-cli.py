@@ -29,6 +29,7 @@ import verify
 try:
     from rich import box
     from rich.console import Console
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.prompt import Confirm, Prompt
     from rich.table import Table
@@ -778,7 +779,7 @@ async def _show_contents(tag: str) -> bool:
     shown = lines[:COMMIT_PREVIEW_LIMIT]
     console.print(f"  [bold]{tag}[/] contains, since {previous or 'the start'}:")
     for line in shown or ["(nothing new)"]:
-        console.print(f"    [dim]{line}[/]")
+        console.print(f"    [dim]{escape(line)}[/]")
     if truncated:
         console.print(f"    [dim]… truncated to {COMMIT_PREVIEW_LIMIT} commits[/]")
     return True
@@ -810,17 +811,18 @@ async def _approve(
     return False
 
 
-async def _approve_gates(state: State, tag: str) -> None:
+async def _approve_gates(state: State, tag: str, wanted: set[str] | None = None) -> None:
     """Approve each gate of the run just dispatched for tag, as it opens.
 
     A stable waits at release-stable before its CI gate, then every release at
     pypi after the build, so the second gate opens minutes after the first.
     """
     title = RELEASE_RUN_NAME.format(tag=tag)
-    wanted = {PUBLISH_ENVIRONMENT} | ({STABLE_ENVIRONMENT} if STABLE_RE.match(tag) else set())
-    if not await _show_contents(tag):
-        console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
-        return
+    if wanted is None:
+        wanted = {PUBLISH_ENVIRONMENT} | ({STABLE_ENVIRONMENT} if STABLE_RE.match(tag) else set())
+        if not await _show_contents(tag):
+            console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
+            return
     while wanted:
         found: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
         with console.status(f"  [bold]Waiting for the {' and '.join(sorted(wanted))} gate..."):
@@ -879,7 +881,7 @@ async def action_approve(state: State) -> None:
     if await _approve(state, run, tag, gates) and STABLE_RE.match(tag):
         names = {g["environment"]["name"] for g in gates}
         if PUBLISH_ENVIRONMENT not in names:
-            await _approve_gates(state, tag)
+            await _approve_gates(state, tag, {PUBLISH_ENVIRONMENT})
 
 
 async def action_view_releases(state: State) -> None:

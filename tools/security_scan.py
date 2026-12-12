@@ -487,6 +487,12 @@ def read_diff(repo: Path, base: str, head: str) -> dict[str, FileDiff]:
         # The whole blob, not git's 8000 byte window: a zip is read from its end.
         if raw_new is not None and b"\x00" in raw_new:
             f.binary = True
+        # Text here is UTF-8. Anything else would be read with replacement
+        # characters, so it is treated as the binary it may be.
+        try:
+            raw_new.decode("utf-8") if raw_new is not None else None
+        except UnicodeDecodeError:
+            f.binary = True
         if f.binary:
             continue
         lines = _split_git_lines(raw_new.decode("utf-8", errors="replace")) if raw_new else []
@@ -544,6 +550,10 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
             yield Finding(BLOCK, "submodule", path, 0, "code from another repository")
         if f.new_mode == "100755" and f.old_mode != "100755":
             yield Finding(REVIEW, "executable", path, 0, "file made executable")
+        if path.rsplit("/", 1)[-1] == "npm-shrinkwrap.json":
+            yield Finding(
+                BLOCK, "shrinkwrap", path, 0, "npm prefers it over package-lock.json, unscanned"
+            )
         if path.endswith(".pth"):
             yield Finding(BLOCK, "pth file", path, 0, ".pth files run code at interpreter start")
         if path.rsplit("/", 1)[-1] in {"sitecustomize.py", "usercustomize.py"}:
@@ -739,7 +749,7 @@ def uv_packages(text: str | None) -> dict[str, Package]:
         if "registry" in source:
             origin = f"registry {source['registry']}"
         elif "editable" in source or "virtual" in source or "directory" in source:
-            origin = "local"
+            origin = f"local {json.dumps(source, sort_keys=True)}"
         else:
             origin = json.dumps(source, sort_keys=True)
         artifacts = [p["sdist"]] if "sdist" in p else []
@@ -816,10 +826,16 @@ def check_lock(
     old_by_name_ver: dict[tuple[str, str, str], set[tuple[str, ...]]] = {}
     for old_pkg in old.values():
         old_by_name_ver.setdefault(ident(old_pkg), set()).add(old_pkg.hashes)
+    old_local = {p.source for p in old.values() if p.source.startswith("local")}
     for key, pkg in sorted(new.items()):
         before = old.get(key)
         label = f"{pkg.name} {pkg.version}"
-        if pkg.source != "local" and not pkg.source.startswith("registry "):
+        local = pkg.source.startswith("local")
+        if local and pkg.source not in old_local:
+            findings.append(
+                Finding(BLOCK, "package source", path, 0, f"{label} from a new local path")
+            )
+        elif not local and not pkg.source.startswith("registry "):
             findings.append(Finding(BLOCK, "package source", path, 0, f"{label} from {pkg.source}"))
         elif pkg.source.startswith("registry ") and pkg.source.split()[1] not in {
             PYPI_REGISTRY,
@@ -830,19 +846,17 @@ def check_lock(
             before is None or "+install-script" not in before.source
         ):
             findings.append(Finding(REVIEW, "install script", path, 0, f"{label} has one"))
+        # By name and version wherever it sits in the lockfile: a package that
+        # moves to another slot keeps the artifact that version always had.
+        prev_hashes = old_by_name_ver.get(ident(pkg))
+        if prev_hashes is not None and pkg.hashes not in prev_hashes and not local:
+            findings.append(
+                Finding(
+                    BLOCK, "hash changed", path, 0, f"{label}: same version, different artifact"
+                )
+            )
         if before is None:
-            prev_hashes = old_by_name_ver.get(ident(pkg))
             if prev_hashes is not None:
-                if pkg.hashes not in prev_hashes and pkg.source != "local":
-                    findings.append(
-                        Finding(
-                            BLOCK,
-                            "hash changed",
-                            path,
-                            0,
-                            f"{label}: same version, different artifact",
-                        )
-                    )
                 continue
             changed.append(replace(pkg, new=True))
             near = sorted({p.name for p in old.values() if similar(p.name, pkg.name)})
@@ -859,13 +873,14 @@ def check_lock(
                     f"{pkg.name} {before.version} → {pkg.version}",
                 )
             )
-        elif before.hashes != pkg.hashes and pkg.source != "local":
-            findings.append(
-                Finding(
-                    BLOCK, "hash changed", path, 0, f"{label}: same version, different artifact"
-                )
-            )
     return findings, changed
+
+
+# A name and version specifiers, nothing else: no URL, path, option or marker.
+REQUIREMENT_RE = re.compile(
+    r"([A-Za-z0-9][A-Za-z0-9._-]*)"
+    r"((?:\s*(?:===|==|~=|!=|>=|<=|<|>)\s*[A-Za-z0-9._*+!-]+\s*,?)*)\s*"
+)
 
 
 def manifest_requirements(text: str | None) -> list[str]:
@@ -880,26 +895,27 @@ def manifest_requirements(text: str | None) -> list[str]:
 def check_manifest(
     old: list[str], new: list[str], path: str = MANIFEST
 ) -> tuple[list[Finding], list[Package]]:
-    """Home Assistant installs these from PyPI by name: only plain name==version pins."""
+    """Home Assistant installs these from PyPI by name: no URL, path, option or marker."""
     findings: list[Finding] = []
     changed: list[Package] = []
     old_pins = {canonical(n): v for n, _, v in (r.partition("==") for r in old)}
     for req in new:
         if req in old:
             continue
-        name, _, version = req.partition("==")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", name.strip()) or not re.fullmatch(
-            r"[A-Za-z0-9._+!-]+", version.strip()
-        ):
+        if not (m := REQUIREMENT_RE.fullmatch(req)):
             findings.append(
-                Finding(BLOCK, "package source", path, 0, f"{req}: not a plain name==version pin")
+                Finding(BLOCK, "package source", path, 0, f"{req}: not a plain PyPI requirement")
             )
             continue
-        name, version = name.strip(), version.strip()
+        name = m.group(1)
         new_pkg = canonical(name) not in old_pins
-        changed.append(Package("PyPI", name, version, f"registry {PYPI_REGISTRY}", (), new_pkg))
-        rule, label = ("new package", req) if new_pkg else ("bumped package", req)
-        findings.append(Finding(REVIEW, rule, path, 0, label))
+        findings.append(
+            Finding(REVIEW, "new package" if new_pkg else "bumped package", path, 0, req)
+        )
+        if pin := re.fullmatch(r"\s*==\s*([A-Za-z0-9._+!-]+)\s*", m.group(2)):
+            changed.append(
+                Package("PyPI", name, pin.group(1), f"registry {PYPI_REGISTRY}", (), new_pkg)
+            )
     return findings, changed
 
 
@@ -1053,6 +1069,11 @@ def online_findings(packages: list[Package]) -> list[Finding]:
 # ─── Report ──────────────────────────────────────────────────────────
 
 
+def flat(text: str) -> str:
+    """One line: a name or message from the PR can never start a workflow command."""
+    return "".join("?" if unicodedata.category(c) in {"Cc", "Zl", "Zp"} else c for c in text)
+
+
 def report(findings: list[Finding], *, base: str, head: str) -> str:
     blocks = [f for f in findings if f.severity == BLOCK]
     reviews = [f for f in findings if f.severity == REVIEW]
@@ -1068,17 +1089,28 @@ def report(findings: list[Finding], *, base: str, head: str) -> str:
             continue
         lines += ["", f"### {title}", "", "| Rule | Where | Detail |", "|---|---|---|"]
         for f in group:
-            where = f"`{f.path}:{f.line}`" if f.line else f"`{f.path}`"
-            detail = f.message.replace("|", "\\|").replace("`", "'")
+            path = flat(f.path).replace("|", "\\|").replace("`", "'")
+            where = f"`{path}:{f.line}`" if f.line else f"`{path}`"
+            detail = flat(f.message).replace("|", "\\|").replace("`", "'")
             lines.append(f"| {f.rule} | {where} | {detail} |")
     return "\n".join(lines) + "\n"
 
 
+def _escape_data(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _escape_property(text: str) -> str:
+    return _escape_data(text).replace(":", "%3A").replace(",", "%2C")
+
+
 def annotate(findings: list[Finding]) -> None:
+    """GitHub workflow commands, escaped as the runner expects."""
     for f in findings:
         level = "error" if f.severity == BLOCK else "warning"
-        loc = f"file={f.path},line={f.line}" if f.line else f"file={f.path}"
-        msg = f"{f.rule}: {f.message}".replace("%", "%25").replace("\n", "%0A")
+        file = _escape_property(flat(f.path))
+        loc = f"file={file},line={f.line}" if f.line else f"file={file}"
+        msg = _escape_data(flat(f"{f.rule}: {f.message}"))
         print(f"::{level} {loc},title=Security scan::{msg}")
 
 

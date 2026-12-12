@@ -229,3 +229,22 @@ async def test_show_contents_counts_from_the_previous_stable_ancestor(
     assert "since v1.13.0" in out
     assert "three" in out and "two" in out
     assert "four" not in out
+
+
+async def test_commit_subjects_are_shown_as_text(
+    gh: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = gh("v1.2.0-beta.4", [])
+    fake.log_output = "abc1234 fix: handle [/] and [bold]x[/bold]"
+    assert await cli._show_contents("v1.2.0-beta.4")
+    assert "[/] and [bold]x[/bold]" in capsys.readouterr().out
+
+
+async def test_approving_a_waiting_stable_then_waits_only_for_pypi(
+    gh: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = gh("v1.2.0", ["release-stable", "pypi"])
+    monkeypatch.setattr(cli.Prompt, "ask", staticmethod(lambda *a, **k: "1"))
+    await cli.action_approve(cli.State(repo="o/r"))
+    assert fake.approved == [["release-stable"], ["pypi"]]
+    assert "Gate not reached" not in capsys.readouterr().out

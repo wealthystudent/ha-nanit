@@ -606,7 +606,7 @@ long-standing maintainer; the 2025 tj-actions compromise from a stolen token).
 - [ ] Every added or bumped package in `uv.lock`, `frontend/package-lock.json` or `manifest.json` is named in the description with a reason
 - [ ] Packages come only from pypi.org and registry.npmjs.org, and a locked hash never changes without a version change
 - [ ] A new package is the one meant (not a typosquat), has a history, known maintainers and real use, and OSV has no `MAL-` report for it
-- [ ] Runtime ranges in `manifest.json` and aionanit's `pyproject.toml` stay broad as AGENTS.md says; exact pins only in `uv.lock`
+- [ ] Runtime ranges in aionanit's `pyproject.toml` stay broad as AGENTS.md says; `manifest.json` requirements are plain PyPI names and versions (the release sets aionanit's exact pin)
 
 ### 25.6 — Merge and Release
 - [ ] The head commit that merges is the one reviewed (approvals are dismissed on push, but check the SHA)

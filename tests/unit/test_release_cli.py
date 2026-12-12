@@ -38,7 +38,10 @@ class Gh:
         self.approved: list[list[str]] = []
         self.reviewers: dict[str, int] = {"release-stable": 1, "pypi": 1}
         self.git_calls: list[tuple[str, ...]] = []
+        self.tag = tag
         self.has_tag = True
+        self.local_oid = "a" * 40
+        self.remote_oid = "a" * 40
         self.fetch_ok = True
         self.log_ok = True
         self.log_output = "abc1234 feat: something"
@@ -63,7 +66,9 @@ class Gh:
     async def sh_result(self, *args: str) -> tuple[bool, str]:
         self.git_calls.append(args)
         if args[:2] == ("git", "rev-parse"):
-            return self.has_tag, ""
+            return self.has_tag, self.local_oid if self.has_tag else ""
+        if args[:2] == ("git", "ls-remote"):
+            return True, f"{self.remote_oid}\trefs/tags/{self.tag}"
         if args[:2] == ("git", "fetch"):
             if self.fetch_ok:
                 self.has_tag = True
@@ -164,3 +169,14 @@ async def test_show_contents_reports_git_failure_instead_of_nothing_new(
     out = capsys.readouterr().out
     assert "Could not fetch tag v1.2.0-beta.4" in out
     assert "(nothing new)" not in out
+
+
+async def test_show_contents_stops_when_the_tag_moved_on_origin(
+    gh: Any, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake = gh("v1.2.0-beta.4", [])
+    fake.remote_oid = "b" * 40
+    await cli._show_contents("v1.2.0-beta.4")
+    out = capsys.readouterr().out
+    assert "not the one on origin" in out
+    assert not any(call[:2] == ("git", "log") for call in fake.git_calls)

@@ -37,6 +37,7 @@ Standard library only.
 from __future__ import annotations
 
 import argparse
+import codecs
 import fnmatch
 import http.client
 import ipaddress
@@ -104,24 +105,66 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico"}
 
 # Bidirectional overrides, invisible formatters, unassigned/private-use
 # codepoints, line/paragraph separators, variation selectors (GlassWorm) and
-# invisible fillers: they make code read differently from how it runs.
+# invisible fillers and marks (the rest of Default_Ignorable_Code_Point):
+# they make code read differently from how it runs.
 HIDDEN_CATEGORIES = frozenset({"Cf", "Co", "Cn", "Zl", "Zp"})
-HIDDEN_CODEPOINTS = frozenset({0x034F, 0x115F, 0x1160, 0x180E, 0x3164, 0xFFA0})
+HIDDEN_CODEPOINTS = frozenset(
+    {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180E, 0x180F, 0x3164, 0xFFA0}
+)
+# Invisible marks ordinary prose carries: Dependabot puts U+200B after an @ so
+# it pings nobody, and emoji use U+200D and U+FE0F. In the description and in
+# Markdown outside the sensitive paths they are for review, not a block.
+PROSE_CODEPOINTS = frozenset({0x200B, 0x200D, 0xFE0F})
+
+
+def is_hidden(c: str) -> bool:
+    cp = ord(c)
+    return (
+        unicodedata.category(c) in HIDDEN_CATEGORIES
+        or 0xFE00 <= cp <= 0xFE0F
+        or 0xE0100 <= cp <= 0xE01EF
+        or cp in HIDDEN_CODEPOINTS
+    )
 
 
 def hidden_chars(text: str) -> list[str]:
-    """Return sorted U+XXXX codes for any invisible or deceptive characters."""
-    found: set[str] = set()
-    for c in text:
-        cp = ord(c)
-        if (
-            unicodedata.category(c) in HIDDEN_CATEGORIES
-            or 0xFE00 <= cp <= 0xFE0F
-            or 0xE0100 <= cp <= 0xE01EF
-            or cp in HIDDEN_CODEPOINTS
-        ):
-            found.add(f"U+{cp:04X}")
+    """Return sorted U+XXXX codes for any invisible or deceptive characters.
+
+    A carriage return counts unless it ends the line (CRLF): Python breaks a
+    line at a bare CR, so the part after it runs but reads as the same line.
+    """
+    found = {f"U+{ord(c):04X}" for c in text if is_hidden(c)}
+    if "\r" in text.removesuffix("\r"):
+        found.add("U+000D")
     return sorted(found)
+
+
+def visible(text: str) -> str:
+    """The text without its hidden characters, so they cannot split a phrase."""
+    return "".join(c for c in text if not is_hidden(c))
+
+
+def hidden_findings(line: str, path: str, line_no: int, *, prose: bool) -> Iterator[Finding]:
+    hidden = hidden_chars(line)
+    soft = [h for h in hidden if prose and int(h[2:], 16) in PROSE_CODEPOINTS]
+    hard = [h for h in hidden if h not in soft]
+    if hard:
+        yield Finding(
+            BLOCK, "hidden unicode", path, line_no, f"invisible or bidi ({', '.join(hard)})"
+        )
+    if soft:
+        yield Finding(
+            REVIEW,
+            "invisible in prose",
+            path,
+            line_no,
+            f"zero width or emoji marks ({', '.join(soft)}): read the raw text",
+        )
+
+
+# PEP 263. Python decodes a source file with the codec its first two lines
+# name, so `# coding: utf-7` makes `+AAo-` a newline that runs as code.
+CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 
 
 PY_RULES: list[tuple[str, re.Pattern[str]]] = [
@@ -249,6 +292,8 @@ PYPI_REGISTRY = "https://pypi.org/simple"
 PYPI_FILES_HOST = "files.pythonhosted.org"
 NPM_REGISTRY = "https://registry.npmjs.org/"
 NEW_PACKAGE_DAYS = 90
+OSV_URL = "https://api.osv.dev/v1/querybatch"
+OSV_MAX_PAGES = 10
 
 
 @dataclass(frozen=True)
@@ -270,6 +315,7 @@ class FileDiff:
     new_oid: str = ""
     binary: bool = False
     expected_added: int | None = None
+    head_start: list[str] = field(default_factory=list)
     added: list[tuple[int, str]] = field(default_factory=list)
     removed: list[str] = field(default_factory=list)
 
@@ -285,29 +331,25 @@ class Package:
 
 
 def git(repo: Path, *args: str) -> str:
+    # Bytes, decoded here: text mode would turn a bare CR into a line break.
     result = subprocess.run(
         ["git", "-C", str(repo), "-c", "core.quotePath=false", *args],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         check=False,
     )
     if result.returncode != 0:
-        raise SystemExit(f"git {' '.join(args)} failed: {result.stderr.strip()}")
-    return result.stdout
+        stderr = result.stderr.decode("utf-8", errors="replace").strip()
+        raise SystemExit(f"git {' '.join(args)} failed: {stderr}")
+    return result.stdout.decode("utf-8", errors="replace")
 
 
 def show(repo: Path, rev: str, path: str) -> str | None:
     result = subprocess.run(
         ["git", "-C", str(repo), "show", f"{rev}:{path}"],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         check=False,
     )
-    return result.stdout if result.returncode == 0 else None
+    return result.stdout.decode("utf-8", errors="replace") if result.returncode == 0 else None
 
 
 def show_blob(repo: Path, oid: str) -> bytes | None:
@@ -420,18 +462,21 @@ def read_diff(repo: Path, base: str, head: str) -> dict[str, FileDiff]:
             continue
         if f.status == "D":
             raw_old = show_blob(repo, f.old_oid)
-            if raw_old is not None and b"\x00" not in raw_old[:8000]:
+            if raw_old is not None and b"\x00" not in raw_old:
                 f.removed = _split_git_lines(raw_old.decode("utf-8", errors="replace"))
             continue
         raw_new = show_blob(repo, f.new_oid)
-        if raw_new is not None and b"\x00" in raw_new[:8000]:
+        # The whole blob, not git's 8000 byte window: a zip is read from its end.
+        if raw_new is not None and b"\x00" in raw_new:
             f.binary = True
         if f.binary:
             continue
-        if f.status == "A":
-            if raw_new is not None:
-                lines = _split_git_lines(raw_new.decode("utf-8", errors="replace"))
-                f.added = list(enumerate(lines, 1))
+        lines = _split_git_lines(raw_new.decode("utf-8", errors="replace")) if raw_new else []
+        f.head_start = lines[:2]
+        # New, or a different kind of entry (a submodule or symlink became a
+        # file): there is no text to diff against, all of it is added.
+        if f.status in {"A", "T"} or f.old_mode in {"120000", "160000"}:
+            f.added = list(enumerate(lines, 1))
             continue
         if f.old_oid == f.new_oid:
             continue
@@ -464,6 +509,10 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
         if f.status == "D":
             yield from check_removed(f)
             continue
+        if hidden := hidden_chars(path):
+            yield Finding(
+                BLOCK, "hidden unicode", path, 0, f"in the file name ({', '.join(hidden)})"
+            )
         if matches(path, SENSITIVE):
             yield Finding(
                 REVIEW, "sensitive path", path, 0, "builds, tests, releases or reviews the code"
@@ -493,8 +542,36 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
                 0,
                 f"parsed {len(f.added)} of {f.expected_added} added lines",
             )
+        yield from check_coding(f)
         yield from check_added(f, base_hosts)
         yield from check_removed(f)
+
+
+def runs_as_python(f: FileDiff) -> bool:
+    if f.path.endswith((".py", ".pyi", ".pyw")):
+        return True
+    first = f.head_start[0] if f.head_start else ""
+    return first.startswith("#!") and "python" in first
+
+
+def check_coding(f: FileDiff) -> Iterator[Finding]:
+    if not runs_as_python(f):
+        return
+    for line_no, line in enumerate(f.head_start, 1):
+        if not (m := CODING_RE.match(line)):
+            continue
+        try:
+            codec = codecs.lookup(m.group(1)).name
+        except LookupError:
+            codec = ""
+        if codec not in {"utf-8", "utf-8-sig"}:
+            yield Finding(
+                BLOCK,
+                "coding cookie",
+                f.path,
+                line_no,
+                f"decoded as {m.group(1)}: what runs is not what reads",
+            )
 
 
 def rules_for(path: str) -> list[tuple[str, re.Pattern[str]]]:
@@ -513,15 +590,13 @@ def check_added(f: FileDiff, base_hosts: set[str]) -> Iterator[Finding]:
     is_python = path.endswith((".py", ".pyi"))
     in_tests = "tests/" in path or path.rsplit("/", 1)[-1].startswith("test_")
     rules = [(r, p) for r, p in rules_for(path) if not (in_tests and r in NOT_IN_TESTS)]
+    prose = path.lower().endswith(".md") and not matches(path, SENSITIVE)
     for line_no, line in f.added:
-        if path != "custom_components/nanit/frontend/nanit-card.js" and (
-            hidden := hidden_chars(line)
-        ):
-            chars = ", ".join(hidden)
-            yield Finding(BLOCK, "hidden unicode", path, line_no, f"invisible or bidi ({chars})")
+        if path != "custom_components/nanit/frontend/nanit-card.js":
+            yield from hidden_findings(line, path, line_no, prose=prose)
         if generated:
             continue
-        if INJECTION_RE.search(line):
+        if INJECTION_RE.search(visible(line)):
             yield Finding(
                 REVIEW, "text aimed at AI", path, line_no, "reads like an instruction to a reviewer"
             )
@@ -614,15 +689,8 @@ def known_hosts(repo: Path, rev: str) -> set[str]:
 def text_findings(text: str, where: str) -> Iterator[Finding]:
     """The PR description: hidden characters and text aimed at AI reviewers."""
     for n, line in enumerate(text.split("\n"), 1):
-        if hidden := hidden_chars(line):
-            yield Finding(
-                BLOCK,
-                "hidden unicode",
-                where,
-                n,
-                f"invisible or bidi ({', '.join(hidden)})",
-            )
-        if INJECTION_RE.search(line):
+        yield from hidden_findings(line, where, n, prose=True)
+        if INJECTION_RE.search(visible(line)):
             yield Finding(
                 REVIEW, "text aimed at AI", where, n, "reads like an instruction to a reviewer"
             )
@@ -633,13 +701,18 @@ def text_findings(text: str, where: str) -> Iterator[Finding]:
 # ─── Lockfiles ───────────────────────────────────────────────────────
 
 
+def canonical(name: str) -> str:
+    """PEP 503: AIOHTTP, aiohttp and Aio_Http name one PyPI package."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
 def uv_packages(text: str | None) -> dict[str, Package]:
     if not text:
         return {}
     raw_packages = tomllib.loads(text).get("package", [])
     counts: dict[str, int] = {}
     for p in raw_packages:
-        counts[p["name"]] = counts.get(p["name"], 0) + 1
+        counts[canonical(p["name"])] = counts.get(canonical(p["name"]), 0) + 1
     packages: dict[str, Package] = {}
     for p in raw_packages:
         source = p.get("source", {})
@@ -658,7 +731,7 @@ def uv_packages(text: str | None) -> dict[str, Package]:
             origin = f"url {foreign[0]}"
         name = p["name"]
         version = p.get("version", "")
-        key = name if counts[name] == 1 else f"{name}=={version}"
+        key = canonical(name) if counts[canonical(name)] == 1 else f"{canonical(name)}=={version}"
         if key in packages:
             suffix = 2
             while f"{key}#{suffix}" in packages:
@@ -716,11 +789,13 @@ def check_lock(
 ) -> tuple[list[Finding], list[Package]]:
     findings: list[Finding] = []
     changed: list[Package] = []
+
+    def ident(p: Package) -> tuple[str, str, str]:
+        return p.ecosystem, canonical(p.name) if p.ecosystem == "PyPI" else p.name, p.version
+
     old_by_name_ver: dict[tuple[str, str, str], set[tuple[str, ...]]] = {}
     for old_pkg in old.values():
-        old_by_name_ver.setdefault((old_pkg.ecosystem, old_pkg.name, old_pkg.version), set()).add(
-            old_pkg.hashes
-        )
+        old_by_name_ver.setdefault(ident(old_pkg), set()).add(old_pkg.hashes)
     for key, pkg in sorted(new.items()):
         before = old.get(key)
         label = f"{pkg.name} {pkg.version}"
@@ -736,7 +811,7 @@ def check_lock(
         ):
             findings.append(Finding(REVIEW, "install script", path, 0, f"{label} has one"))
         if before is None:
-            prev_hashes = old_by_name_ver.get((pkg.ecosystem, pkg.name, pkg.version))
+            prev_hashes = old_by_name_ver.get(ident(pkg))
             if prev_hashes is not None:
                 if pkg.hashes not in prev_hashes and pkg.source != "local":
                     findings.append(
@@ -825,24 +900,48 @@ def online_findings(packages: list[Package]) -> list[Finding]:
         {"package": {"ecosystem": p.ecosystem, "name": p.name}, "version": p.version}
         for p in packages
     ]
-    try:
-        results = _post_json("https://api.osv.dev/v1/querybatch", {"queries": queries})
-    except (OSError, ValueError, http.client.HTTPException) as err:
-        return [Finding(BLOCK, "osv unreachable", "osv.dev", 0, f"could not check: {err}")]
-    batch = results.get("results") if isinstance(results, dict) else None
-    if not isinstance(batch, list) or len(batch) != len(packages):
-        got = len(batch) if isinstance(batch, list) else "none"
+    vulns: list[list[str]] = [[] for _ in packages]
+    tokens: list[str] = ["" for _ in packages]
+    pending = list(range(len(packages)))
+    # OSV pages a long result: follow every next_page_token, so a MAL- id on
+    # a later page is not missed, and fail closed if it never ends.
+    for _ in range(OSV_MAX_PAGES):
+        page_queries = [
+            {**queries[i], "page_token": tokens[i]} if tokens[i] else queries[i] for i in pending
+        ]
+        try:
+            results = _post_json(OSV_URL, {"queries": page_queries})
+        except (OSError, ValueError, http.client.HTTPException) as err:
+            return [Finding(BLOCK, "osv unreachable", "osv.dev", 0, f"could not check: {err}")]
+        batch = results.get("results") if isinstance(results, dict) else None
+        if (
+            not isinstance(batch, list)
+            or len(batch) != len(pending)
+            or not all(isinstance(r, dict) for r in batch)
+        ):
+            got = len(batch) if isinstance(batch, list) else "none"
+            return [
+                Finding(
+                    BLOCK,
+                    "osv incomplete",
+                    "osv.dev",
+                    0,
+                    f"expected {len(pending)} results, got {got}",
+                )
+            ]
+        for i, result in zip(pending, batch, strict=True):
+            vulns[i] += [v["id"] for v in result.get("vulns", [])]
+            tokens[i] = result.get("next_page_token") or ""
+        pending = [i for i in pending if tokens[i]]
+        if not pending:
+            break
+    if pending:
         return [
             Finding(
-                BLOCK,
-                "osv incomplete",
-                "osv.dev",
-                0,
-                f"expected {len(packages)} results, got {got}",
+                BLOCK, "osv incomplete", "osv.dev", 0, f"still paging after {OSV_MAX_PAGES} pages"
             )
         ]
-    for pkg, result in zip(packages, batch, strict=True):
-        ids = [v["id"] for v in result.get("vulns", [])]
+    for pkg, ids in zip(packages, vulns, strict=True):
         malicious = [i for i in ids if i.startswith("MAL-")]
         label = f"{pkg.name} {pkg.version}"
         if malicious:

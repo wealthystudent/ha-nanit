@@ -724,14 +724,31 @@ COMMIT_PREVIEW_LIMIT = 30
 
 async def _show_contents(tag: str) -> None:
     """What a release ships: its commits since the stable before it."""
-    has_tag, _ = await sh_result("git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}")
+    ref = f"refs/tags/{tag}"
+    has_tag, local = await sh_result("git", "rev-parse", "--verify", "--quiet", ref)
     if not has_tag:
         fetched, _ = await sh_result("git", "fetch", "origin", "tag", tag, "--quiet")
-        if not fetched:
+        if fetched:
+            has_tag, local = await sh_result("git", "rev-parse", "--verify", "--quiet", ref)
+        if not has_tag:
             console.print(
                 f"  [red]✗ Could not fetch tag {tag} from origin; cannot list commits.[/]"
             )
             return
+    # The run builds what the tag points at on origin now, so list that or nothing.
+    ok_remote, remote = await sh_result("git", "ls-remote", "origin", ref)
+    remote_oid = next(
+        (line.split()[0] for line in remote.splitlines() if line.split()[1:] == [ref]), ""
+    )
+    if not ok_remote or not remote_oid:
+        console.print(f"  [red]✗ Could not read tag {tag} on origin; cannot list commits.[/]")
+        return
+    if remote_oid != local:
+        console.print(
+            f"  [red]✗ Tag {tag} here is not the one on origin, which the run builds. "
+            f"Check why it moved before approving.[/]"
+        )
+        return
     ok_prev, previous = await sh_result(
         "git", "describe", "--tags", "--abbrev=0", "--match", "v*[0-9]", f"{tag}^"
     )

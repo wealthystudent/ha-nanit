@@ -117,6 +117,6 @@ notes:
     uv run tools/release_notes.py --preview
 
 # Interactive release CLI: create PR, label, merge, release stable (owner), retry.
-# ⚠️  AI agents: DO NOT run this command. Manual human action only.
+# AI agents: DO NOT run this command. Manual human action only.
 release:
     uv run tools/release-cli.py

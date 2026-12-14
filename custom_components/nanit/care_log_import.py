@@ -11,21 +11,25 @@ sign-ins whose importer is running, that have polling on and that list the
 baby, it is the one that has read the baby's care logs at least once and
 was added to Home Assistant first (the entry's creation time, then its id),
 leaving aside one that Nanit has kept refusing for three hours
-(``refused_for_long`` of its care log reader): that one comes after the
-others that have read, and before those that have not. While every
-sign-in that has read is refused for that long, each asks Nanit again at
-its first run after its own hour's wait after a refusal. At each run the
-one whose last run ended in a failed read longest ago goes first, and one
-with no such run goes before all. Whichever Nanit lets in writes. While
-none has read them yet, the first added of them reads, so a failed first
-read is tried again. Nothing about this is stored: it is worked out at every run, under a
-lock per baby that all sign-ins share and that is held for the whole run,
-the wait for a second read included. When the writer goes, the next one
-carries on the same series: its next run updates the recent hours, and its
-next full run makes the hours it covers match what it reads. That holds
-when a refused writer is let in again and takes its turn back, also when
-its first run back is a short one. A shorter refusal or a "slow down" from
-Nanit is no handover: the writer keeps its turn and waits its hold out.
+(``refused_for_long`` of its care log reader). When that leaves none, and
+Nanit has kept refusing at least one of them for that long, they all take
+turns, those that have never read the baby's care logs included (Nanit
+refused them since startup, say). At each run the one whose last failed
+read is the oldest goes first, and one with none goes before all, so any
+failed read passes the turn on. After a refusal each waits its own hour
+before it asks Nanit again, and whichever Nanit lets in writes. While none
+has read them yet and none is refused for that long, the first added of
+them reads, so a failed first read is tried again. Nothing about this is
+stored: it is worked out at every run, under a lock per baby that all
+sign-ins share and that is held for the whole run, the wait for a second
+read included. When the writer goes, the next one carries on the same
+series: its next run updates the recent hours, and its next full run makes
+the hours it covers match what it reads. That holds when a refused writer
+is let in again and takes its turn back, also when its first run back is a
+short one. While they don't take turns, a failed read is no handover unless
+it makes that a refusal for three hours. After a shorter refusal, a "slow
+down" from Nanit or a lost connection the writer keeps its turn, and it
+waits out the hold when Nanit set one.
 
 When it reads. A short run, about five minutes after each hour, reads the
 25 whole UTC hours before the current one. A full run reads the history:
@@ -448,8 +452,8 @@ class _BabyState:
     # short run leaves it as it is.
     full_run_kinds_held: int = 0
     # When a run of this importer last ended in a failed read, on the loop's
-    # monotonic clock. Stamped for any writer, and read only for one that
-    # Nanit has refused for long (``is_writer``).
+    # monotonic clock. Stamped for any writer, and used only while the
+    # sign-ins take turns (``is_writer``).
     read_failed_at: float | None = None
 
 
@@ -545,25 +549,36 @@ class CareLogImporter:
 
     def is_writer(self, baby_uid: str) -> bool:
         """Return whether this sign-in writes a baby's statistics now (see the module docstring)."""
-        best: tuple[tuple[bool, bool, float, datetime, str], CareLogImporter] | None = None
+        able: list[CareLogImporter] = []
+        # Every candidate, and when its last failed read was.
+        failed_at: dict[CareLogImporter, float] = {}
+        any_refused = False
         for importer in _shared(self.hass).importers.values():
-            entry = importer.entry
-            if importer._stopping or entry.pref_disable_polling:
+            if importer._stopping or importer.entry.pref_disable_polling:
                 continue
             coordinator = importer.hub.care_log_coordinators.get(baby_uid)
             if coordinator is None:
                 continue
             state = importer._babies.get(baby_uid)
             has_read = coordinator.data is not None or (state is not None and state.has_read)
-            refused = has_read and coordinator.refused_for_long
-            # Among those refused for long, the oldest failed read goes first.
-            turn = -math.inf
-            if refused and state is not None and state.read_failed_at is not None:
-                turn = state.read_failed_at
-            key = (not has_read, refused, turn, entry.created_at, entry.entry_id)
-            if best is None or key < best[0]:
-                best = (key, importer)
-        return best is not None and best[1] is self
+            refused = coordinator.refused_for_long
+            any_refused = any_refused or refused
+            if has_read and not refused:
+                able.append(importer)
+            # One with no failed read goes before all.
+            failed = state.read_failed_at if state is not None else None
+            failed_at[importer] = -math.inf if failed is None else failed
+
+        def added(importer: CareLogImporter) -> tuple[datetime, str]:
+            return importer.entry.created_at, importer.entry.entry_id
+
+        if able:
+            return min(able, key=added) is self
+        if any_refused:
+            # Nanit keeps refusing at least one: they take turns.
+            return min(failed_at, key=lambda one: (failed_at[one], added(one))) is self
+        # None has read yet. Without a long refusal a failure is no handover.
+        return min(failed_at, key=added, default=None) is self
 
     def _check(self, end: int | None = None) -> None:
         """Stop the run unless it may go on; before a write, also unless ``end`` has passed."""

@@ -1630,11 +1630,13 @@ async def test_a_slow_down_for_the_writer_is_no_handover(
     assert second.nanit.requests == []
 
 
-async def _real_reader(hass: HomeAssistant, sign: Sign) -> NanitCareLogCoordinator:
+async def _real_reader(
+    hass: HomeAssistant, sign: Sign, *, reads: bool = True
+) -> NanitCareLogCoordinator:
     """Give a sign-in the integration's own care log reader, with a first poll done."""
     reader = NanitCareLogCoordinator(hass, sign.entry, sign.hub, BABY)
     await reader.async_refresh()
-    assert reader.data is not None
+    assert (reader.data is not None) is reads
     sign.hub.care_log_coordinators = {BABY.uid: reader}
     return reader
 
@@ -1714,17 +1716,27 @@ async def test_a_writer_refused_for_long_hands_over_and_takes_its_turn_back(
     assert await _rows(hass, S.BOTTLE_FEEDS) == _dense({_h(MON, 9): 1.0}, _h(MON, 9))
 
 
-async def test_a_writer_refused_for_long_keeps_its_turn_while_no_other_has_read(
-    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+async def test_a_writer_refused_for_long_takes_turns_with_one_that_has_never_read(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
 ) -> None:
-    """It hands over only to a sign-in known to read the baby, once that one's first poll gets through."""
+    """The other one is asked once the writer's own read fails, and keeps the turn only once it reads."""
     first = await _start(hass, signs, FakeNanit(BASE))
     second = Sign(hass, FakeNanit(BASE))
     second.reader.data = None
+    second.nanit.error = NanitConnectionError("offline")
     signs.append(second)
     _shared(hass).importers[second.entry.entry_id] = second.importer
+    assert first.importer.is_writer(BABY.uid) is True
     first.reader.refused_for_long = True
+    first.nanit.error = NanitRequestRefused("Calendar fetch", 403)
+    assert await _try(hass, first) == "read_failed"
 
+    assert second.importer.is_writer(BABY.uid) is True
+    freezer.tick(1)
+    assert await _try(hass, second) == "read_failed"
     assert first.importer.is_writer(BABY.uid) is True
     second.reader.data = object()
     assert second.importer.is_writer(BABY.uid) is True
@@ -1744,13 +1756,15 @@ async def test_a_sign_in_that_has_read_comes_before_an_older_one_that_has_not(
 
     assert newer.importer.is_writer(BABY.uid) is True
     newer.reader.data = None
-    # Neither has read: the older one reads, refused for long or not, and its
-    # failure leaves the turn open.
-    older.reader.refused_for_long = True
+    # Neither has read: the older one reads, and a failure that isn't a long
+    # refusal doesn't hand over.
     assert older.importer.is_writer(BABY.uid) is True
     with pytest.raises(NanitConnectionError):
         await older.importer.async_run_baby(BABY, full=True)
     assert older.importer.is_writer(BABY.uid) is True
+    # Once Nanit has refused it for long, the newer one is asked as well.
+    older.reader.refused_for_long = True
+    assert newer.importer.is_writer(BABY.uid) is True
 
 
 async def test_a_writer_whose_read_fails_keeps_its_turn_unless_refused_for_long(
@@ -1765,6 +1779,41 @@ async def test_a_writer_whose_read_fails_keeps_its_turn_unless_refused_for_long(
 
     assert first.importer.is_writer(BABY.uid) is True
     assert await _run(hass, second) == "not_writer"
+
+
+async def test_a_failed_read_is_no_handover_while_a_third_sign_in_is_refused(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """Turns are only for when no sign-in can write, and the first two can."""
+    for _ in range(3):
+        sign = Sign(hass, FakeNanit(BASE))
+        signs.append(sign)
+        _shared(hass).importers[sign.entry.entry_id] = sign.importer
+    signs[2].reader.refused_for_long = True
+    signs[0].nanit.error = NanitConnectionError("offline")
+
+    assert await _try(hass, signs[0]) == "read_failed"
+    assert signs[0].importer.is_writer(BABY.uid) is True
+
+
+async def test_a_sign_in_only_the_import_has_read_for_keeps_its_turn_through_a_failed_read(
+    recorder_mock: Recorder, hass: HomeAssistant, signs: list[Sign]
+) -> None:
+    """Its reader has no data, as when its first poll failed and its care log entities are disabled."""
+    for _ in range(2):
+        sign = Sign(hass, FakeNanit(BASE))
+        sign.reader.data = None
+        signs.append(sign)
+        _shared(hass).importers[sign.entry.entry_id] = sign.importer
+    first, second = signs
+    first.reader.refused_for_long = True
+    first.nanit.error = NanitRequestRefused("Calendar fetch", 403)
+    assert await _try(hass, first) == "read_failed"
+    assert await _try(hass, second) == "ok"
+    second.nanit.error = NanitConnectionError("offline")
+
+    assert await _try(hass, second) == "read_failed"
+    assert second.importer.is_writer(BABY.uid) is True
 
 
 async def _try(hass: HomeAssistant, sign: Sign) -> str:
@@ -1905,6 +1954,94 @@ async def test_a_refused_sign_in_whose_reads_now_fail_another_way_does_not_keep_
         await _try(hass, first)
         results.append(await _try(hass, second))
 
+    assert results[-1] == "ok", results
+
+
+@pytest.mark.parametrize("first_polls", [False, True], ids=["first_idle", "first_polls"])
+@pytest.mark.parametrize("first_has_read", [False, True], ids=["none_has_read", "first_has_read"])
+async def test_a_sign_in_refused_since_startup_takes_over_once_nanit_lets_it_in(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+    first_has_read: bool,
+    first_polls: bool,
+) -> None:
+    """Nanit refused the second at startup, and its care log entities are disabled.
+
+    So nothing polls its reader, it has never read the baby's care logs, and
+    only its importer can find out that Nanit lets it in again. Nanit never
+    lets the first in, whether it read before that or was refused at startup
+    too.
+    """
+    refused = NanitRequestRefused("Calendar fetch", 403)
+    first = Sign(hass, FakeNanit(BASE))
+    second = Sign(hass, FakeNanit(BASE))
+    second.nanit.error = refused
+    first.nanit.error = None if first_has_read else refused
+    signs += [first, second]
+    readers = [
+        await _real_reader(hass, first, reads=first_has_read),
+        await _real_reader(hass, second, reads=False),
+    ]
+    for sign in (first, second):
+        _shared(hass).importers[sign.entry.entry_id] = sign.importer
+    if first_has_read:
+        assert await _run(hass, first, full=True) == "ok"
+        first.nanit.error = refused
+
+    async def hour() -> tuple[str, str]:
+        freezer.tick(timedelta(hours=1))
+        if first_polls:
+            await readers[0].async_refresh()
+        return await _try(hass, first), await _try(hass, second)
+
+    asked = len(second.nanit.requests)
+    results = [await hour() for _ in range(8)]
+    assert all("ok" not in result for result in results), results
+    assert readers[0].refused_for_long
+    # The second was asked in its turn, and is still refused.
+    assert len(second.nanit.requests) > asked
+    second.nanit.error = None
+
+    results = [await hour() for _ in range(4)]
+    assert results[-1][1] == "ok", results
+    assert first.importer.is_writer(BABY.uid) is False
+
+
+async def test_a_sign_in_that_never_read_and_fails_does_not_keep_the_turn(
+    recorder_mock: Recorder,
+    hass: HomeAssistant,
+    signs: list[Sign],
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Both were refused at startup. The second then fails without a refusal, and the first is let in.
+
+    Nothing polls either reader, so only the importers ask Nanit. The second
+    was refused only once, so it doesn't count as refused for long.
+    """
+    first = Sign(hass, FakeNanit(BASE))
+    second = Sign(hass, FakeNanit(BASE))
+    signs += [first, second]
+    first.nanit.error = second.nanit.error = NanitRequestRefused("Calendar fetch", 403)
+    readers = [await _real_reader(hass, sign, reads=False) for sign in signs]
+    second.nanit.error = NanitConnectionError("offline")
+    for sign in signs:
+        _shared(hass).importers[sign.entry.entry_id] = sign.importer
+
+    for _ in range(8):
+        freezer.tick(timedelta(hours=1))
+        for sign in signs:
+            await _try(hass, sign)
+    assert readers[0].refused_for_long
+    assert not readers[1].refused_for_long
+    first.nanit.error = None
+
+    results = []
+    for _ in range(4):
+        freezer.tick(timedelta(hours=1))
+        results.append(await _try(hass, first))
+        await _try(hass, second)
     assert results[-1] == "ok", results
 
 

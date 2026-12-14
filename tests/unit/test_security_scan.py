@@ -448,6 +448,22 @@ def test_a_coding_cookie_other_than_utf8_blocks(repo: Repo, first: str, blocks: 
     assert ("coding cookie" in rules(repo.findings(), scan.BLOCK)) is blocks
 
 
+@pytest.mark.parametrize(
+    ("start", "blocks"),
+    [
+        ("\n# coding: utf-7\n", True),
+        ("# a comment\n# coding: utf-7\n", True),
+        ("VALUE = 2\n# coding: latin-1\n", False),
+        ("# coding: utf-8\n# coding: utf-7\n", False),
+    ],
+)
+def test_a_cookie_on_line_two_counts_only_where_python_reads_it(
+    repo: Repo, start: str, blocks: bool
+) -> None:
+    repo.write("custom_components/nanit/sensor.py", f"{start}VALUE = 3\n")
+    assert ("coding cookie" in rules(repo.findings(), scan.BLOCK)) is blocks
+
+
 def test_a_coding_cookie_in_a_python_script_without_an_extension_blocks(repo: Repo) -> None:
     repo.write("tools/run", "#!/usr/bin/env python3\n# coding: utf-7\nprint(1)\n")
     assert "coding cookie" in rules(repo.findings(), scan.BLOCK)
@@ -602,6 +618,23 @@ def test_a_package_moved_to_another_slot_keeps_its_hash() -> None:
 def test_a_new_local_uv_source_blocks(repo: Repo) -> None:
     repo.write("uv.lock", uv_lock().replace('virtual = "."', 'editable = "vendor/evil"'))
     assert "package source" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_the_report_in_actions_runs_no_legacy_command(
+    repo: Repo, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    repo.write("custom_components/nanit/##[add-path]evil.py", 'V = "\u202e"\n')
+    repo.commit("change")
+    assert scan.main(["--repo", str(repo.path), "--base", "main"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith("::stop-commands::")
+    token = lines[0].removeprefix("::stop-commands::")
+    assert len(token) == 32
+    end = lines.index(f"::{token}::")
+    assert any("##[add-path]" in line for line in lines[1:end])
+    assert all(line.startswith("::") for line in lines[end:])
 
 
 def test_annotations_and_report_cannot_start_a_workflow_command(

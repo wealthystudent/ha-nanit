@@ -44,6 +44,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tomllib
@@ -181,6 +182,8 @@ def hidden_findings(line: str, path: str, line_no: int, *, prose: bool) -> Itera
 # PEP 263. Python decodes a source file with the codec its first two lines
 # name, so `# coding: utf-7` makes `+AAo-` a newline that runs as code.
 CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+# It reads line 2 only after a blank or comment line, and the first cookie wins.
+COMMENT_OR_BLANK_RE = re.compile(r"^[ \t\f]*(?:#.*)?\r?$")
 
 
 PY_RULES: list[tuple[str, re.Pattern[str]]] = [
@@ -589,7 +592,9 @@ def check_coding(f: FileDiff) -> Iterator[Finding]:
         return
     for line_no, line in enumerate(f.head_start, 1):
         if not (m := CODING_RE.match(line)):
-            continue
+            if COMMENT_OR_BLANK_RE.match(line):
+                continue
+            return
         try:
             codec = codecs.lookup(m.group(1)).name
         except LookupError:
@@ -602,6 +607,7 @@ def check_coding(f: FileDiff) -> Iterator[Finding]:
                 line_no,
                 f"decoded as {m.group(1)}: what runs is not what reads",
             )
+        return
 
 
 def rules_for(path: str) -> list[tuple[str, re.Pattern[str]]]:
@@ -1140,13 +1146,20 @@ def main(argv: list[str]) -> int:
         args.repo, args.base, args.head, online=args.online, pr_body=os.environ.get("PR_BODY", "")
     )
     text = report(findings, base=args.base, head=args.head)
-    print(text)
     if os.environ.get("GITHUB_ACTIONS") == "true":
+        # The report quotes the PR, so the runner reads no command in it,
+        # the legacy `##[` form included, until the token it cannot know.
+        token = secrets.token_hex(16)
+        print(f"::stop-commands::{token}")
+        print(text)
+        print(f"::{token}::")
         annotate(findings)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
             with open(summary, "a", encoding="utf-8") as out:
                 out.write(text)
+    else:
+        print(text)
     return 1 if any(f.severity == BLOCK for f in findings) else 0
 
 

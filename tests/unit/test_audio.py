@@ -13,6 +13,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+from aiohttp.http_writer import StreamWriter
+from aiohttp.web_protocol import RequestHandler
 from yarl import URL
 
 # Camera imports pull in turbojpeg; stub it like test_entities.py does.
@@ -535,6 +537,9 @@ async def test_audio_keeps_playing_across_a_new_publisher(
         channel.tag_received(1, header)
         channel.tag_received(1, frames[0])
         await first_sent.wait()
+        # The camera reconnects its push within the grace.
+        channel.publish_ended(1)
+        assert channel.consumer_count == 1
         channel.publish_started(2, "192.168.1.20", lambda: None)
         # Frames ahead of the new push's own header are skipped.
         channel.tag_received(2, frames[0])
@@ -668,6 +673,8 @@ async def test_audio_stops_when_the_push_stays_away_past_the_grace(
 
     async def push_ends() -> None:
         channel.publish_ended(1)
+        # Held through the grace, in case the camera reconnects.
+        assert channel.consumer_count == 1
 
     assert await _listen_until_ended(hass_client, view_entity, push_ends) == b""
     await hass.async_block_till_done()
@@ -687,6 +694,41 @@ async def test_turning_on_a_camera_that_is_on_keeps_the_audio(
 
     assert await _listen_until_ended(hass_client, view_entity, turn_on) == b""
     view_entity._camera.async_set_settings.assert_awaited_once_with(sleep_mode=False)
+
+
+async def test_audio_listener_is_dropped_when_its_socket_stalls(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+    _publish_on_start(view_entity)
+    header, frames = _aac_tags(2)
+
+    async def feed_and_hold() -> None:
+        while not channel.consumer_count:
+            await asyncio.sleep(0)
+        channel.tag_received(1, header)
+        channel.tag_received(1, frames[0])
+        # The push stays up, so only the stall can end the listener.
+
+    feed = asyncio.create_task(feed_and_hold())
+
+    async def stalled_drain(self: StreamWriter) -> None:
+        # Only the view's side: a full socket that never takes more.
+        if isinstance(self.protocol, RequestHandler):
+            await asyncio.Event().wait()
+
+    client = await hass_client()
+    with (
+        patch.object(StreamWriter, "drain", stalled_drain),
+        patch("custom_components.nanit.audio.WRITE_TIMEOUT", 0.05),
+    ):
+        async with asyncio.timeout(2):
+            with contextlib.suppress(aiohttp.ClientError):
+                async with client.get("/api/nanit/audio/camera.nursery") as response:
+                    await response.read()
+            while channel.consumer_count:
+                await asyncio.sleep(0.01)
+    await feed
 
 
 def test_limit_send_buffer_tolerates_missing_or_failing_sockets() -> None:

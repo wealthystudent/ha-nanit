@@ -727,6 +727,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         # Audio listeners stay: a stalled picture says nothing about the sound,
         # and a speaker would not start again by itself.
         self._close_local_subscribers(audio=False)
+        if self._local is not None and (count := self._local.channel.consumer_count):
+            # The timers went with the reset, and video may never come back to
+            # rearm the keepalive the audio still needs.
+            self._handle_local_consumers(count)
         if old_stream is not None:
             await self._stop_discarded_stream(old_stream)
 

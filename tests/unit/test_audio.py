@@ -202,6 +202,7 @@ async def test_audio_streams_adts_from_the_local_push(
 
     def limit(transport: Any) -> None:
         _limit_send_buffer(transport)
+        assert transport.get_write_buffer_limits()[1] <= SEND_BUFFER
         sock = transport.get_extra_info("socket")
         send_buffers.append(sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF))
 
@@ -489,6 +490,10 @@ async def test_audio_keeps_playing_through_a_stream_reset(
         # The card's reset sends video readers back, and leaves the sound.
         assert video.closed
         assert channel.consumer_count == 1
+        # With only the sound left, the reset keeps its push alive.
+        await view_entity.async_reset_stream()
+        assert channel.consumer_count == 1
+        assert view_entity._cancel_stream_keepalive_timer is not None
         for frame in frames[1:]:
             channel.tag_received(1, frame)
         while any(sub._queue for sub in channel._subscribers):
@@ -603,8 +608,11 @@ async def test_audio_is_unavailable_when_the_camera_sleeps_during_the_start(
 
 def test_limit_send_buffer_tolerates_missing_or_failing_sockets() -> None:
     _limit_send_buffer(None)
-    _limit_send_buffer(MagicMock(get_extra_info=MagicMock(return_value=None)))
-    closed = MagicMock()
+    no_socket = MagicMock(spec=asyncio.Transport)
+    no_socket.get_extra_info.return_value = None
+    _limit_send_buffer(no_socket)
+    no_socket.set_write_buffer_limits.assert_called_once_with(high=SEND_BUFFER)
+    closed = MagicMock(spec=asyncio.Transport)
     closed.get_extra_info.return_value.setsockopt.side_effect = OSError
     _limit_send_buffer(closed)
     closed.get_extra_info.return_value.setsockopt.assert_called_once_with(

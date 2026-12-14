@@ -176,6 +176,8 @@ class NanitAudioView(CameraView):
             response = web.StreamResponse(
                 headers={hdrs.CONTENT_TYPE: "audio/aac", hdrs.CACHE_CONTROL: "no-store"}
             )
+            # The small buffers would stay with a reused connection.
+            response.force_close()
             _limit_send_buffer(request.transport)
             await response.prepare(request)
             try:

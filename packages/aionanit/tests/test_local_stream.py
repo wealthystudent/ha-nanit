@@ -926,11 +926,15 @@ class TestChannel:
         ch.publish_started(2, "127.0.0.1", lambda: None)
         assert video.closed
         assert not audio.closed
-        # The new push's header reaches the listener ahead of its frames,
-        # even when it is the same as the old one.
+        # An empty header marks the boundary, then the new push's header
+        # reaches the listener ahead of its frames, even when it is the same.
         ch.tag_received(2, old_header)
         frame = Tag(TAG_AUDIO, 20, b"\xaf\x01fresh")
         ch.tag_received(2, frame)
+        boundary = await audio.get()
+        assert boundary is not None
+        assert boundary.is_aac_header
+        assert boundary.body == b"\xaf\x00"
         assert await audio.get() == old_header
         assert await audio.get() == frame
         audio.close()

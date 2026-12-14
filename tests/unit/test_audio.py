@@ -209,6 +209,7 @@ async def test_audio_streams_adts_from_the_local_push(
     with patch("custom_components.nanit.audio._limit_send_buffer", side_effect=limit):
         response = await client.get("/api/nanit/audio/camera.nursery")
     assert response.status == 200
+    assert response.headers["Connection"] == "close"
     # Linux doubles the value for its bookkeeping.
     assert send_buffers
     assert send_buffers[0] <= 2 * SEND_BUFFER
@@ -486,14 +487,16 @@ async def test_audio_keeps_playing_through_a_stream_reset(
         channel.tag_received(1, header)
         channel.tag_received(1, frames[0])
         await first_sent.wait()
+        keepalive = view_entity._cancel_stream_keepalive_timer
+        assert keepalive is not None
         await view_entity.async_reset_stream()
         # The card's reset sends video readers back, and leaves the sound.
         assert video.closed
         assert channel.consumer_count == 1
-        # With only the sound left, the reset keeps its push alive.
+        # With only the sound left, resets keep its keepalive's deadline.
         await view_entity.async_reset_stream()
         assert channel.consumer_count == 1
-        assert view_entity._cancel_stream_keepalive_timer is not None
+        assert view_entity._cancel_stream_keepalive_timer is keepalive
         for frame in frames[1:]:
             channel.tag_received(1, frame)
         while any(sub._queue for sub in channel._subscribers):
@@ -532,6 +535,8 @@ async def test_audio_keeps_playing_across_a_new_publisher(
         channel.tag_received(1, frames[0])
         await first_sent.wait()
         channel.publish_started(2, "192.168.1.20", lambda: None)
+        # Frames ahead of the new push's own header are skipped.
+        channel.tag_received(2, frames[0])
         channel.tag_received(2, header)
         channel.tag_received(2, frames[1])
         while any(sub._queue for sub in channel._subscribers):

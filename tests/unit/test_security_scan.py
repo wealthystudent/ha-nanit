@@ -441,6 +441,9 @@ def test_crlf_line_endings_are_not_hidden() -> None:
         ("# vim: set fileencoding=bogus :", True),
         ("# -*- coding: utf-8 -*-", False),
         ("# coding=UTF8", False),
+        ("# -*- coding: utf-8-unix -*-", False),
+        ("# coding: UTF_8", False),
+        ("# coding: utf-8\u00e9", False),
     ],
 )
 def test_a_coding_cookie_other_than_utf8_blocks(repo: Repo, first: str, blocks: bool) -> None:
@@ -506,6 +509,7 @@ def test_a_submodule_replaced_by_a_file_is_scanned(repo: Repo) -> None:
 
 def test_invisible_marks_in_prose_are_for_review(repo: Repo) -> None:
     repo.write("README.md", "- \U0001f321\ufe0f Temperature\n")
+    repo.write("docs/fa.md", "\u0645\u06cc\u200c\u0631\u0648\u062f\n")
     body = "Bumps aiohttp.\n- Thanks @\u200bsomeone \U0001f468\u200d\U0001f4bb\n"
     found = repo.findings(pr_body=body)
     assert "hidden unicode" not in rules(found)

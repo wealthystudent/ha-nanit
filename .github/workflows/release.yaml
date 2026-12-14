@@ -253,9 +253,14 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
           IS_STABLE: ${{ needs.resolve.outputs.is_stable }}
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null || true)
+          if [ -n "$draft" ]; then
             # Releases are immutable once published: the zip and tag never
-            # change, so a rerun only refreshes the notes.
+            # change, so a rerun only refreshes the notes. A draft left by an
+            # interrupted create still takes the zip.
+            if [ "$draft" = "true" ]; then
+              gh release upload "$TAG" nanit.zip --clobber
+            fi
             gh release edit "$TAG" --notes-file notes.md
           elif [ "$IS_STABLE" = "true" ]; then
             gh release create "$TAG" nanit.zip --verify-tag --title "$TAG" \

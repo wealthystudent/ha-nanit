@@ -129,9 +129,10 @@ HIDDEN_CODEPOINTS = frozenset(
     {0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180E, 0x180F, 0x3164, 0xFFA0}
 )
 # Invisible marks ordinary prose carries: Dependabot puts U+200B after an @ so
-# it pings nobody, and emoji use U+200D and U+FE0F. In the description and in
-# Markdown outside the sensitive paths they are for review, not a block.
-PROSE_CODEPOINTS = frozenset({0x200B, 0x200D, 0xFE0F})
+# it pings nobody, emoji use U+200D and U+FE0F, and Persian words use U+200C.
+# In the description and in Markdown outside the sensitive paths they are for
+# review, not a block.
+PROSE_CODEPOINTS = frozenset({0x200B, 0x200C, 0x200D, 0xFE0F})
 
 
 def is_hidden(c: str) -> bool:
@@ -181,7 +182,7 @@ def hidden_findings(line: str, path: str, line_no: int, *, prose: bool) -> Itera
 
 # PEP 263. Python decodes a source file with the codec its first two lines
 # name, so `# coding: utf-7` makes `+AAo-` a newline that runs as code.
-CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+CODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)", re.ASCII)
 # It reads line 2 only after a blank or comment line, and the first cookie wins.
 COMMENT_OR_BLANK_RE = re.compile(r"^[ \t\f]*(?:#.*)?\r?$")
 
@@ -595,8 +596,10 @@ def check_coding(f: FileDiff) -> Iterator[Finding]:
             if COMMENT_OR_BLANK_RE.match(line):
                 continue
             return
+        # Python takes utf-8 with any suffix (Emacs `utf-8-unix`) as utf-8.
+        name = m.group(1).lower().replace("_", "-")
         try:
-            codec = codecs.lookup(m.group(1)).name
+            codec = "utf-8" if name.startswith("utf-8-") else codecs.lookup(name).name
         except LookupError:
             codec = ""
         if codec not in {"utf-8", "utf-8-sig"}:

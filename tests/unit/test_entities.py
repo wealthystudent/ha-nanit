@@ -838,7 +838,7 @@ async def test_camera_reset_stream_keeps_a_viewer_that_arrives_during_the_stop(
     entity.hass = hass
     entity._local = MagicMock()
     order: list[str] = []
-    entity._local.channel.close_subscribers.side_effect = lambda: order.append("close")
+    entity._local.channel.close_subscribers.side_effect = lambda **_: order.append("close")
     old_expiry_timer = MagicMock()
     entity._cancel_stream_expiry_timer = old_expiry_timer
     new_stream = MagicMock()

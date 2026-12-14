@@ -900,11 +900,40 @@ class TestChannel:
         ch = StreamChannel("cam1", KEY)
         video = ch.subscribe()
         audio = ch.subscribe(audio_only=True, replay_gop=False)
-        ch.close_subscribers(audio_only=True)
+        ch.close_subscribers(video=False)
         assert await audio.get() is None
         assert not video.closed
         assert ch.consumer_count == 1
         video.close()
+
+    async def test_close_video_subscribers_keeps_audio_only(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        video = ch.subscribe()
+        audio = ch.subscribe(audio_only=True, replay_gop=False)
+        ch.close_subscribers(audio=False)
+        assert await video.get() is None
+        assert not audio.closed
+        assert ch.consumer_count == 1
+        audio.close()
+
+    async def test_new_publisher_keeps_audio_only_subscribers(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        ch.publish_started(1, "127.0.0.1", lambda: None)
+        old_header = Tag(TAG_AUDIO, 0, b"\xaf\x00\x14\x08")
+        ch.tag_received(1, old_header)
+        video = ch.subscribe()
+        audio = ch.subscribe(audio_only=True, replay_gop=False)
+        ch.publish_started(2, "127.0.0.1", lambda: None)
+        assert video.closed
+        assert not audio.closed
+        # The new push's header reaches the listener ahead of its frames,
+        # even when it is the same as the old one.
+        ch.tag_received(2, old_header)
+        frame = Tag(TAG_AUDIO, 20, b"\xaf\x01fresh")
+        ch.tag_received(2, frame)
+        assert await audio.get() == old_header
+        assert await audio.get() == frame
+        audio.close()
 
     async def test_slow_subscriber_dropped_on_changing_aac_headers(self) -> None:
         ch = StreamChannel("cam1", KEY)

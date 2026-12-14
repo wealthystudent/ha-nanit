@@ -10,6 +10,8 @@ local stream serves audio; the cloud stream has no audio only path here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 from typing import Protocol, runtime_checkable
 
 from aiohttp import hdrs, web
@@ -24,11 +26,19 @@ from .const import DOMAIN
 from .log_redaction import async_mask_audio_urls_in_ban_log
 
 _REGISTERED = f"{DOMAIN}_audio_view"
-# A listener that stops reading is dropped after this long.
+# A listener that stops reading is dropped after this long, once the socket's
+# send buffer is full.
 WRITE_TIMEOUT = 10.0
+# Kept small so a paused player can't come back on minutes of old sound: at
+# 128 kbit/s the kernel's own buffer alone could hold several minutes.
+SEND_BUFFER = 16 * 1024
 # A push without usable AAC answers 503 after this long, rather than holding
 # a silent listener (and the camera's push) open.
 FIRST_FRAME_WAIT = 10.0
+# A listener is dropped when no usable AAC arrives for this long: the audio
+# stopped while the video kept coming, or its config changed to one ADTS
+# can't carry.
+SILENCE_TIMEOUT = 10.0
 _AAC = 10
 _ADTS_MAX_FRAME = 0x1FFF
 
@@ -75,6 +85,17 @@ def adts_header(config: bytes, payload_size: int) -> bytes | None:
     )
 
 
+def _limit_send_buffer(transport: asyncio.BaseTransport | None) -> None:
+    """Shrink the listener socket's send buffer, where there is one."""
+    if transport is None:
+        return
+    sock = transport.get_extra_info("socket")
+    if sock is None:
+        return
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER)
+
+
 def adts_frame(config: Tag | None, tag: Tag) -> bytes | None:
     """Return an FLV AAC audio tag as one ADTS frame, or None to skip it."""
     body = tag.body
@@ -116,9 +137,10 @@ class NanitAudioView(CameraView):
             raise web.HTTPServiceUnavailable
         if camera.local_audio_channel() is not channel:
             raise web.HTTPServiceUnavailable
-        # Ends with the camera's local push (a new publisher, the camera
-        # asleep): the listener has to reconnect. Live frames only: replaying
-        # the cached GOP would wrap pre-reconfiguration audio with the new
+        # Stays through a stream reset and a new publisher, and ends when the
+        # camera can't supply sound any more (asleep, off the local route,
+        # removed, its push gone or silent). Live frames only: replaying the
+        # cached GOP would wrap pre-reconfiguration audio with the new
         # sequence header.
         sub = channel.subscribe(audio_only=True, replay_gop=False)
         try:
@@ -149,6 +171,7 @@ class NanitAudioView(CameraView):
             response = web.StreamResponse(
                 headers={hdrs.CONTENT_TYPE: "audio/aac", hdrs.CACHE_CONTROL: "no-store"}
             )
+            _limit_send_buffer(request.transport)
             await response.prepare(request)
             try:
                 while (
@@ -158,11 +181,13 @@ class NanitAudioView(CameraView):
                 ):
                     async with asyncio.timeout(WRITE_TIMEOUT):
                         await response.write(frame)
-                    frame = await next_frame()
+                    async with asyncio.timeout(SILENCE_TIMEOUT):
+                        frame = await next_frame()
                 async with asyncio.timeout(WRITE_TIMEOUT):
                     await response.write_eof()
             except TimeoutError:
-                # Or the final drain would wait on the same stuck socket.
+                # A stuck socket, or no sound: either way the final drain
+                # could wait on a socket that never takes it.
                 if request.transport is not None:
                     request.transport.abort()
             except ConnectionResetError:

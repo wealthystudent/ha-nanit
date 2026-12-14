@@ -11,6 +11,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -141,10 +142,70 @@ def test_approve_is_offered_to_the_owner_only() -> None:
     assert "approve" not in other
 
 
-def test_release_yaml_fails_closed_without_a_pypi_reviewer() -> None:
-    workflow = (ROOT / ".github" / "workflows" / "release.yaml").read_text()
-    assert 'environments/pypi"' in workflow
-    assert "The pypi environment needs a required reviewer" in workflow
+GH_STUB = """#!/bin/bash
+env="${2##*/}"
+var="GH_${env//-/_}"
+answer="${!var}"
+if [ "$answer" = "missing" ]; then
+  echo '{"message":"Not Found","status":"404"}'
+  echo "gh: Not Found (HTTP 404)" >&2
+  exit 1
+fi
+echo "$answer"
+"""
+
+
+def _resolve_release(tmp_path: Path, tag: str, **reviewers: str) -> tuple[int, str]:
+    """Run release.yaml's resolve script with stubbed git and gh, as Actions does."""
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())
+    steps = workflow["jobs"]["resolve"]["steps"]
+    script = next(s["run"] for s in steps if s.get("name") == "Resolve release metadata")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gh").write_text(GH_STUB)
+    (bin_dir / "git").write_text("#!/bin/sh\nexit 0\n")
+    for stub in bin_dir.iterdir():
+        stub.chmod(0o755)
+    (tmp_path / "run.sh").write_text(script)
+    output = tmp_path / "output"
+    output.touch()
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "TAG": tag,
+        "GITHUB_REPOSITORY": "o/r",
+        "GITHUB_OUTPUT": str(output),
+        **{f"GH_{name}": value for name, value in reviewers.items()},
+    }
+    result = subprocess.run(
+        ["bash", "-e", str(tmp_path / "run.sh")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode, result.stdout + output.read_text()
+
+
+@pytest.mark.parametrize("pypi", ["missing", "0", ""])
+def test_release_yaml_fails_closed_without_a_pypi_reviewer(tmp_path: Path, pypi: str) -> None:
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi=pypi)
+    assert code == 1
+    assert "The pypi environment needs a required reviewer" in out
+    assert "tag=" not in out
+
+
+def test_release_yaml_fails_closed_without_a_release_stable_reviewer(tmp_path: Path) -> None:
+    code, out = _resolve_release(tmp_path, "v1.2.0", pypi="1", release_stable="missing")
+    assert code == 1
+    assert "The release-stable environment needs a required reviewer" in out
+    assert "tag=" not in out
+
+
+def test_release_yaml_resolves_when_both_gates_have_reviewers(tmp_path: Path) -> None:
+    code, out = _resolve_release(tmp_path, "v1.2.0", pypi="1", release_stable="2")
+    assert code == 0, out
+    assert "tag=v1.2.0" in out
+    assert "is_stable=true" in out
 
 
 async def test_show_contents_fetches_missing_tag_and_reports_truncation(

@@ -33,6 +33,9 @@ MAX_GOP_MILLIS = 10_000
 # A subscriber this far behind is dropped rather than buffered.
 MAX_SUBSCRIBER_BYTES = 8 * 1024 * 1024
 
+# An AAC sequence header with no AudioSpecificConfig.
+_NO_AAC_CONFIG = b"\xaf\x00"
+
 StartCallback = Callable[[], Awaitable[bool]]
 
 
@@ -174,6 +177,10 @@ class StreamChannel:
         # so video readers have to start over. Audio readers stay: they get
         # the new AAC header ahead of its frames, and ADTS has no timestamps.
         self.close_subscribers(audio=False)
+        # An empty AAC header marks where the old push ends, so its config is
+        # not applied to the new push's frames before that push sends its own.
+        for sub in list(self._subscribers):
+            sub._offer_header(Tag(TAG_AUDIO, 0, _NO_AAC_CONFIG))
         self._publisher_id = publisher_id
         self._abort_publisher = abort
         self.publisher_peer = peer

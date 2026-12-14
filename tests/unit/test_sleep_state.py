@@ -564,6 +564,7 @@ async def test_a_network_failure_after_the_hold_polls_as_usual(hass: HomeAssista
 def _sensor_coordinator(status: SleepStatus | None) -> MagicMock:
     coordinator = MagicMock()
     coordinator.data = status
+    coordinator.sleep_tracking_off = False
     coordinator.baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     return coordinator
 
@@ -1578,6 +1579,63 @@ async def test_a_renewal_does_not_bring_back_the_state_from_before_the_lapse(
     await coordinator.async_refresh()
     assert fetch.await_count == 2
     assert coordinator.data.state is None
+
+
+def _logged_nap_care(now: float) -> MagicMock:
+    """A Care Log reader holding one nap logged by hand, and its listeners."""
+    logged = CareLog(
+        uid="s1",
+        log_type="sleep",
+        timestamp=now - 3600,
+        baby_uid="baby_1",
+        end_timestamp=now - 1800,
+    )
+    care = MagicMock(data=MagicMock(logged_sleep=(logged,)))
+    care.listeners = []
+    care.async_add_listener = lambda update: care.listeners.append(update) or (lambda: None)
+    return care
+
+
+async def test_the_summary_is_unknown_while_the_plan_has_no_sleep_tracking(
+    hass: HomeAssistant,
+) -> None:
+    """An empty day would claim no naps; a logged nap would be taken back at the next poll."""
+    now = dt_util.utcnow().timestamp()
+    fetch = AsyncMock(return_value=[_event("a", "WOKE_UP", now - 7200)])
+    coordinator, plan = _planned(hass, fetch, days=0)
+    care = _logged_nap_care(now)
+    coordinator._hub.care_log_coordinators = {"baby_1": care}
+    await coordinator.async_refresh()
+    seen: list[SleepStatus] = []
+    coordinator.async_add_listener(lambda: seen.append(coordinator.data))
+
+    coordinator.watch_care_logs(care)
+    (update,) = care.listeners
+    update()
+
+    assert coordinator.data == SleepStatus()
+    assert seen == []
+    for description in SLEEP_DAY_SENSORS:
+        sensor = NanitSleepDaySensor(coordinator, description)
+        assert sensor.native_value is None, description.key
+        assert sensor.extra_state_attributes is None, description.key
+
+    # Back with the plan, the summary shows again. The camera's wake from
+    # before the lapse was noticed doesn't count (#266), so the wake window
+    # starts at the end of the logged nap.
+    plan.days = 2
+    fetch.return_value = [_event("b", "WOKE_UP", now - 600)]
+    await coordinator.async_refresh()
+    update()
+
+    naps = NanitSleepDaySensor(
+        coordinator, next(d for d in SLEEP_DAY_SENSORS if d.key == "naps_today")
+    )
+    assert naps.native_value == 1
+    wake = NanitSleepDaySensor(
+        coordinator, next(d for d in SLEEP_DAY_SENSORS if d.key == "wake_window_start")
+    )
+    assert wake.native_value == datetime.fromtimestamp(now - 1800, UTC)
 
 
 async def test_a_row_without_the_block_does_not_end_the_lapse(

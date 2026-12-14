@@ -558,19 +558,32 @@ class NanitSleepDaySensor(NanitActivityEntity, SensorEntity):
         self._attr_unique_id = f"{coordinator.baby.camera_uid}_{description.key}"
 
     @property
+    def _day(self) -> SleepDay | None:
+        """Return today's summary, or None while there is none to show.
+
+        While the plan has no sleep tracking the coordinator keeps no log, so
+        an empty day would read as no naps and no nap sleep, which is a
+        claim about the baby rather than an unknown.
+        """
+        data = self.coordinator.data
+        if data is None or self.coordinator.sleep_tracking_off:
+            return None
+        return data.day
+
+    @property
     def native_value(self) -> datetime | int | None:
         """Return the sensor value, or None until the timeline gives one."""
-        if self.coordinator.data is None:
-            return None
-        return self.entity_description.value_fn(self.coordinator.data.day)
+        day = self._day
+        return self.entity_description.value_fn(day) if day is not None else None
 
     @property
     def extra_state_attributes(self) -> SleepAttributes | None:
         """Return the details behind the value."""
         attrs_fn = self.entity_description.attrs_fn
-        if attrs_fn is None or self.coordinator.data is None:
+        day = self._day
+        if attrs_fn is None or day is None:
             return None
-        return attrs_fn(self.coordinator.data.day)
+        return attrs_fn(day)
 
 
 class NanitSLSensor(NanitSoundLightEntity, SensorEntity):

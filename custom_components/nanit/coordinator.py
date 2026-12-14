@@ -562,7 +562,9 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
 
         @callback
         def rebuild() -> None:
-            if self.data is None:
+            # While the plan has no sleep tracking the summary is unknown, and
+            # a logged nap counted here would be taken back at the next poll.
+            if self.data is None or self.sleep_tracking_off:
                 return
             day = build_sleep_day(self._log.values(), dt_util.now(), self._logged_naps())
             if day != self.data.day:

@@ -186,7 +186,7 @@ def _resolve_release(tmp_path: Path, tag: str, **reviewers: str) -> tuple[int, s
     return result.returncode, result.stdout + output.read_text()
 
 
-@pytest.mark.parametrize("pypi", ["missing", "0", ""])
+@pytest.mark.parametrize("pypi", ["missing", "0", "", "00", "-1"])
 def test_release_yaml_fails_closed_without_a_pypi_reviewer(tmp_path: Path, pypi: str) -> None:
     code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi=pypi)
     assert code == 1

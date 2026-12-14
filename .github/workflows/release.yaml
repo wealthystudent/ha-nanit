@@ -84,26 +84,21 @@ jobs:
             echo "::error::Tag $TAG predates the uv pipeline and can't be rebuilt"
             exit 1
           fi
-          # Prints how many required reviewers an environment has, and 0 when
-          # that can't be read. gh prints an error body to stdout when the
-          # environment is missing, so only a clean exit with a plain number
-          # counts.
-          required_reviewers() {
+          # Succeeds only when gh reads the environment and reports at least
+          # one required reviewer. gh prints an error body to stdout when the
+          # environment is missing, so anything but a clean exit with a
+          # positive number fails, and no arithmetic can error past the check.
+          has_reviewer() {
             local count
-            if ! count=$(gh api "repos/${GITHUB_REPOSITORY}/environments/$1" \
+            count=$(gh api "repos/${GITHUB_REPOSITORY}/environments/$1" \
               --jq '[.protection_rules[] | select(.type == "required_reviewers")] | length' \
-              2> /dev/null); then
-              count=0
-            fi
-            if [[ ! "$count" =~ ^[0-9]+$ ]]; then
-              count=0
-            fi
-            echo "$count"
+              2> /dev/null) || return 1
+            [[ "$count" =~ ^[1-9][0-9]*$ ]]
           }
 
           # Fail closed: GitHub creates a missing environment with no
           # protection, which would let a stable release through unapproved.
-          if [ "$is_stable" = "true" ] && [ "$(required_reviewers release-stable)" -lt 1 ]; then
+          if [ "$is_stable" = "true" ] && ! has_reviewer release-stable; then
             echo "::error::The release-stable environment needs a required reviewer (docs/RELEASING.md)"
             exit 1
           fi
@@ -111,7 +106,7 @@ jobs:
           # Fail closed: nothing reaches PyPI or HACS, betas included, until
           # the owner approves the pypi environment's gate. A missing reviewer
           # would let any merged, labelled PR publish on its own.
-          if [ "$(required_reviewers pypi)" -lt 1 ]; then
+          if ! has_reviewer pypi; then
             echo "::error::The pypi environment needs a required reviewer (docs/RELEASING.md)"
             exit 1
           fi

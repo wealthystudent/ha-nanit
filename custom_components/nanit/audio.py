@@ -30,7 +30,7 @@ _REGISTERED = f"{DOMAIN}_audio_view"
 # send buffer is full.
 WRITE_TIMEOUT = 10.0
 # Kept small so a paused player can't come back on minutes of old sound: at
-# 128 kbit/s the kernel's own buffer alone could hold several minutes.
+# 128 kbit/s the kernel's and asyncio's buffers could hold several minutes.
 SEND_BUFFER = 16 * 1024
 # A push without usable AAC answers 503 after this long, rather than holding
 # a silent listener (and the camera's push) open.
@@ -86,9 +86,14 @@ def adts_header(config: bytes, payload_size: int) -> bytes | None:
 
 
 def _limit_send_buffer(transport: asyncio.BaseTransport | None) -> None:
-    """Shrink the listener socket's send buffer, where there is one."""
-    if transport is None:
+    """Keep little unsent sound per listener, in the transport and the socket.
+
+    The transport's own limit matters most with HTTPS, where asyncio would
+    otherwise queue 512 KiB before it pushes back.
+    """
+    if not isinstance(transport, asyncio.WriteTransport):
         return
+    transport.set_write_buffer_limits(high=SEND_BUFFER)
     sock = transport.get_extra_info("socket")
     if sock is None:
         return

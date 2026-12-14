@@ -2305,7 +2305,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Turn the camera on (disable sleep/standby mode)."""
         self._raise_if_read_only()
         self._cancel_stream_still()
-        self._invalidate_stream()
+        if not self.is_on:
+            # Already on, open viewers and listeners keep playing.
+            self._invalidate_stream()
         await self._camera.async_set_settings(sleep_mode=False)
 
     async def async_turn_off(self) -> None:

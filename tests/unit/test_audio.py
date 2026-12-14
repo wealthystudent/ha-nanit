@@ -9,7 +9,7 @@ import logging
 import socket
 import sys
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -25,6 +25,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 
 from aionanit.local_stream import StreamChannel, Tag
+from aionanit.local_stream import channel as channel_module
 from aionanit.local_stream.flv import TAG_AUDIO, TAG_VIDEO
 from custom_components.nanit.audio import (
     SEND_BUFFER,
@@ -609,6 +610,83 @@ async def test_audio_is_unavailable_when_the_camera_sleeps_during_the_start(
     assert response.status == 503
     subscribe.assert_not_called()
     assert channel.consumer_count == 0
+
+
+async def _listen_until_ended(
+    hass_client: Any, entity: NanitCameraEntity, after_first: Any
+) -> bytes:
+    """Play one frame, run ``after_first``, and return what the listener got after it."""
+    channel = _channel(entity)
+    _publish_on_start(entity)
+    header, frames = _aac_tags(2)
+    first_sent = asyncio.Event()
+
+    async def feed() -> None:
+        while not channel.consumer_count:
+            await asyncio.sleep(0)
+        channel.tag_received(1, header)
+        channel.tag_received(1, frames[0])
+        await first_sent.wait()
+        await after_first()
+
+    task = asyncio.create_task(feed())
+    client = await hass_client()
+    async with client.get("/api/nanit/audio/camera.nursery") as response:
+        assert response.status == 200
+        first = await response.content.readany()
+        assert first == adts_frame(header, frames[0])
+        first_sent.set()
+        async with asyncio.timeout(2):
+            rest = await response.read()
+    await task
+    return rest
+
+
+async def test_audio_stops_when_the_camera_sleeps_mid_stream(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    view_entity.async_write_ha_state = MagicMock()
+    view_entity._handle_coordinator_update()  # records the current power state
+
+    async def sleep() -> None:
+        view_entity.coordinator.data = _camera_state(sleep_mode=True)
+        view_entity._handle_coordinator_update()
+
+    assert await _listen_until_ended(hass_client, view_entity, sleep) == b""
+    await hass.async_block_till_done()
+    assert _channel(view_entity).consumer_count == 0
+
+
+async def test_audio_stops_when_the_push_stays_away_past_the_grace(
+    hass: HomeAssistant,
+    hass_client: Any,
+    view_entity: NanitCameraEntity,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(channel_module, "PUBLISHER_GRACE", 0.05)
+    channel = _channel(view_entity)
+
+    async def push_ends() -> None:
+        channel.publish_ended(1)
+
+    assert await _listen_until_ended(hass_client, view_entity, push_ends) == b""
+    await hass.async_block_till_done()
+    assert channel.consumer_count == 0
+
+
+async def test_turning_on_a_camera_that_is_on_keeps_the_audio(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    view_entity._camera.async_set_settings = AsyncMock()
+    channel = _channel(view_entity)
+
+    async def turn_on() -> None:
+        await view_entity.async_turn_on()
+        assert channel.consumer_count == 1
+        channel.close_subscribers()
+
+    assert await _listen_until_ended(hass_client, view_entity, turn_on) == b""
+    view_entity._camera.async_set_settings.assert_awaited_once_with(sleep_mode=False)
 
 
 def test_limit_send_buffer_tolerates_missing_or_failing_sockets() -> None:

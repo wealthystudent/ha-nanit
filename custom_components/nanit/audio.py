@@ -188,6 +188,8 @@ class NanitAudioView(CameraView):
                 ):
                     async with asyncio.timeout(WRITE_TIMEOUT):
                         await response.write(frame)
+                        # write() itself only waits for the socket every 64 KiB.
+                        await request.writer.drain()
                     async with asyncio.timeout(SILENCE_TIMEOUT):
                         frame = await next_frame()
                 async with asyncio.timeout(WRITE_TIMEOUT):

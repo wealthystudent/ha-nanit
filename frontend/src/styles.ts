@@ -549,6 +549,16 @@ export const cardStyles = css`
     transition: box-shadow 0.2s ease;
   }
 
+  /* Locked while the device is off, so a stray touch can't turn it on. */
+  .nanit-slider.disabled {
+    opacity: 0.4;
+    pointer-events: none;
+  }
+
+  .nanit-slider input[type="range"]:disabled {
+    cursor: not-allowed;
+  }
+
   .nanit-slider input[type="range"]:hover {
     box-shadow: 0 0 8px var(--nanit-slider-glow, var(--nanit-amber-glow));
   }

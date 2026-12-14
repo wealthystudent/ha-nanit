@@ -547,6 +547,16 @@ function t(t,e,i,s){var r,a=arguments.length,n=a<3?e:null===s?s=Object.getOwnPro
     transition: box-shadow 0.2s ease;
   }
 
+  /* Locked while the device is off, so a stray touch can't turn it on. */
+  .nanit-slider.disabled {
+    opacity: 0.4;
+    pointer-events: none;
+  }
+
+  .nanit-slider input[type="range"]:disabled {
+    cursor: not-allowed;
+  }
+
   .nanit-slider input[type="range"]:hover {
     box-shadow: 0 0 8px var(--nanit-slider-glow, var(--nanit-amber-glow));
   }
@@ -933,14 +943,18 @@ function t(t,e,i,s){var r,a=arguments.length,n=a<3?e:null===s?s=Object.getOwnPro
             <ha-icon icon="mdi:lightbulb${i?"":"-outline"}"></ha-icon>
           </button>
           <div class="slider-row">
-            <div class="nanit-slider" style="--slider-pct: ${r}%">
+            <div
+              class="nanit-slider ${i?"":"disabled"}"
+              style="--slider-pct: ${r}%"
+            >
               <input
                 type="range"
                 min="0"
                 max="100"
                 .value=${String(r)}
+                ?disabled=${!i}
                 @input=${t=>{const e=t.target.closest(".nanit-slider");e&&e.style.setProperty("--slider-pct",`${t.target.value}%`)}}
-                @change=${e=>{const i=Number(e.target.value);0===i?this.hass.callService("light","turn_off",{entity_id:t}):this.hass.callService("light","turn_on",{entity_id:t,brightness:Math.round(i/100*255)})}}
+                @change=${e=>{if(!i)return;const s=Number(e.target.value);0===s?this.hass.callService("light","turn_off",{entity_id:t}):this.hass.callService("light","turn_on",{entity_id:t,brightness:Math.round(s/100*255)})}}
               />
             </div>
           </div>
@@ -973,14 +987,18 @@ function t(t,e,i,s){var r,a=arguments.length,n=a<3?e:null===s?s=Object.getOwnPro
           </button>
           ${i?I`<span class="track-name">${this._formatSourceName(s)}</span>`:D}
           <div class="slider-row">
-            <div class="nanit-slider" style="--slider-pct: ${n}%">
+            <div
+              class="nanit-slider ${i?"":"disabled"}"
+              style="--slider-pct: ${n}%"
+            >
               <input
                 type="range"
                 min="0"
                 max="100"
                 .value=${String(n)}
+                ?disabled=${!i}
                 @input=${t=>{const e=t.target.closest(".nanit-slider");e&&e.style.setProperty("--slider-pct",`${t.target.value}%`)}}
-                @change=${e=>{const i=Number(e.target.value);this.hass.callService("media_player","volume_set",{entity_id:t,volume_level:i/100})}}
+                @change=${e=>{if(!i)return;const s=Number(e.target.value);this.hass.callService("media_player","volume_set",{entity_id:t,volume_level:s/100})}}
               />
             </div>
           </div>

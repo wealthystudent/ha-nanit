@@ -171,8 +171,9 @@ class StreamChannel:
             self._grace_handle.cancel()
             self._grace_handle = None
         # A new publisher restarts timestamps and may change codec headers,
-        # so anyone reading the old one has to start over.
-        self.close_subscribers()
+        # so video readers have to start over. Audio readers stay: they get
+        # the new AAC header ahead of its frames, and ADTS has no timestamps.
+        self.close_subscribers(audio=False)
         self._publisher_id = publisher_id
         self._abort_publisher = abort
         self.publisher_peer = peer
@@ -279,10 +280,10 @@ class StreamChannel:
             self._subscribers.discard(sub)
             self._notify_consumers()
 
-    def close_subscribers(self, *, audio_only: bool = False) -> None:
-        """Close subscribers, so consumers reconnect and start fresh."""
+    def close_subscribers(self, *, audio: bool = True, video: bool = True) -> None:
+        """Close audio only and/or video subscribers, so they reconnect and start fresh."""
         for sub in list(self._subscribers):
-            if not audio_only or sub.audio_only:
+            if audio if sub.audio_only else video:
                 self.unsubscribe(sub)
 
     def _notify_consumers(self) -> None:

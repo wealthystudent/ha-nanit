@@ -724,7 +724,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._cached_stream_source = None
         self._stream_source_started_at = 0.0
         self._cancel_stream_timers()
-        self._close_local_subscribers()
+        # Audio listeners stay: a stalled picture says nothing about the sound,
+        # and a speaker would not start again by itself.
+        self._close_local_subscribers(audio=False)
         if old_stream is not None:
             await self._stop_discarded_stream(old_stream)
 
@@ -1413,10 +1415,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             local.channel.close_subscribers()
 
     @callback
-    def _close_local_subscribers(self) -> None:
+    def _close_local_subscribers(self, *, audio: bool = True) -> None:
         """Make local consumers reconnect, as a fresh cloud URL would."""
         if self._local is not None:
-            self._local.channel.close_subscribers()
+            self._local.channel.close_subscribers(audio=audio)
 
     async def _async_local_start(self) -> bool:
         """Start the camera's push for the receiver's first subscriber.
@@ -1656,7 +1658,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         written when that is done.
         """
         if self._local is not None and not self._local.active:
-            self._local.channel.close_subscribers(audio_only=True)
+            self._local.channel.close_subscribers(video=False)
         if getattr(self, "hass", None) is None or not self.entity_id or not self.platform:
             return
         route = self._stream_route()

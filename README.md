@@ -351,18 +351,18 @@ Good to know:
 
 ### Audio only (experimental)
 
-While a camera is on the local stream, `/api/nanit/audio/<camera entity id>` serves just its sound as an AAC stream, for listening with the screen off or on a speaker. It needs the same login as the camera itself: a logged in request, or the camera's current access token as `?token=`, which is how this example puts the nursery on a speaker:
+While a camera is on the local stream, `/api/nanit/audio/<camera entity id>` serves just its sound as an AAC stream, for listening with the screen off or on a speaker. It needs the same login as the camera itself: a logged in request, a signed path, or the camera's current access token as `?token=`. Given the plain path, as in this example, Home Assistant signs it for players that use its media URL helper (Cast and Sonos among them), and the signature lasts 24 hours and only opens the audio:
 
 ```yaml
 action: media_player.play_media
 target:
   entity_id: media_player.bedroom_speaker
 data:
-  media_content_id: "http://192.168.1.10:8123/api/nanit/audio/camera.nursery?token={{ state_attr('camera.nursery', 'access_token') }}"
-  media_content_type: audio/aac
+  media_content_id: /api/nanit/audio/camera.nursery
+  media_content_type: music
 ```
 
-Use an address of Home Assistant the speaker can reach (some players can't resolve `homeassistant.local`). Use HTTPS if the speaker supports it, and plain HTTP only on a trusted local network. The player has to support a live AAC (ADTS) stream. The token changes every five minutes and an old one works for at most ten, so build the URL when you start playing. While it works it also opens the camera's picture, and it can show up wherever the URL does: the automation's trace, the speaker's state, its debug log and HTTP access logs if enabled. The camera streams to Home Assistant for as long as anyone listens, the same as a viewer. When the camera is on the cloud stream or asleep, or starting the stream or waiting for usable sound times out, the URL answers 503. The audio stops when the camera's local stream ends (a new connection from the camera, a pause or the camera going to sleep) or the stream is reset (the Nanit card does that when its video stalls), and the player has to start it again.
+Some players, Sonos among them, only take `music` as the type. For a player that doesn't sign, use the full URL with the token instead, `http://192.168.1.10:8123/api/nanit/audio/camera.nursery?token={{ state_attr('camera.nursery', 'access_token') }}`, with an address of Home Assistant the speaker can reach (some players can't resolve `homeassistant.local`). The token changes every five minutes and an old one can start a stream for at most ten, so build the URL when you start playing; a stream that's already playing keeps going. Use HTTPS if the speaker supports it, and plain HTTP only on a trusted local network. The player has to support a live AAC (ADTS) stream. While the token works it also opens the camera's picture, and a signed or token URL can show up wherever the URL does: the automation's trace, the speaker's state, its debug log and HTTP access logs if enabled. The camera streams to Home Assistant for as long as anyone listens, the same as a viewer, and holds one of its app slots meanwhile, so a speaker left playing keeps one taken. When the camera is on the cloud stream or asleep, or starting the stream or waiting for usable sound times out, the URL answers 503. The audio stops when the camera goes to sleep, moves to the cloud stream, local streaming pauses, its push to Home Assistant ends, or no usable sound comes for 10 seconds, and the player has to start it again. A stream reset (the Nanit card does that when its video stalls) and the camera reconnecting its push within a few seconds leave it playing.
 
 > [!WARNING]
 > This is not a safety device. If the stream drops, nothing tells you, and a locked phone may stop playing without notice.

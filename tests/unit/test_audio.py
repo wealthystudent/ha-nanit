@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
 import logging
+import socket
 import sys
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import aiohttp
 import pytest
 from yarl import URL
 
@@ -17,13 +20,16 @@ _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
 import av
 from homeassistant.components.camera.const import DATA_COMPONENT
+from homeassistant.components.media_player.browse_media import async_process_play_media_url
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
 
 from aionanit.local_stream import StreamChannel, Tag
 from aionanit.local_stream.flv import TAG_AUDIO, TAG_VIDEO
 from custom_components.nanit.audio import (
+    SEND_BUFFER,
     NanitAudioView,
+    _limit_send_buffer,
     adts_frame,
     adts_header,
     async_register_audio_view,
@@ -37,7 +43,7 @@ from custom_components.nanit.log_redaction import (
     async_remove_stream_token_filter,
 )
 
-from .test_local_stream import _entity, _entry, _local_entry
+from .test_local_stream import _camera_state, _entity, _entry, _local_entry
 
 ASC_LC_16K_MONO = bytes.fromhex("1408")
 
@@ -192,9 +198,19 @@ async def test_audio_streams_adts_from_the_local_push(
     client = await hass_client()
     video = Tag(TAG_VIDEO, 0, b"\x17\x01\x00\x00\x00video")
     feed = _feed_once_subscribed(channel, [header, video, *frames])
+    send_buffers: list[int] = []
 
-    response = await client.get("/api/nanit/audio/camera.nursery")
+    def limit(transport: Any) -> None:
+        _limit_send_buffer(transport)
+        sock = transport.get_extra_info("socket")
+        send_buffers.append(sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF))
+
+    with patch("custom_components.nanit.audio._limit_send_buffer", side_effect=limit):
+        response = await client.get("/api/nanit/audio/camera.nursery")
     assert response.status == 200
+    # Linux doubles the value for its bookkeeping.
+    assert send_buffers
+    assert send_buffers[0] <= 2 * SEND_BUFFER
     assert response.headers["Content-Type"] == "audio/aac"
     data = await response.read()
     await feed
@@ -454,7 +470,7 @@ async def test_audio_skips_stale_gop_frames_after_aac_config_change(
     assert b"stale" not in data
 
 
-async def test_audio_drops_queued_frames_on_stream_reset(
+async def test_audio_keeps_playing_through_a_stream_reset(
     hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
 ) -> None:
     channel = _channel(view_entity)
@@ -465,12 +481,21 @@ async def test_audio_drops_queued_frames_on_stream_reset(
     async def feed() -> None:
         while not channel.consumer_count:
             await asyncio.sleep(0)
+        video = channel.subscribe()
         channel.tag_received(1, header)
         channel.tag_received(1, frames[0])
         await first_sent.wait()
+        await view_entity.async_reset_stream()
+        # The card's reset sends video readers back, and leaves the sound.
+        assert video.closed
+        assert channel.consumer_count == 1
         for frame in frames[1:]:
             channel.tag_received(1, frame)
-        await view_entity.async_reset_stream()
+        while any(sub._queue for sub in channel._subscribers):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        channel.close_subscribers()
 
     task = asyncio.create_task(feed())
     client = await hass_client()
@@ -482,9 +507,128 @@ async def test_audio_drops_queued_frames_on_stream_reset(
         async with asyncio.timeout(2):
             rest = await response.read()
     await task
-    assert rest == b""
+    assert rest == b"".join(f for t in frames[1:] if (f := adts_frame(header, t)) is not None)
     await hass.async_block_till_done()
     assert channel.consumer_count == 0
+
+
+async def test_audio_keeps_playing_across_a_new_publisher(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+    _publish_on_start(view_entity)
+    header, frames = _aac_tags(2)
+    first_sent = asyncio.Event()
+
+    async def feed() -> None:
+        while not channel.consumer_count:
+            await asyncio.sleep(0)
+        channel.tag_received(1, header)
+        channel.tag_received(1, frames[0])
+        await first_sent.wait()
+        channel.publish_started(2, "192.168.1.20", lambda: None)
+        channel.tag_received(2, header)
+        channel.tag_received(2, frames[1])
+        while any(sub._queue for sub in channel._subscribers):
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        channel.close_subscribers()
+
+    task = asyncio.create_task(feed())
+    client = await hass_client()
+    async with client.get("/api/nanit/audio/camera.nursery") as response:
+        assert response.status == 200
+        first = await response.content.readany()
+        assert first == adts_frame(header, frames[0])
+        first_sent.set()
+        async with asyncio.timeout(2):
+            rest = await response.read()
+    await task
+    assert rest == adts_frame(header, frames[1])
+
+
+async def test_audio_listener_is_dropped_when_the_sound_stops(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+    _publish_on_start(view_entity)
+    header, frames = _aac_tags(2)
+    first_sent = asyncio.Event()
+
+    async def feed() -> None:
+        while not channel.consumer_count:
+            await asyncio.sleep(0)
+        channel.tag_received(1, header)
+        channel.tag_received(1, frames[0])
+        await first_sent.wait()
+        # The video keeps coming, the sound does not.
+        channel.tag_received(1, Tag(TAG_VIDEO, 0, b"\x17\x01\x00\x00\x00video"))
+
+    task = asyncio.create_task(feed())
+    client = await hass_client()
+    with patch("custom_components.nanit.audio.SILENCE_TIMEOUT", 0.05):
+        async with client.get("/api/nanit/audio/camera.nursery") as response:
+            assert response.status == 200
+            first = await response.content.readany()
+            assert first == adts_frame(header, frames[0])
+            first_sent.set()
+            async with asyncio.timeout(2):
+                with contextlib.suppress(aiohttp.ClientPayloadError):
+                    await response.read()
+    await task
+    await hass.async_block_till_done()
+    assert channel.consumer_count == 0
+    assert channel.publishing
+
+
+async def test_audio_is_unavailable_when_the_camera_sleeps_during_the_start(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+
+    async def start() -> bool:
+        channel.publish_started(1, "192.168.1.20", lambda: None)
+        view_entity.coordinator.data = _camera_state(sleep_mode=True)
+        return True
+
+    channel.start_callback = start
+    client = await hass_client()
+    with patch.object(channel, "subscribe", wraps=channel.subscribe) as subscribe:
+        response = await client.get("/api/nanit/audio/camera.nursery")
+    assert response.status == 503
+    subscribe.assert_not_called()
+    assert channel.consumer_count == 0
+
+
+def test_limit_send_buffer_tolerates_missing_or_failing_sockets() -> None:
+    _limit_send_buffer(None)
+    _limit_send_buffer(MagicMock(get_extra_info=MagicMock(return_value=None)))
+    closed = MagicMock()
+    closed.get_extra_info.return_value.setsockopt.side_effect = OSError
+    _limit_send_buffer(closed)
+    closed.get_extra_info.return_value.setsockopt.assert_called_once_with(
+        socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER
+    )
+
+
+async def test_audio_plays_from_a_signed_path(
+    hass: HomeAssistant, hass_client_no_auth: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+    _publish_on_start(view_entity)
+    header, frames = _aac_tags(2)
+    # What a speaker gets for play_media with the plain path.
+    url = async_process_play_media_url(
+        hass, "/api/nanit/audio/camera.nursery", allow_relative_url=True
+    )
+    assert "authSig=" in url
+    client = await hass_client_no_auth()
+    feed = _feed_once_subscribed(channel, [header, *frames])
+    response = await client.get(URL(url, encoded=True))
+    assert response.status == 200
+    assert await response.read()
+    await feed
 
 
 async def test_audio_stops_when_entity_is_removed(

@@ -74,7 +74,10 @@ _DATA_KEY = f"{DOMAIN}_stream_token_filter"
 
 def _mask_audio_query(match: re.Match[str]) -> str:
     if "/api/nanit/audio/" in unquote(match.group(1)):
-        return f"{match.group(1)}{_REDACTED}"
+        # A closing quote is the log line's (aiohttp quotes the Referer), and
+        # no token or signature ends in one.
+        quote = '"' if match.group(0).endswith('"') else ""
+        return f"{match.group(1)}{_REDACTED}{quote}"
     return match.group(0)
 
 

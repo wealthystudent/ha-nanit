@@ -846,6 +846,7 @@ async def test_audio_access_log_masks_the_token_and_signature(
             assert signature not in text
         referer = record.__dict__["request_header"]["Referer"]
         assert referer == "http://ha.local:8123/api/nanit/audio/camera.nursery?***"
+        assert f'"{referer}"' in record.getMessage()
 
 
 async def test_audio_stops_when_entity_is_removed(

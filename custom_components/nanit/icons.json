@@ -71,6 +71,24 @@
       },
       "sleep_state_since": {
         "default": "mdi:clock-start"
+      },
+      "wake_window_start": {
+        "default": "mdi:weather-sunset-up"
+      },
+      "woke_for_the_day": {
+        "default": "mdi:white-balance-sunny"
+      },
+      "bedtime": {
+        "default": "mdi:weather-night"
+      },
+      "night_sleep": {
+        "default": "mdi:sleep"
+      },
+      "naps_today": {
+        "default": "mdi:baby-face-outline"
+      },
+      "nap_sleep_today": {
+        "default": "mdi:timer-sand"
       }
     },
     "binary_sensor": {

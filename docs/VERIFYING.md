@@ -104,6 +104,7 @@ them.
 | Check | What | Required |
 |-------|------|----------|
 | `CI OK` | lint, types, both test suites, card and protobuf drift, workflow lint, hassfest | yes |
+| `Security Scan` | what the PR adds, read as data by the base branch's `tools/security_scan.py`: fails on hidden Unicode, packages from outside PyPI or npm, a locked hash that changed without a version bump, binaries, symlinks and `.pth` files; lists everything else a reviewer must read in its job summary | yes |
 | `PR Metadata` | conventional title, `## Changelog`, `## How I tested this` with a filled-in live test and a receipt that passed, `## AI use`, every commit verified by GitHub, no AI co-author trailers | yes |
 
 PRs from bots (Dependabot) skip the testing and AI use sections, and so do
@@ -133,6 +134,13 @@ verify branch` before you push instead.
 - `PR Metadata` already proves that every commit is verified, and CI that
   the checks pass on the head commit. It only warns when the receipt is
   missing or from another commit; ask for a fresh one when it matters.
-- Rerun `just verify` on the branch only for authors with merged PRs here. A
-  newcomer's tests run as you, with your GitHub token in reach (see the
-  `review-prs` skill).
+- Every PR gets the malicious change review in
+  [section 25 of the security checklist](SECURITY_AUDIT_CHECKLIST.md#25-malicious-contribution-review),
+  whoever wrote it, maintainers included. Read every line of the diff and
+  every finding in the `Security Scan` summary.
+- Review from the diff before running anything. `just verify`, the tests and
+  `just dev` run the PR's code as you, with your GitHub token and Home
+  Assistant in reach. Run them only after the diff is read, and never start
+  an agent inside a PR checkout whose `.claude/` or hooks you haven't read.
+- `main` needs an approval from a code owner who didn't write the PR, and
+  the paths `.github/CODEOWNERS` gives the owner need the owner.

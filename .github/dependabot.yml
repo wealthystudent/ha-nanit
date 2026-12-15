@@ -4,6 +4,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # A malicious release is usually caught and pulled within days; don't
+    # propose a version younger than a week. Security updates skip this.
+    cooldown:
+      default-days: 7
     # Conventional PR titles: they become the squash commit on main.
     commit-message:
       prefix: chore
@@ -16,6 +20,10 @@ updates:
     directory: /
     schedule:
       interval: monthly
+    # A malicious release is usually caught and pulled within days; don't
+    # propose a version younger than a week. Security updates skip this.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope
@@ -29,6 +37,10 @@ updates:
     directory: /frontend
     schedule:
       interval: monthly
+    # A malicious release is usually caught and pulled within days; don't
+    # propose a version younger than a week. Security updates skip this.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 0
     commit-message:
       prefix: chore

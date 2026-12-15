@@ -5,8 +5,9 @@ Single entry point for the release lifecycle:
   create PR → label → merge (publishes a beta automatically) → release stable
 
 Stable releases are owner only: the tag ruleset restricts stable tags and
-the release-stable environment needs the owner's approval, which this CLI
-gives for you after dispatching.
+the release-stable environment needs the owner's approval. Every release,
+betas included, also waits for the owner at the pypi environment before
+anything reaches PyPI or HACS. This CLI gives both approvals for you.
 
 Usage: python tools/release-cli.py
        just release
@@ -28,6 +29,7 @@ import verify
 try:
     from rich import box
     from rich.console import Console
+    from rich.markup import escape
     from rich.panel import Panel
     from rich.prompt import Confirm, Prompt
     from rich.table import Table
@@ -43,6 +45,8 @@ REPO_NAME = "ha-nanit"
 RELEASE_WORKFLOW = "release.yaml"
 RELEASE_RUN_NAME = "Release {tag}"  # run-name in release.yaml
 STABLE_ENVIRONMENT = "release-stable"
+PUBLISH_ENVIRONMENT = "pypi"  # every release waits here for the owner
+GATE_WAIT_SECONDS = 15 * 60  # the pypi gate opens after the CI gate and build
 MAIN_BRANCH = "main"
 
 # ─── Data model ──────────────────────────────────────────────────────
@@ -155,6 +159,17 @@ async def sh_ok(*args: str) -> bool:
     )
     await proc.communicate()
     return proc.returncode == 0
+
+
+async def sh_result(*args: str) -> tuple[bool, str]:
+    """Run a command, returning (succeeded, stripped stdout)."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await proc.communicate()
+    return proc.returncode == 0, stdout.decode().strip()
 
 
 # ─── State fetching ──────────────────────────────────────────────────
@@ -395,6 +410,11 @@ def build_menu(state: State) -> list[MenuItem]:
     if state.promotable_versions and state.is_admin:
         items.append(MenuItem("s", "Release stable", "ship to production", "release_stable"))
 
+    if state.is_admin:
+        items.append(
+            MenuItem("a", "Approve release", "publish a beta or stable that waits", "approve")
+        )
+
     items.append(MenuItem("v", "View releases", "release history & status", "view_releases"))
     items.append(MenuItem("r", "Retry pipeline", "re-trigger failed release workflow", "retry"))
 
@@ -575,7 +595,8 @@ async def action_merge_pr(state: State) -> None:
         console.print("  [green]✓[/] PR merged")
         if state.pr_has_release_label:
             console.print(
-                "  [dim]auto-beta.yaml tags and publishes shortly. Refresh to see the beta.[/]"
+                "  [dim]auto-beta.yaml tags it shortly; it publishes once the owner approves "
+                "it (a) Approve release).[/]"
             )
     else:
         console.print("  [red]✗ Failed to merge. Check CI status and approvals.[/]")
@@ -618,19 +639,13 @@ async def action_release_stable(state: State) -> None:
     if not await sh_ok("git", "cat-file", "-e", f"{sha}:uv.lock"):
         console.print("  [red]✗ That commit predates the uv pipeline and can't be released.[/]")
         return
-    reviewers = await sh(
-        "gh",
-        "api",
-        f"repos/{state.repo}/environments/{STABLE_ENVIRONMENT}",
-        "--jq",
-        '[.protection_rules[] | select(.type == "required_reviewers")] | length',
-    )
-    if not reviewers.isdigit() or int(reviewers) < 1:
-        console.print(
-            f"  [red]✗ The {STABLE_ENVIRONMENT} environment has no required reviewer, "
-            "so release.yaml would refuse this tag (see docs/RELEASING.md).[/]"
-        )
-        return
+    for environment in (STABLE_ENVIRONMENT, PUBLISH_ENVIRONMENT):
+        if not await _has_reviewer(state, environment):
+            console.print(
+                f"  [red]✗ The {environment} environment has no required reviewer, "
+                "so release.yaml would refuse this tag (see docs/RELEASING.md).[/]"
+            )
+            return
 
     if not Confirm.ask("\n  Confirm release?"):
         return
@@ -647,7 +662,19 @@ async def action_release_stable(state: State) -> None:
 
     if not await _dispatch(f"v{ver}"):
         return
-    await _approve_stable(state, f"v{ver}")
+    await _approve_gates(state, f"v{ver}")
+
+
+async def _has_reviewer(state: State, environment: str) -> bool:
+    """Whether an environment has a required reviewer (release.yaml fails closed without)."""
+    reviewers = await sh(
+        "gh",
+        "api",
+        f"repos/{state.repo}/environments/{environment}",
+        "--jq",
+        '[.protection_rules[] | select(.type == "required_reviewers")] | length',
+    )
+    return reviewers.isdigit() and int(reviewers) >= 1
 
 
 async def _dispatch(tag: str) -> bool:
@@ -663,52 +690,110 @@ async def _dispatch(tag: str) -> bool:
     return ok
 
 
-async def _approve_stable(state: State, tag: str) -> None:
-    """Approve the release-stable gate of the run just dispatched for tag."""
-    title = RELEASE_RUN_NAME.format(tag=tag)
-    with console.status("  [bold]Waiting for the stable approval gate..."):
-        for _ in range(40):  # ~2 minutes
-            await asyncio.sleep(3)
-            runs = json.loads(
-                await sh(
-                    "gh",
-                    "run",
-                    "list",
-                    "--workflow",
-                    RELEASE_WORKFLOW,
-                    "--limit",
-                    "10",
-                    "--json",
-                    "databaseId,displayTitle,status,url",
-                )
-                or "[]"
+async def _release_runs() -> list[dict[str, Any]]:
+    """Recent runs of the release workflow."""
+    return list(
+        json.loads(
+            await sh(
+                "gh",
+                "run",
+                "list",
+                "--workflow",
+                RELEASE_WORKFLOW,
+                "--limit",
+                "20",
+                "--json",
+                "databaseId,displayTitle,status,url,createdAt",
             )
-            # Skip finished runs of the same tag (earlier attempts or retries).
-            run = next(
-                (r for r in runs if r["displayTitle"] == title and r["status"] != "completed"),
-                None,
-            )
-            if not run:
-                continue
-            pending = json.loads(
-                await sh(
-                    "gh",
-                    "api",
-                    f"repos/{state.repo}/actions/runs/{run['databaseId']}/pending_deployments",
-                )
-                or "[]"
-            )
-            env_ids = [str(p["environment"]["id"]) for p in pending]
-            if env_ids:
-                break
-        else:
-            console.print("  [yellow]Gate not reached yet. Approve it from the Actions tab.[/]")
-            return
+            or "[]"
+        )
+    )
 
+
+async def _pending(state: State, run_id: int) -> list[dict[str, Any]]:
+    """The gates a run waits on, each with its environment."""
+    return list(
+        json.loads(
+            await sh("gh", "api", f"repos/{state.repo}/actions/runs/{run_id}/pending_deployments")
+            or "[]"
+        )
+    )
+
+
+COMMIT_PREVIEW_LIMIT = 30
+
+
+async def _show_contents(tag: str) -> bool:
+    """What a release ships: its commits since the stable before it.
+
+    False when it cannot show them for the tag on origin: nothing is approved then.
+    """
+    ref = f"refs/tags/{tag}"
+    has_tag, local = await sh_result("git", "rev-parse", "--verify", "--quiet", ref)
+    if not has_tag:
+        fetched, _ = await sh_result("git", "fetch", "origin", "tag", tag, "--quiet")
+        if fetched:
+            has_tag, local = await sh_result("git", "rev-parse", "--verify", "--quiet", ref)
+        if not has_tag:
+            console.print(
+                f"  [red]✗ Could not fetch tag {tag} from origin; cannot list commits.[/]"
+            )
+            return False
+    # The run builds what the tag points at on origin now, so list that or nothing.
+    ok_remote, remote = await sh_result("git", "ls-remote", "origin", ref)
+    remote_oid = next(
+        (line.split()[0] for line in remote.splitlines() if line.split()[1:] == [ref]), ""
+    )
+    if not ok_remote or not remote_oid:
+        console.print(f"  [red]✗ Could not read tag {tag} on origin; cannot list commits.[/]")
+        return False
+    if remote_oid != local:
+        console.print(
+            f"  [red]✗ Tag {tag} here is not the one on origin, which the run builds. "
+            f"Check why it moved before approving.[/]"
+        )
+        return False
+    # The newest stable among the tag's ancestors, as release_notes.py finds it.
+    ok_prev, previous = await sh_result(
+        "git",
+        "describe",
+        "--tags",
+        "--abbrev=0",
+        "--match",
+        "v[0-9]*.[0-9]*.[0-9]*",
+        "--exclude",
+        "*-*",
+        f"{local}^",
+    )
+    if not ok_prev or not STABLE_RE.match(previous):
+        previous = ""
+    span = f"{previous}..{local}" if previous else local
+    ok_log, log = await sh_result(
+        "git", "log", "--oneline", "--no-decorate", "-n", str(COMMIT_PREVIEW_LIMIT + 1), span
+    )
+    if not ok_log:
+        console.print(f"  [red]✗ Could not list commits for {span}.[/]")
+        return False
+    lines = log.splitlines()
+    truncated = len(lines) > COMMIT_PREVIEW_LIMIT
+    shown = lines[:COMMIT_PREVIEW_LIMIT]
+    console.print(f"  [bold]{tag}[/] contains, since {previous or 'the start'}:")
+    for line in shown or ["(nothing new)"]:
+        console.print(f"    [dim]{escape(line)}[/]")
+    if truncated:
+        console.print(f"    [dim]… truncated to {COMMIT_PREVIEW_LIMIT} commits[/]")
+    return True
+
+
+async def _approve(
+    state: State, run: dict[str, Any], tag: str, gates: list[dict[str, Any]]
+) -> bool:
+    """Ask, then approve the given gates of a run. False when left pending."""
+    names = ", ".join(sorted(g["environment"]["name"] for g in gates))
     console.print(f"  Run: [dim]{run['url']}[/]")
-    if not Confirm.ask(f"  Approve publishing [bold]{tag}[/] as stable?"):
+    if not Confirm.ask(f"  Approve [bold]{names}[/] for [bold]{tag}[/]?"):
         console.print("  [yellow]Left pending. Approve or reject it from the Actions tab.[/]")
-        return
+        return False
     args = [
         "gh",
         "api",
@@ -716,13 +801,87 @@ async def _approve_stable(state: State, tag: str) -> None:
         "POST",
         f"repos/{state.repo}/actions/runs/{run['databaseId']}/pending_deployments",
     ]
-    for env_id in env_ids:
-        args += ["-F", f"environment_ids[]={env_id}"]
+    for gate in gates:
+        args += ["-F", f"environment_ids[]={gate['environment']['id']}"]
     args += ["-f", "state=approved", "-f", "comment=Approved from just release"]
     if await sh_ok(*args):
-        console.print(f"  [green]✓[/] Approved → CI gate, PyPI, then the GitHub release for {tag}")
-    else:
-        console.print("  [red]✗ Approval failed. Approve it from the Actions tab.[/]")
+        console.print(f"  [green]✓[/] Approved {names}")
+        return True
+    console.print("  [red]✗ Approval failed. Approve it from the Actions tab.[/]")
+    return False
+
+
+async def _approve_gates(state: State, tag: str, wanted: set[str] | None = None) -> None:
+    """Approve each gate of the run just dispatched for tag, as it opens.
+
+    A stable waits at release-stable before its CI gate, then every release at
+    pypi after the build, so the second gate opens minutes after the first.
+    """
+    title = RELEASE_RUN_NAME.format(tag=tag)
+    if wanted is None:
+        wanted = {PUBLISH_ENVIRONMENT} | ({STABLE_ENVIRONMENT} if STABLE_RE.match(tag) else set())
+        if not await _show_contents(tag):
+            console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
+            return
+    while wanted:
+        found: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+        with console.status(f"  [bold]Waiting for the {' and '.join(sorted(wanted))} gate..."):
+            for _ in range(GATE_WAIT_SECONDS // 5):
+                await asyncio.sleep(5)
+                run = next(
+                    (
+                        r
+                        for r in await _release_runs()
+                        if r["displayTitle"] == title and r["status"] != "completed"
+                    ),
+                    None,
+                )
+                if not run:
+                    continue
+                gates = [
+                    g
+                    for g in await _pending(state, run["databaseId"])
+                    if g["environment"]["name"] in wanted
+                ]
+                if gates:
+                    found = (run, gates)
+                    break
+        if not found:
+            console.print("  [yellow]Gate not reached yet. Approve it from the Actions tab.[/]")
+            return
+        run, gates = found
+        if not await _approve(state, run, tag, gates):
+            return
+        wanted -= {g["environment"]["name"] for g in gates}
+    console.print(f"  [green]✓[/] {tag} publishes to PyPI, then the GitHub release HACS uses")
+
+
+async def action_approve(state: State) -> None:
+    """Approve a release that waits at a gate (betas wait at pypi)."""
+    with console.status("  [bold]Looking for waiting releases..."):
+        runs = [r for r in await _release_runs() if r["status"] == "waiting"]
+        waiting = [(r, await _pending(state, r["databaseId"])) for r in runs]
+    waiting = [(r, g) for r, g in waiting if g]
+    if not waiting:
+        console.print("  [dim]No release is waiting for approval.[/]")
+        return
+
+    console.print("\n  [bold]Waiting for approval:[/]")
+    for i, (run, gates) in enumerate(waiting, 1):
+        names = ", ".join(sorted(g["environment"]["name"] for g in gates))
+        console.print(f"    [cyan]{i})[/]  {run['displayTitle']}  [dim]({names})[/]")
+    choice = Prompt.ask(
+        "\n  [bold]Approve which[/]", choices=[str(i) for i in range(1, len(waiting) + 1)]
+    )
+    run, gates = waiting[int(choice) - 1]
+    tag = run["displayTitle"].removeprefix("Release ").strip()
+    if not await _show_contents(tag):
+        console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
+        return
+    if await _approve(state, run, tag, gates) and STABLE_RE.match(tag):
+        names = {g["environment"]["name"] for g in gates}
+        if PUBLISH_ENVIRONMENT not in names:
+            await _approve_gates(state, tag, {PUBLISH_ENVIRONMENT})
 
 
 async def action_view_releases(state: State) -> None:
@@ -790,8 +949,8 @@ async def action_retry(state: State) -> None:
     if not Confirm.ask(f"  Re-run {RELEASE_WORKFLOW} for [bold]{tag}[/]?"):
         return
 
-    if await _dispatch(tag) and STABLE_RE.match(tag) and state.is_admin:
-        await _approve_stable(state, tag)
+    if await _dispatch(tag) and state.is_admin:
+        await _approve_gates(state, tag)
 
 
 # ─── Main loop ───────────────────────────────────────────────────────
@@ -801,6 +960,7 @@ ACTIONS: dict[str, Any] = {
     "tag_pr": action_tag_pr,
     "merge_pr": action_merge_pr,
     "release_stable": action_release_stable,
+    "approve": action_approve,
     "view_releases": action_view_releases,
     "retry": action_retry,
 }

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from urllib.parse import unquote
 
 from homeassistant.core import HomeAssistant, callback
 
@@ -33,6 +34,12 @@ STREAM_LOGGERS = (
     # camera takes a still from the live stream.
     "haffmpeg.core",
 )
+# A refused or filtered request is logged with its URL, and an audio URL may
+# carry the camera's access token or a signature (#178).
+BAN_LOGGER = "homeassistant.components.http.ban"
+HTTP_FILTER_LOGGER = "homeassistant.components.http.security_filter"
+# aiohttp's access log, off unless a user turns it on, logs every request line.
+ACCESS_LOGGER = "aiohttp.access"
 
 # The baby uid has no dots, and the token is a JWT: base64url segments joined by
 # dots. The host may carry a port, and the slashes may be percent-encoded.
@@ -54,16 +61,45 @@ _LOCAL_FLV_SECRET = re.compile(
 _LOCAL_PUSH_KEY = re.compile(
     r"(rtmps?://(?!media-secured\.nanit\.com)[^/\s]+/nanit/)[A-Za-z0-9_\-]+", re.IGNORECASE
 )
+# The audio endpoint's whole query: ?token= or a signed path's authSig=. A
+# path or query may hold a literal quote, so only whitespace ends it, and the
+# logged path may keep escapes that the router decodes (%61udio). A match
+# starts only at a word's start, so a long URL is scanned once.
+_URL_QUERY = re.compile(r"(?<!\S)(\S*?\?)\S+")
 _REDACTED = "***"
+_MAX_UNQUOTE = 4
 _FORMATTER = logging.Formatter()
 
 _DATA_KEY = f"{DOMAIN}_stream_token_filter"
+
+
+def _fully_unquoted(text: str) -> str | None:
+    """Undo nested percent-encoding, or None if it is nested deeper than we look."""
+    for _ in range(_MAX_UNQUOTE):
+        decoded = unquote(text)
+        if decoded == text:
+            return text
+        text = decoded
+    return None
+
+
+def _mask_audio_query(match: re.Match[str]) -> str:
+    # The whole span: an audio URL can also sit, encoded, inside another URL's
+    # query. Encoding nested deeper than we look is masked too.
+    decoded = _fully_unquoted(match.group(0))
+    if decoded is None or "/api/nanit/audio/" in decoded:
+        # A closing quote is the log line's (aiohttp quotes the Referer), and
+        # no token or signature ends in one.
+        quote = '"' if match.group(0).endswith('"') else ""
+        return f"{match.group(1)}{_REDACTED}{quote}"
+    return match.group(0)
 
 
 def redact_stream_token(text: str) -> str:
     """Mask the access token in any Nanit stream URL in ``text``."""
     text = _STREAM_TOKEN.sub(rf"\g<1>{_REDACTED}", text)
     text = _LOCAL_FLV_SECRET.sub(rf"\g<1>{_REDACTED}", text)
+    text = _URL_QUERY.sub(_mask_audio_query, text)
     return _LOCAL_PUSH_KEY.sub(rf"\g<1>{_REDACTED}", text)
 
 
@@ -81,6 +117,17 @@ class StreamTokenFilter(logging.Filter):
         if redacted != message:
             record.msg = redacted
             record.args = None
+        # aiohttp's access log also passes the request line as a structured field.
+        line = getattr(record, "first_request_line", None)
+        if isinstance(line, str):
+            record.first_request_line = redact_stream_token(line)
+        # And logged request headers such as Referer, which may hold an audio URL.
+        headers = getattr(record, "request_header", None)
+        if isinstance(headers, dict):
+            record.request_header = {
+                name: redact_stream_token(value) if isinstance(value, str) else value
+                for name, value in headers.items()
+            }
         if record.exc_info and not record.exc_text:
             # Format the traceback now, so handlers reuse the redacted copy.
             record.exc_text = _FORMATTER.formatException(record.exc_info)
@@ -112,6 +159,17 @@ def async_remove_stream_token_filter(hass: HomeAssistant, entry_id: str) -> None
     hass.data.pop(_DATA_KEY, None)
     for name in STREAM_LOGGERS:
         logging.getLogger(name).removeFilter(_FILTER)
+
+
+@callback
+def async_mask_audio_urls_in_ban_log() -> None:
+    """Mask audio URLs in the HTTP logs, for as long as the audio view is registered.
+
+    Not tied to an entry: the view stays until Home Assistant stops, and a
+    player retrying its URL while the entry reloads is refused and logged.
+    """
+    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER, ACCESS_LOGGER):
+        logging.getLogger(name).addFilter(_FILTER)
 
 
 def camera_stream_logger(entity_id: str) -> str:

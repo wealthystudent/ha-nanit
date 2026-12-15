@@ -856,6 +856,39 @@ class TestChannel:
         assert sub.closed
         assert ch.consumer_count == 0
 
+    async def test_subscriber_max_bytes_drops_only_that_subscriber(self) -> None:
+        ch = _live_channel()
+        small = ch.subscribe(audio_only=True, replay_gop=False, max_bytes=len(AAC_FRAME) * 3)
+        default = ch.subscribe(audio_only=True, replay_gop=False)
+        for i in range(3):
+            ch.tag_received(1, Tag(TAG_AUDIO, BASE_TS + i, AAC_FRAME))
+        assert not small.closed
+        ch.tag_received(1, Tag(TAG_AUDIO, BASE_TS + 3, AAC_FRAME))
+        assert small.closed
+        assert not default.closed
+        assert ch.consumer_count == 1
+
+    async def test_subscriber_over_its_cap_on_replay_is_never_attached(self) -> None:
+        ch = _live_channel()
+        ch.tag_received(1, Tag(TAG_VIDEO, BASE_TS, KEYFRAME))
+        ch.tag_received(1, Tag(TAG_VIDEO, BASE_TS + 1, bytes([0x27, 0x01, 0, 0, 0]) + b"rest"))
+        counts: list[int] = []
+        ch.on_consumers_changed = counts.append
+        sub = ch.subscribe(max_bytes=len(KEYFRAME))
+        assert counts == []
+        assert sub.closed
+        assert ch.consumer_count == 0
+        assert await sub.get() is None
+
+    async def test_new_publisher_marker_respects_the_subscriber_cap(self) -> None:
+        ch = _live_channel()
+        sub = ch.subscribe(audio_only=True, replay_gop=False, max_bytes=len(AAC_FRAME))
+        ch.tag_received(1, Tag(TAG_AUDIO, BASE_TS, AAC_FRAME))
+        assert not sub.closed
+        ch.publish_started(2, None, lambda: None)
+        assert sub.closed
+        assert ch.consumer_count == 0
+
     async def test_new_publisher_closes_existing_subscribers(self) -> None:
         ch = _live_channel()
         sub = ch.subscribe()
@@ -884,6 +917,74 @@ class TestChannel:
         await started.wait()
         ch.close()
         assert await waiter is False
+
+    async def test_subscribe_without_gop_replay(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        ch.publish_started(1, "127.0.0.1", lambda: None)
+        ch.tag_received(1, Tag(TAG_VIDEO, 0, KEYFRAME))
+        ch.tag_received(1, Tag(TAG_AUDIO, 20, AAC_FRAME))
+        sub = ch.subscribe(audio_only=True, replay_gop=False)
+        live = Tag(TAG_AUDIO, 40, b"\xaf\x01live")
+        ch.tag_received(1, live)
+        assert await sub.get() == live
+        sub.close()
+
+    async def test_close_audio_only_subscribers_keeps_video(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        video = ch.subscribe()
+        audio = ch.subscribe(audio_only=True, replay_gop=False)
+        ch.close_subscribers(video=False)
+        assert await audio.get() is None
+        assert not video.closed
+        assert ch.consumer_count == 1
+        video.close()
+
+    async def test_close_video_subscribers_keeps_audio_only(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        video = ch.subscribe()
+        audio = ch.subscribe(audio_only=True, replay_gop=False)
+        ch.close_subscribers(audio=False)
+        assert await video.get() is None
+        assert not audio.closed
+        assert ch.consumer_count == 1
+        audio.close()
+
+    async def test_new_publisher_keeps_audio_only_subscribers(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        ch.publish_started(1, "127.0.0.1", lambda: None)
+        old_header = Tag(TAG_AUDIO, 0, b"\xaf\x00\x14\x08")
+        ch.tag_received(1, old_header)
+        video = ch.subscribe()
+        audio = ch.subscribe(audio_only=True, replay_gop=False)
+        ch.publish_started(2, "127.0.0.1", lambda: None)
+        assert video.closed
+        assert not audio.closed
+        # An empty header marks the boundary, then the new push's header
+        # reaches the listener ahead of its frames, even when it is the same.
+        ch.tag_received(2, old_header)
+        frame = Tag(TAG_AUDIO, 20, b"\xaf\x01fresh")
+        ch.tag_received(2, frame)
+        boundary = await audio.get()
+        assert boundary is not None
+        assert boundary.is_aac_header
+        assert boundary.body == b"\xaf\x00"
+        assert await audio.get() == old_header
+        assert await audio.get() == frame
+        audio.close()
+
+    async def test_slow_subscriber_dropped_on_changing_aac_headers(self) -> None:
+        ch = StreamChannel("cam1", KEY)
+        ch.publish_started(1, "127.0.0.1", lambda: None)
+        sub = ch.subscribe(audio_only=True, replay_gop=False)
+        # Alternate two large AAC sequence headers so every tag is treated as a change.
+        first = b"\xaf\x00" + b"a" * (1024 * 1024)
+        second = b"\xaf\x00" + b"b" * (1024 * 1024)
+        for i in range(10):
+            ch.tag_received(1, Tag(TAG_AUDIO, i, first if i % 2 == 0 else second))
+            if sub.closed:
+                break
+        assert sub.closed
+        assert ch.consumer_count == 0
 
 
 # ----------------------------------------------------------------------

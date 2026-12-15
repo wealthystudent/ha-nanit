@@ -733,6 +733,50 @@ async def test_audio_listener_is_dropped_when_its_socket_stalls(
     await feed
 
 
+async def test_audio_listener_is_dropped_when_it_falls_behind(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+    _publish_on_start(view_entity)
+    header, frames = _aac_tags(60)
+    stop = asyncio.Event()
+
+    async def feed_faster_than_drained() -> None:
+        while not channel.consumer_count:
+            await asyncio.sleep(0)
+        channel.tag_received(1, header)
+        for frame in frames:
+            if stop.is_set():
+                return
+            channel.tag_received(1, frame)
+            await asyncio.sleep(0.001)
+        # The push stays up, so only the backlog can end the listener.
+        await stop.wait()
+
+    feed = asyncio.create_task(feed_faster_than_drained())
+
+    async def slow_drain(self: StreamWriter) -> None:
+        # Each drain finishes well inside WRITE_TIMEOUT, just too slowly.
+        if isinstance(self.protocol, RequestHandler):
+            await asyncio.sleep(0.02)
+
+    client = await hass_client()
+    backlog = len(adts_frame(header, frames[0]) or b"") * 5
+    with (
+        patch.object(StreamWriter, "drain", slow_drain),
+        patch("custom_components.nanit.audio.AUDIO_BACKLOG", backlog),
+    ):
+        async with asyncio.timeout(2):
+            with contextlib.suppress(aiohttp.ClientError):
+                async with client.get("/api/nanit/audio/camera.nursery") as response:
+                    await response.read()
+            while channel.consumer_count:
+                await asyncio.sleep(0.01)
+    stop.set()
+    await feed
+    assert channel.publishing
+
+
 def test_limit_send_buffer_tolerates_missing_or_failing_sockets() -> None:
     _limit_send_buffer(None)
     no_socket = MagicMock(spec=asyncio.Transport)

@@ -681,15 +681,17 @@ async def test_audio_stops_when_the_push_stays_away_past_the_grace(
     assert channel.consumer_count == 0
 
 
-async def test_turning_on_a_camera_that_is_on_keeps_the_audio(
+async def test_turning_on_a_camera_that_is_on_keeps_the_audio_and_video(
     hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
 ) -> None:
     view_entity._camera.async_set_settings = AsyncMock()
     channel = _channel(view_entity)
 
     async def turn_on() -> None:
+        viewer = channel.subscribe()
         await view_entity.async_turn_on()
-        assert channel.consumer_count == 1
+        assert not viewer.closed
+        assert channel.consumer_count == 2
         channel.close_subscribers()
 
     assert await _listen_until_ended(hass_client, view_entity, turn_on) == b""

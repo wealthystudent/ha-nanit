@@ -160,6 +160,19 @@ def test_redact_handles_other_url_spellings(url: str, masked: str) -> None:
     assert redact_stream_token(f"Error opening input: {url}") == f"Error opening input: {masked}"
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"http://ha.local/page?next=/api/nanit/audio/camera.nursery?token={TOKEN}",
+        f"http://ha.local/page?next=%2Fapi%2Fnanit%2Faudio%2Fcamera.nursery%3Ftoken%3D{TOKEN}",
+    ],
+)
+def test_redact_masks_an_audio_url_inside_another_query(url: str) -> None:
+    redacted = redact_stream_token(f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"')
+    assert TOKEN not in redacted
+    assert '"http://ha.local/page?***" "speaker"' in redacted
+
+
 def test_redact_leaves_other_text_alone() -> None:
     message = "Error from stream worker: rtsp://192.168.1.10/live timed out"
     assert redact_stream_token(message) == message

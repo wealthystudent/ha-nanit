@@ -1119,7 +1119,11 @@ async def test_turn_on_cancels_a_running_grab_only_when_asleep(
 
         if asleep:
             entity.coordinator.data = _camera_state(sleep_mode=True)
+            entity._cached_stream_source = URL
         await entity.async_turn_on()
+        if asleep:
+            # Waking drops the stream from before the sleep.
+            assert entity._cached_stream_source is None
         release.set()
         await _settle(hass, entity)
 

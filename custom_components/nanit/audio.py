@@ -177,8 +177,16 @@ class NanitAudioView(CameraView):
             if camera.local_audio_channel() is not channel:
                 # Moved to the cloud or went to sleep while we waited.
                 raise web.HTTPServiceUnavailable
+            # Home Assistant adds its security headers only after the handler
+            # returns, too late for a stream, and this URL may carry a token.
             response = web.StreamResponse(
-                headers={hdrs.CONTENT_TYPE: "audio/aac", hdrs.CACHE_CONTROL: "no-store"}
+                headers={
+                    hdrs.CONTENT_TYPE: "audio/aac",
+                    hdrs.CACHE_CONTROL: "no-store",
+                    "Referrer-Policy": "no-referrer",
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                }
             )
             # The small buffers would stay with a reused connection.
             response.force_close()

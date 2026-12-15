@@ -46,10 +46,13 @@ class Subscription:
     ``get()`` means the subscription was closed.
     """
 
-    def __init__(self, channel: StreamChannel, *, audio_only: bool) -> None:
+    def __init__(
+        self, channel: StreamChannel, *, audio_only: bool, max_bytes: int | None = None
+    ) -> None:
         """Initialize the subscription."""
         self._channel = channel
         self.audio_only = audio_only
+        self._max_bytes = MAX_SUBSCRIBER_BYTES if max_bytes is None else max_bytes
         self._queue: deque[Tag] = deque()
         self._bytes = 0
         self._wakeup = asyncio.Event()
@@ -69,7 +72,7 @@ class Subscription:
         self._queue.append(tag)
         self._bytes += len(tag.body)
         self._wakeup.set()
-        return self._bytes <= MAX_SUBSCRIBER_BYTES
+        return self._bytes <= self._max_bytes
 
     def _offer_header(self, tag: Tag) -> bool:
         """Queue a codec configuration change, ahead of any keyframe gate."""
@@ -78,7 +81,7 @@ class Subscription:
         self._queue.append(tag)
         self._bytes += len(tag.body)
         self._wakeup.set()
-        return self._bytes <= MAX_SUBSCRIBER_BYTES
+        return self._bytes <= self._max_bytes
 
     def _close(self) -> None:
         self.closed = True
@@ -270,9 +273,15 @@ class StreamChannel:
         """Return how many subscribers are attached."""
         return len(self._subscribers)
 
-    def subscribe(self, *, audio_only: bool = False, replay_gop: bool = True) -> Subscription:
-        """Attach a subscriber, primed with the cached GOP when ``replay_gop`` is True."""
-        sub = Subscription(self, audio_only=audio_only)
+    def subscribe(
+        self, *, audio_only: bool = False, replay_gop: bool = True, max_bytes: int | None = None
+    ) -> Subscription:
+        """Attach a subscriber, primed with the cached GOP when ``replay_gop`` is True.
+
+        ``max_bytes`` caps how far behind it may fall before it is dropped,
+        ``MAX_SUBSCRIBER_BYTES`` by default.
+        """
+        sub = Subscription(self, audio_only=audio_only, max_bytes=max_bytes)
         if replay_gop:
             for tag in self._gop:
                 sub._offer(tag)

@@ -32,6 +32,10 @@ WRITE_TIMEOUT = 10.0
 # Kept small so a paused player can't come back on minutes of old sound: at
 # 128 kbit/s the kernel's and asyncio's buffers could hold several minutes.
 SEND_BUFFER = 16 * 1024
+# A listener this far behind is dropped, about 16 seconds at 128 kbit/s. A
+# player that drains slower than the camera pushes would otherwise build up
+# minutes of old sound in its queue, each drain finishing within WRITE_TIMEOUT.
+AUDIO_BACKLOG = 256 * 1024
 # A push without usable AAC answers 503 after this long, rather than holding
 # a silent listener (and the camera's push) open.
 FIRST_FRAME_WAIT = 10.0
@@ -147,7 +151,7 @@ class NanitAudioView(CameraView):
         # removed, its push gone or silent). Live frames only: replaying the
         # cached GOP would wrap pre-reconfiguration audio with the new
         # sequence header.
-        sub = channel.subscribe(audio_only=True, replay_gop=False)
+        sub = channel.subscribe(audio_only=True, replay_gop=False, max_bytes=AUDIO_BACKLOG)
         try:
             config = channel.aac_header
 

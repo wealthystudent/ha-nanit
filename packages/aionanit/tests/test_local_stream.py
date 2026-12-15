@@ -856,6 +856,18 @@ class TestChannel:
         assert sub.closed
         assert ch.consumer_count == 0
 
+    async def test_subscriber_max_bytes_drops_only_that_subscriber(self) -> None:
+        ch = _live_channel()
+        small = ch.subscribe(audio_only=True, replay_gop=False, max_bytes=len(AAC_FRAME) * 3)
+        default = ch.subscribe(audio_only=True, replay_gop=False)
+        for i in range(3):
+            ch.tag_received(1, Tag(TAG_AUDIO, BASE_TS + i, AAC_FRAME))
+        assert not small.closed
+        ch.tag_received(1, Tag(TAG_AUDIO, BASE_TS + 3, AAC_FRAME))
+        assert small.closed
+        assert not default.closed
+        assert ch.consumer_count == 1
+
     async def test_new_publisher_closes_existing_subscribers(self) -> None:
         ch = _live_channel()
         sub = ch.subscribe()

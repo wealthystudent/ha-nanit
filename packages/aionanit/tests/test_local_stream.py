@@ -868,6 +868,24 @@ class TestChannel:
         assert not default.closed
         assert ch.consumer_count == 1
 
+    async def test_subscriber_over_its_cap_on_replay_is_never_attached(self) -> None:
+        ch = _live_channel()
+        ch.tag_received(1, Tag(TAG_VIDEO, BASE_TS, KEYFRAME))
+        ch.tag_received(1, Tag(TAG_VIDEO, BASE_TS + 1, bytes([0x27, 0x01, 0, 0, 0]) + b"rest"))
+        sub = ch.subscribe(max_bytes=len(KEYFRAME))
+        assert sub.closed
+        assert ch.consumer_count == 0
+        assert await sub.get() is None
+
+    async def test_new_publisher_marker_respects_the_subscriber_cap(self) -> None:
+        ch = _live_channel()
+        sub = ch.subscribe(audio_only=True, replay_gop=False, max_bytes=len(AAC_FRAME))
+        ch.tag_received(1, Tag(TAG_AUDIO, BASE_TS, AAC_FRAME))
+        assert not sub.closed
+        ch.publish_started(2, None, lambda: None)
+        assert sub.closed
+        assert ch.consumer_count == 0
+
     async def test_new_publisher_closes_existing_subscribers(self) -> None:
         ch = _live_channel()
         sub = ch.subscribe()

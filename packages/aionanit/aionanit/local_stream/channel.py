@@ -183,7 +183,9 @@ class StreamChannel:
         # An empty AAC header marks where the old push ends, so its config is
         # not applied to the new push's frames before that push sends its own.
         for sub in list(self._subscribers):
-            sub._offer_header(Tag(TAG_AUDIO, 0, _NO_AAC_CONFIG))
+            if not sub._offer_header(Tag(TAG_AUDIO, 0, _NO_AAC_CONFIG)):
+                _LOGGER.debug("Dropping slow subscriber on %s", self.camera_uid)
+                self.unsubscribe(sub)
         self._publisher_id = publisher_id
         self._abort_publisher = abort
         self.publisher_peer = peer
@@ -284,7 +286,12 @@ class StreamChannel:
         sub = Subscription(self, audio_only=audio_only, max_bytes=max_bytes)
         if replay_gop:
             for tag in self._gop:
-                sub._offer(tag)
+                if not sub._offer(tag):
+                    # Behind before it starts: never attached, so it reads None.
+                    sub._queue.clear()
+                    sub._bytes = 0
+                    sub._close()
+                    return sub
         self._subscribers.add(sub)
         self._notify_consumers()
         return sub

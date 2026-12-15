@@ -830,7 +830,8 @@ async def test_audio_access_log_masks_the_token_and_signature(
     client = await hass_client_no_auth()
     for url in (f"/api/nanit/audio/camera.nursery?token={token}", signed):
         feed = _feed_once_subscribed(channel, [header, *frames])
-        response = await client.get(URL(url, encoded=True))
+        referer = f"http://ha.local:8123{url}"
+        response = await client.get(URL(url, encoded=True), headers={"Referer": referer})
         assert response.status == 200
         assert await response.read()
         await feed
@@ -843,6 +844,8 @@ async def test_audio_access_log_masks_the_token_and_signature(
             assert "/api/nanit/audio/camera.nursery?***" in text
             assert token not in text
             assert signature not in text
+        referer = record.__dict__["request_header"]["Referer"]
+        assert referer == "http://ha.local:8123/api/nanit/audio/camera.nursery?***"
 
 
 async def test_audio_stops_when_entity_is_removed(

@@ -104,6 +104,13 @@ class StreamTokenFilter(logging.Filter):
         line = getattr(record, "first_request_line", None)
         if isinstance(line, str):
             record.first_request_line = redact_stream_token(line)
+        # And logged request headers such as Referer, which may hold an audio URL.
+        headers = getattr(record, "request_header", None)
+        if isinstance(headers, dict):
+            record.request_header = {
+                name: redact_stream_token(value) if isinstance(value, str) else value
+                for name, value in headers.items()
+            }
         if record.exc_info and not record.exc_text:
             # Format the traceback now, so handlers reuse the redacted copy.
             record.exc_text = _FORMATTER.formatException(record.exc_info)

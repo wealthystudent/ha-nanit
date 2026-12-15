@@ -62,6 +62,14 @@ that ignores the template, or reads like unreviewed AI output its author
 can't explain, gets NEEDS CHANGES with what is missing, as CONTRIBUTING.md's
 AI tools section says.
 
+Weigh value honestly against maintenance cost and review effort. A `LOW`
+(marginal) PR that is small, clean and harmless is fine to merge quickly
+without spending extra cycles or filing follow-ups on it, while `LOW` or
+`NEGATIVE` churn that adds complexity or risk without real payoff should be
+called out (`CLOSE` or `NEEDS CHANGES`). Keep comments polite and
+proportionate to the change: avoid inflated praise ("great work, this is
+exactly what we need") on marginal fixes or minor tweaks.
+
 ## 3. Report and wait
 
 Present a verdict matrix, then 2-3 sentences per PR (what it does, concerns,

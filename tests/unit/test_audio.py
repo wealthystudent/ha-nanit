@@ -39,6 +39,7 @@ from custom_components.nanit.audio import (
 )
 from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.log_redaction import (
+    ACCESS_LOGGER,
     BAN_LOGGER,
     HTTP_FILTER_LOGGER,
     StreamTokenFilter,
@@ -156,7 +157,7 @@ async def view_entity(hass: HomeAssistant) -> Any:
     entity._cancel_stream_timers()
     entity._cancel_local_idle_stop()
     local.owner.cancel_timers()
-    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER):
+    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER, ACCESS_LOGGER):
         logger = logging.getLogger(name)
         for log_filter in list(logger.filters):
             if isinstance(log_filter, StreamTokenFilter):
@@ -808,6 +809,40 @@ async def test_audio_plays_from_a_signed_path(
     assert response.status == 200
     assert await response.read()
     await feed
+
+
+async def test_audio_access_log_masks_the_token_and_signature(
+    hass: HomeAssistant,
+    hass_client_no_auth: Any,
+    view_entity: NanitCameraEntity,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger=ACCESS_LOGGER)
+    channel = _channel(view_entity)
+    _publish_on_start(view_entity)
+    header, frames = _aac_tags(2)
+    token = view_entity.access_tokens[-1]
+    signed = async_process_play_media_url(
+        hass, "/api/nanit/audio/camera.nursery", allow_relative_url=True
+    )
+    signature = signed.partition("authSig=")[2]
+    assert signature
+    client = await hass_client_no_auth()
+    for url in (f"/api/nanit/audio/camera.nursery?token={token}", signed):
+        feed = _feed_once_subscribed(channel, [header, *frames])
+        response = await client.get(URL(url, encoded=True))
+        assert response.status == 200
+        assert await response.read()
+        await feed
+    async with asyncio.timeout(2):
+        while len([r for r in caplog.records if r.name == ACCESS_LOGGER]) < 2:
+            await asyncio.sleep(0.01)
+    records = [r for r in caplog.records if r.name == ACCESS_LOGGER]
+    for record in records:
+        for text in (record.getMessage(), record.__dict__["first_request_line"]):
+            assert "/api/nanit/audio/camera.nursery?***" in text
+            assert token not in text
+            assert signature not in text
 
 
 async def test_audio_stops_when_entity_is_removed(

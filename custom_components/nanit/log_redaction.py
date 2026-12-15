@@ -38,6 +38,8 @@ STREAM_LOGGERS = (
 # carry the camera's access token or a signature (#178).
 BAN_LOGGER = "homeassistant.components.http.ban"
 HTTP_FILTER_LOGGER = "homeassistant.components.http.security_filter"
+# aiohttp's access log, off unless a user turns it on, logs every request line.
+ACCESS_LOGGER = "aiohttp.access"
 
 # The baby uid has no dots, and the token is a JWT: base64url segments joined by
 # dots. The host may carry a port, and the slashes may be percent-encoded.
@@ -98,6 +100,10 @@ class StreamTokenFilter(logging.Filter):
         if redacted != message:
             record.msg = redacted
             record.args = None
+        # aiohttp's access log also passes the request line as a structured field.
+        line = getattr(record, "first_request_line", None)
+        if isinstance(line, str):
+            record.first_request_line = redact_stream_token(line)
         if record.exc_info and not record.exc_text:
             # Format the traceback now, so handlers reuse the redacted copy.
             record.exc_text = _FORMATTER.formatException(record.exc_info)
@@ -138,7 +144,7 @@ def async_mask_audio_urls_in_ban_log() -> None:
     Not tied to an entry: the view stays until Home Assistant stops, and a
     player retrying its URL while the entry reloads is refused and logged.
     """
-    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER):
+    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER, ACCESS_LOGGER):
         logging.getLogger(name).addFilter(_FILTER)
 
 

@@ -872,7 +872,10 @@ class TestChannel:
         ch = _live_channel()
         ch.tag_received(1, Tag(TAG_VIDEO, BASE_TS, KEYFRAME))
         ch.tag_received(1, Tag(TAG_VIDEO, BASE_TS + 1, bytes([0x27, 0x01, 0, 0, 0]) + b"rest"))
+        counts: list[int] = []
+        ch.on_consumers_changed = counts.append
         sub = ch.subscribe(max_bytes=len(KEYFRAME))
+        assert counts == []
         assert sub.closed
         assert ch.consumer_count == 0
         assert await sub.get() is None

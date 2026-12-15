@@ -218,6 +218,9 @@ async def test_audio_streams_adts_from_the_local_push(
     assert send_buffers
     assert send_buffers[0] <= 2 * SEND_BUFFER
     assert response.headers["Content-Type"] == "audio/aac"
+    assert response.headers["Referrer-Policy"] == "no-referrer"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["X-Frame-Options"] == "DENY"
     data = await response.read()
     await feed
 

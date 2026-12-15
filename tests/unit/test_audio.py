@@ -884,13 +884,6 @@ async def test_audio_does_not_subscribe_when_removed_during_start(
     hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
 ) -> None:
     channel = _channel(view_entity)
-    subscribed = False
-    original_subscribe = channel.subscribe
-
-    def spy_subscribe(*, audio_only: bool = False, replay_gop: bool = True) -> Any:
-        nonlocal subscribed
-        subscribed = True
-        return original_subscribe(audio_only=audio_only, replay_gop=replay_gop)
 
     async def start() -> bool:
         channel.publish_started(1, "192.168.1.20", lambda: None)
@@ -899,8 +892,8 @@ async def test_audio_does_not_subscribe_when_removed_during_start(
 
     channel.start_callback = start
     client = await hass_client()
-    with patch.object(channel, "subscribe", side_effect=spy_subscribe):
+    with patch.object(channel, "subscribe", wraps=channel.subscribe) as subscribe:
         response = await client.get("/api/nanit/audio/camera.nursery")
     assert response.status == 503
-    assert not subscribed
+    subscribe.assert_not_called()
     assert channel.consumer_count == 0

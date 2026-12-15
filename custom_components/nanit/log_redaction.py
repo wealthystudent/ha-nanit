@@ -67,14 +67,27 @@ _LOCAL_PUSH_KEY = re.compile(
 # starts only at a word's start, so a long URL is scanned once.
 _URL_QUERY = re.compile(r"(?<!\S)(\S*?\?)\S+")
 _REDACTED = "***"
+_MAX_UNQUOTE = 4
 _FORMATTER = logging.Formatter()
 
 _DATA_KEY = f"{DOMAIN}_stream_token_filter"
 
 
+def _fully_unquoted(text: str) -> str | None:
+    """Undo nested percent-encoding, or None if it is nested deeper than we look."""
+    for _ in range(_MAX_UNQUOTE):
+        decoded = unquote(text)
+        if decoded == text:
+            return text
+        text = decoded
+    return None
+
+
 def _mask_audio_query(match: re.Match[str]) -> str:
-    # The whole span: an audio URL can also sit inside another URL's query.
-    if "/api/nanit/audio/" in unquote(match.group(0)):
+    # The whole span: an audio URL can also sit, encoded, inside another URL's
+    # query. Encoding nested deeper than we look is masked too.
+    decoded = _fully_unquoted(match.group(0))
+    if decoded is None or "/api/nanit/audio/" in decoded:
         # A closing quote is the log line's (aiohttp quotes the Referer), and
         # no token or signature ends in one.
         quote = '"' if match.group(0).endswith('"') else ""

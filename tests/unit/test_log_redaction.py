@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import quote
 
 import av
 import pytest
@@ -160,11 +161,20 @@ def test_redact_handles_other_url_spellings(url: str, masked: str) -> None:
     assert redact_stream_token(f"Error opening input: {url}") == f"Error opening input: {masked}"
 
 
+def _quoted(text: str, *, times: int) -> str:
+    for _ in range(times):
+        text = quote(text, safe="")
+    return text
+
+
 @pytest.mark.parametrize(
     "url",
     [
         f"http://ha.local/page?next=/api/nanit/audio/camera.nursery?token={TOKEN}",
         f"http://ha.local/page?next=%2Fapi%2Fnanit%2Faudio%2Fcamera.nursery%3Ftoken%3D{TOKEN}",
+        f"http://ha.local/page?next=%2Fapi%2Fnanit%2F%2561udio%2Fcamera.nursery%3Ftoken%3D{TOKEN}",
+        # Nested deeper than the filter decodes: masked whatever it holds.
+        "http://ha.local/page?next=" + _quoted(f"/x?token={TOKEN}", times=5),
     ],
 )
 def test_redact_masks_an_audio_url_inside_another_query(url: str) -> None:

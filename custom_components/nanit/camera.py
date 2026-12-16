@@ -1044,11 +1044,12 @@ class NanitCameraEntity(NanitEntity, Camera):
 
         ``local`` says ``rtmps_url`` is the receiver's, for the push record.
         """
-        if self._shutting_down:
-            # Our pushes were stopped for Home Assistant's stop (#279).
-            return False
         maybe_sent = False
         for attempt in range(1, _STREAM_START_ATTEMPTS + 1):
+            if self._shutting_down:
+                # Our pushes were stopped for Home Assistant's stop, also
+                # while a retry waited (#279).
+                return False
             try:
                 status = await self._async_send_put_streaming(rtmps_url, reconnect_on_failure)
                 if rtmps_url is not None:

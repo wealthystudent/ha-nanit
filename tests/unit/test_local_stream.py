@@ -2330,8 +2330,23 @@ async def test_no_cloud_push_starts_after_shutdown(hass: HomeAssistant, source_i
     entity, camera = _entity(hass, local)
     camera.async_start_streaming = AsyncMock(return_value=200)
     await entity.async_stop_pushes_on_shutdown()
-    await entity.stream_source()
+    assert await entity.stream_source() is None
     camera.async_start_streaming.assert_not_awaited()
+    assert entity._cloud_push_url is None
+
+
+async def test_retry_waiting_at_shutdown_sends_nothing(hass: HomeAssistant) -> None:
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+
+    async def lost(**_kwargs: Any) -> int:
+        await entity.async_stop_pushes_on_shutdown()
+        raise NanitRequestTimeout("late")
+
+    camera.async_start_streaming = AsyncMock(side_effect=lost)
+    with patch("custom_components.nanit.camera._STREAM_RETRY_DELAY", 0):
+        assert await entity._async_start_streaming_safe("rtmps://cloud/url") is False
+    camera.async_start_streaming.assert_awaited_once()
     assert entity._cloud_push_url is None
 
 

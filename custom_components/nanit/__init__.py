@@ -169,14 +169,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
     # otherwise start their 30s "still disconnected" timers.
     async def _async_close_on_stop(_event: Event) -> None:
         # First, while the camera sockets are still up: nothing else tells a
-        # camera to stop pushing when Home Assistant stops, and a push it
-        # keeps holds one of its app slots (#279).
+        # camera to stop pushing when Home Assistant stops, and a push left
+        # running may hold one of its app slots (#279). Each stop bounds
+        # itself, about 7 s at worst, and the cameras run side by side.
         stoppers = entry.runtime_data.push_stoppers
         if stoppers:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(
-                    asyncio.gather(*(stop() for stop in stoppers), return_exceptions=True)
-                )
+            await asyncio.shield(
+                asyncio.gather(*(stop() for stop in stoppers), return_exceptions=True)
+            )
         if importer is not None:
             with contextlib.suppress(Exception):
                 await asyncio.shield(importer.async_stop())

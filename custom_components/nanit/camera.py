@@ -246,6 +246,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._cancel_local_idle_timer: CALLBACK_TYPE | None = None
         self._local_stop_task: asyncio.Task[None] | None = None
         self._removed = False
+        # Set for good once Home Assistant stops and our pushes were stopped.
+        self._shutting_down = False
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         self._derived_stop_attempts = 0
         # go2rtc's WebRTC is offered only on the local route (see
@@ -524,7 +526,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._stream_keepalive_task = None
         self._stream_still_task = None
         self._cloud_stop_task = None
-        await self._async_stop_own_pushes()
+        if not self._shutting_down:
+            # After a shutdown stop the records are already settled, and a
+            # cloud stop that failed there has to stay stored for the next start.
+            await self._async_stop_own_pushes()
         await self._async_drop_webrtc_provider()
         await super().async_will_remove_from_hass()
 
@@ -532,12 +537,24 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Stop the camera's pushes to us while Home Assistant stops (#279).
 
         Home Assistant doesn't remove entities when it stops, so the stops in
-        ``async_will_remove_from_hass`` never run then, and a push the camera
-        keeps up holds one of its app slots. The keepalive and the idle stop
-        are cancelled first, so nothing renews or re-records a push afterwards.
+        ``async_will_remove_from_hass`` never run then, and a push left
+        running may hold one of the camera's app slots. From here on nothing
+        starts or renews a push: readers are turned away, a start in flight
+        is cancelled, and the keepalive and the idle stop don't come back.
+
+        A start cancelled after its request went out can still leave the
+        camera pushing. That push isn't stopped here: a stop for a push the
+        camera isn't making yet is answered late, and the next start reuses
+        the same URL, so it could end that start's push instead.
         """
-        if self._removed or getattr(self, "hass", None) is None:
+        if self._removed or self._shutting_down or getattr(self, "hass", None) is None:
             return
+        self._shutting_down = True
+        local = self._local
+        if local is not None:
+            local.channel.start_callback = None
+            local.channel.accepting = False
+            local.channel.cancel_start()
         self._cancel_stream_timers()
         self._cancel_local_idle_stop()
         for task in (self._stream_refresh_task, self._stream_keepalive_task):
@@ -545,10 +562,16 @@ class NanitCameraEntity(NanitEntity, Camera):
                 task.cancel()
         self._stream_refresh_task = None
         self._stream_keepalive_task = None
+        # A cloud stop already under way is waited for, not sent twice.
+        await self._async_wait_for_cloud_stop()
         await self._async_stop_own_pushes()
 
     async def _async_stop_own_pushes(self) -> None:
-        """Stop the pushes this entity recorded, by name. Best effort."""
+        """Stop the pushes this entity recorded, by name. Best effort.
+
+        Run on removal (reload, rename, delete) and when Home Assistant stops.
+        A local push nobody reads is stopped by ``_handle_local_idle`` instead.
+        """
         # An idle stop already sent is waited for, not cancelled: cancelling
         # it would leave the push recorded and send a second stop below for a
         # push the camera is already ending, answered late.
@@ -861,6 +884,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Schedule the next PUT_STREAMING keepalive for the cached source."""
         if self._cancel_stream_keepalive_timer is not None:
             self._cancel_stream_keepalive_timer()
+        if self._shutting_down:
+            self._cancel_stream_keepalive_timer = None
+            return
         try:
             hass = self.hass
         except (AttributeError, RuntimeError):
@@ -900,6 +926,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         if self._cancel_stream_keepalive_timer is not None:
             self._cancel_stream_keepalive_timer()
             self._cancel_stream_keepalive_timer = None
+        if self._shutting_down:
+            return
         # Route by what is being consumed, not by mode: a cloud stream that
         # outlived a local miss still needs its keepalive.
         if self._local is not None and self._local.channel.consumer_count:
@@ -1298,7 +1326,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         data = self.coordinator.data
         connected = data is None or data.connection.state is ConnectionState.CONNECTED
         # Readers get a 503 at once while the camera can't be asked to push.
-        accepting = self.is_on and local.active and connected
+        accepting = self.is_on and local.active and connected and not self._shutting_down
         local.channel.accepting = accepting
         if not self.is_on:
             local.channel.close_subscribers()
@@ -1333,7 +1361,12 @@ class NanitCameraEntity(NanitEntity, Camera):
         Without a known address the server-wide counts are the best signal.
         """
         local = self._local
-        if local is None or not self.is_on or not (local.active or self._local_trial_running()):
+        if (
+            local is None
+            or self._shutting_down
+            or not self.is_on
+            or not (local.active or self._local_trial_running())
+        ):
             return False
         data = self.coordinator.data
         if data is not None and data.connection.state is not ConnectionState.CONNECTED:
@@ -1764,7 +1797,12 @@ class NanitCameraEntity(NanitEntity, Camera):
     @callback
     def _arm_local_idle_stop(self) -> None:
         hass = getattr(self, "hass", None)
-        if hass is None or self._removed or self._cancel_local_idle_timer is not None:
+        if (
+            hass is None
+            or self._removed
+            or self._shutting_down
+            or self._cancel_local_idle_timer is not None
+        ):
             return
         self._cancel_local_idle_timer = async_call_later(
             hass, self._local_idle_delay, self._handle_local_idle

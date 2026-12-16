@@ -171,7 +171,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
         # First, while the camera sockets are still up: nothing else tells a
         # camera to stop pushing when Home Assistant stops, and a push left
         # running may hold one of its app slots (#279). Each stop bounds
-        # itself, about 7 s at worst, and the cameras run side by side.
+        # itself, about 10 s at worst, and the cameras run side by side.
         stoppers = entry.runtime_data.push_stoppers
         if stoppers:
             await asyncio.shield(

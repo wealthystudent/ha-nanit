@@ -169,7 +169,7 @@ async def async_setup_entry(
                 entry, data={**entry.data, ENTRY_CLOUD_PUSH: cloud_pushes}
             )
     native_webrtc = is_native_webrtc(entry)
-    async_add_entities(
+    entities = [
         NanitCameraEntity(
             cam_data.push_coordinator,
             cam_data.camera,
@@ -181,7 +181,10 @@ async def async_setup_entry(
             native_webrtc=native_webrtc,
         )
         for cam_data in entry.runtime_data.cameras.values()
-    )
+    ]
+    # Run by the entry's stop handler while the camera sockets are still up.
+    entry.runtime_data.push_stoppers = [entity.async_stop_pushes_on_shutdown for entity in entities]
+    async_add_entities(entities)
 
 
 class NanitCameraEntity(NanitEntity, Camera):
@@ -521,6 +524,31 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._stream_keepalive_task = None
         self._stream_still_task = None
         self._cloud_stop_task = None
+        await self._async_stop_own_pushes()
+        await self._async_drop_webrtc_provider()
+        await super().async_will_remove_from_hass()
+
+    async def async_stop_pushes_on_shutdown(self) -> None:
+        """Stop the camera's pushes to us while Home Assistant stops (#279).
+
+        Home Assistant doesn't remove entities when it stops, so the stops in
+        ``async_will_remove_from_hass`` never run then, and a push the camera
+        keeps up holds one of its app slots. The keepalive and the idle stop
+        are cancelled first, so nothing renews or re-records a push afterwards.
+        """
+        if self._removed or getattr(self, "hass", None) is None:
+            return
+        self._cancel_stream_timers()
+        self._cancel_local_idle_stop()
+        for task in (self._stream_refresh_task, self._stream_keepalive_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._stream_refresh_task = None
+        self._stream_keepalive_task = None
+        await self._async_stop_own_pushes()
+
+    async def _async_stop_own_pushes(self) -> None:
+        """Stop the pushes this entity recorded, by name. Best effort."""
         # An idle stop already sent is waited for, not cancelled: cancelling
         # it would leave the push recorded and send a second stop below for a
         # push the camera is already ending, answered late.
@@ -550,8 +578,6 @@ class NanitCameraEntity(NanitEntity, Camera):
             # A cloud push the stop didn't reach stays stored, so the next
             # setup (a reload) can still stop it by name.
             self._persist_cloud_push()
-        await self._async_drop_webrtc_provider()
-        await super().async_will_remove_from_hass()
 
     async def _async_drop_webrtc_provider(self) -> None:
         """Unregister what Home Assistant's own removal cleanup could not see.

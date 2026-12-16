@@ -64,6 +64,9 @@ class NanitData:
     local_stream: LocalStreamEntry | None = None
     # The care log statistics import, None when it is off or polling is.
     care_log_importer: CareLogImporter | None = None
+    # Each camera entity's stop for its own pushes, run when Home Assistant
+    # stops (the camera platform fills it in).
+    push_stoppers: list[Callable[[], Coroutine[Any, Any, None]]] = field(default_factory=list)
 
 
 type NanitConfigEntry = ConfigEntry[NanitData]
@@ -165,6 +168,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
     # subscribed to the connections the hub is about to close, and would
     # otherwise start their 30s "still disconnected" timers.
     async def _async_close_on_stop(_event: Event) -> None:
+        # First, while the camera sockets are still up: nothing else tells a
+        # camera to stop pushing when Home Assistant stops, and a push it
+        # keeps holds one of its app slots (#279).
+        stoppers = entry.runtime_data.push_stoppers
+        if stoppers:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(
+                    asyncio.gather(*(stop() for stop in stoppers), return_exceptions=True)
+                )
         if importer is not None:
             with contextlib.suppress(Exception):
                 await asyncio.shield(importer.async_stop())

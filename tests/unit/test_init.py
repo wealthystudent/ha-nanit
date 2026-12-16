@@ -230,6 +230,33 @@ async def test_push_coordinators_shut_down_before_hub_on_stop(
     assert order == ["coordinator"] * len(cameras) + ["hub"]
 
 
+async def test_push_stoppers_run_first_and_a_failure_still_closes(
+    hass: HomeAssistant,
+    mock_nanit_client,
+) -> None:
+    entry = await _setup_loaded_entry(hass)
+    order: list[str] = []
+
+    async def good() -> None:
+        order.append("stopper")
+
+    async def bad() -> None:
+        order.append("stopper")
+        raise RuntimeError("boom")
+
+    entry.runtime_data.push_stoppers = [bad, good]
+    cameras = len(entry.runtime_data.cameras)
+    mock_nanit_client.async_close.side_effect = lambda: order.append("hub")
+    with patch(
+        "custom_components.nanit.coordinator.NanitPushCoordinator.async_shutdown",
+        AsyncMock(side_effect=lambda: order.append("coordinator")),
+    ):
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+        await hass.async_block_till_done()
+
+    assert order == ["stopper", "stopper"] + ["coordinator"] * cameras + ["hub"]
+
+
 async def test_unload_after_stop_is_clean(
     hass: HomeAssistant,
     mock_nanit_client,

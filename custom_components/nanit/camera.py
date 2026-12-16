@@ -542,10 +542,13 @@ class NanitCameraEntity(NanitEntity, Camera):
         starts or renews a push: readers are turned away, a start in flight
         is cancelled, and the keepalive and the idle stop don't come back.
 
-        A start cancelled after its request went out can still leave the
-        camera pushing. That push isn't stopped here: a stop for a push the
-        camera isn't making yet is answered late, and the next start reuses
-        the same URL, so it could end that start's push instead.
+        A local start cancelled after its request went out can still leave
+        the camera pushing. That push isn't stopped here: a stop for a push
+        the camera isn't making yet is answered late, and the next start
+        reuses the same URL, so it could end that start's push instead. A
+        cloud request already sent isn't cancelled either. If the camera
+        accepts it, the push is recorded and stored, and the next start stops
+        it by name.
         """
         if self._removed or self._shutting_down or getattr(self, "hass", None) is None:
             return

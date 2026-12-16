@@ -2300,13 +2300,47 @@ async def test_shutdown_cancels_a_keepalive_in_flight(hass: HomeAssistant) -> No
 
 
 async def test_shutdown_waits_for_a_cloud_stop_under_way(hass: HomeAssistant) -> None:
+    """A stop already sent is waited for, not sent a second time."""
     local = _local_entry(hass, _entry(hass)).camera("cam_1")
-    entity, camera = await _cloud_push(hass, local)
-    camera.async_stop_streaming = AsyncMock(return_value=200)
+    entity, camera = _entity(hass, local)
+    entity._cloud_push_url = "rtmps://cloud/url"
+    entity._cloud_push_at = time.monotonic()
+    gate = asyncio.Event()
+
+    async def stop(**_kwargs: Any) -> int:
+        await gate.wait()
+        return 200
+
+    camera.async_stop_streaming = AsyncMock(side_effect=stop)
     entity._stop_cloud_push()
-    assert entity._cloud_stop_task is not None
-    await entity.async_stop_pushes_on_shutdown()
+    await asyncio.sleep(0)
+    shutdown = hass.async_create_task(entity.async_stop_pushes_on_shutdown())
+    await asyncio.sleep(0)
+    gate.set()
+    async with asyncio.timeout(10):
+        await shutdown
+    await hass.async_block_till_done()
     camera.async_stop_streaming.assert_awaited_once()
+
+
+async def test_no_cloud_push_starts_after_shutdown(hass: HomeAssistant, source_ip: Any) -> None:
+    """A snapshot or a viewer on the cloud route would otherwise start one."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    local.start_cooldown("x")
+    entity, camera = _entity(hass, local)
+    camera.async_start_streaming = AsyncMock(return_value=200)
+    await entity.async_stop_pushes_on_shutdown()
+    await entity.stream_source()
+    camera.async_start_streaming.assert_not_awaited()
+    assert entity._cloud_push_url is None
+
+
+async def test_local_source_after_shutdown_keeps_readers_away(hass: HomeAssistant) -> None:
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, _camera = _entity(hass, local)
+    await entity.async_stop_pushes_on_shutdown()
+    assert entity._local_stream_source() == FLV_URL
+    assert local.channel.accepting is False
 
 
 async def test_shutdown_and_removal_together_stop_once(hass: HomeAssistant) -> None:

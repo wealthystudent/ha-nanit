@@ -857,7 +857,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         """
         if self._local is None or not self._local.active:
             return None
-        self._local.channel.accepting = True
+        self._local.channel.accepting = not self._shutting_down
         return self._local.flv_url()
 
     def _schedule_stream_expiry_timer(self, delay: float = _STREAM_SOURCE_MAX_AGE) -> None:
@@ -1044,6 +1044,9 @@ class NanitCameraEntity(NanitEntity, Camera):
 
         ``local`` says ``rtmps_url`` is the receiver's, for the push record.
         """
+        if self._shutting_down:
+            # Our pushes were stopped for Home Assistant's stop (#279).
+            return False
         maybe_sent = False
         for attempt in range(1, _STREAM_START_ATTEMPTS + 1):
             try:

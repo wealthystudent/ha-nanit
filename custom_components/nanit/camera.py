@@ -619,7 +619,9 @@ class NanitCameraEntity(NanitEntity, Camera):
             # connected for a moment after it, and a second one would be
             # answered late.
             try:
-                local_url, _host = await local.async_publish_url()
+                # Bounded, so the stop at shutdown stays within its time.
+                async with asyncio.timeout(ACK_TIMEOUT):
+                    local_url, _host = await local.async_publish_url()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("No local URL to stop the push with: %s", type(err).__name__)
                 local_url = None

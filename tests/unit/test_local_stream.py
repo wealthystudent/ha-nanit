@@ -2635,6 +2635,43 @@ async def test_cooldown_end_during_the_shutdown_stop_changes_nothing(hass: HomeA
     assert entity._cached_stream_source == "rtmps://cloud/url"
 
 
+async def test_a_hung_address_lookup_does_not_hold_up_the_shutdown(hass: HomeAssistant) -> None:
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+
+    async def hang() -> tuple[str, str]:
+        await asyncio.sleep(3600)
+        return "rtmps://x/derived", HOST
+
+    with (
+        patch.object(type(local.channel), "publishing", new=True),
+        patch.object(local, "async_publish_url", side_effect=hang),
+        patch("custom_components.nanit.camera.ACK_TIMEOUT", 0.05),
+    ):
+        async with asyncio.timeout(5):
+            await entity.async_stop_pushes_on_shutdown()
+    camera.async_stop_streaming.assert_not_awaited()
+
+
+async def test_a_cloud_start_with_no_answer_during_the_stop_keeps_both_records_right(
+    hass: HomeAssistant,
+) -> None:
+    """Recorded without ending the local push, which the stop then ended."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    entity._local_push_url = "rtmps://192.168.1.10:1935/nanit/key"
+
+    async def stop(**_kw: Any) -> int:
+        entity._record_push("rtmps://cloud/new", None, local=False)
+        return 200
+
+    camera.async_stop_streaming = AsyncMock(side_effect=stop)
+    with patch.object(type(local.channel), "publishing", new=True):
+        await entity.async_stop_pushes_on_shutdown()
+    assert entity._cloud_push_url == "rtmps://cloud/new"
+    assert entity._local_push_url is None
+
+
 async def test_shutdown_cancels_the_cooldown_end(hass: HomeAssistant) -> None:
     """Its end stops the cloud push too, a second stop for the same URL."""
     local = _local_entry(hass, _entry(hass)).camera("cam_1")

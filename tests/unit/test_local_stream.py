@@ -2694,14 +2694,21 @@ async def test_an_idle_stop_cut_off_after_its_send_blocks_the_derived_stop(
         await asyncio.sleep(3600)
         return 200
 
-    async def slow_lookup() -> tuple[str, str]:
-        await asyncio.sleep(1.05)
+    lookups = 0
+
+    async def lookup() -> tuple[str, str]:
+        # Only the idle stop's own lookup is slow, so the shutdown's would
+        # answer in time and send a second stop if nothing held it back.
+        nonlocal lookups
+        lookups += 1
+        if lookups == 1:
+            await asyncio.sleep(1.05)
         return DERIVED_PUSH, HOST
 
     camera.async_stop_streaming = AsyncMock(side_effect=hang_stop)
     with (
         patch("custom_components.nanit.camera.ACK_TIMEOUT", 0.1),
-        patch.object(local, "async_publish_url", side_effect=slow_lookup),
+        patch.object(local, "async_publish_url", side_effect=lookup),
     ):
         entity._handle_local_idle()
         await asyncio.sleep(0)
@@ -2782,6 +2789,51 @@ async def test_a_stop_at_shutdown_right_after_a_rename_is_not_sent_twice(
     with patch.object(local, "async_publish_url", AsyncMock(return_value=(LOCAL_PUSH, HOST))):
         await entity.async_stop_pushes_on_shutdown()
     assert camera.async_stop_streaming.await_count == 1
+
+
+async def _rename(entity: NanitCameraEntity, local: ls.LocalStreamCamera, sub: Any) -> None:
+    """Remove the entity and add the same object back, as a rename does."""
+    local.channel.unsubscribe(sub)
+    entity.entity_id = "camera.nursery"
+    await entity.async_will_remove_from_hass()
+    entity._removed = False  # what async_added_to_hass resets
+    entity._attach_local()
+    entity._cancel_local_idle_stop()
+
+
+async def test_a_declined_stop_on_a_rename_still_holds_back_the_next(hass: HomeAssistant) -> None:
+    """A 403 reached the camera, so the push may still be winding down."""
+    entity, camera, local, sub = _publishing_entity(hass)
+    camera.async_stop_streaming = AsyncMock(return_value=403)
+    await _rename(entity, local, sub)
+    with patch.object(local, "async_publish_url", AsyncMock(return_value=(LOCAL_PUSH, HOST))):
+        await entity.async_stop_pushes_on_shutdown()
+    assert camera.async_stop_streaming.await_count == 1
+
+
+@pytest.mark.parametrize(("cloud_reached", "local_reached"), [(True, False), (False, True)])
+async def test_the_rename_window_follows_the_local_answer(
+    hass: HomeAssistant, cloud_reached: bool, local_reached: bool
+) -> None:
+    entity, camera, local, sub = _publishing_entity(hass)
+    entity._cloud_push_url = "rtmps://cloud/url"
+    entity._cloud_push_at = time.monotonic()
+    sent: list[str] = []
+
+    async def stop(*, rtmps_url: str, **_kw: Any) -> int:
+        sent.append(rtmps_url)
+        reached = local_reached if rtmps_url == LOCAL_PUSH else cloud_reached
+        if len(sent) <= 2 and not reached:
+            raise RuntimeError("session gone")
+        return 200
+
+    camera.async_stop_streaming = AsyncMock(side_effect=stop)
+    await _rename(entity, local, sub)
+    assert len(sent) == 2
+    with patch.object(local, "async_publish_url", AsyncMock(return_value=(LOCAL_PUSH, HOST))):
+        await entity.async_stop_pushes_on_shutdown()
+    # A local stop that reached the camera holds back another for 10 s.
+    assert len(sent) == (2 if local_reached else 3)
 
 
 async def test_shutdown_cancels_the_cooldown_end(hass: HomeAssistant) -> None:

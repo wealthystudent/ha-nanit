@@ -271,6 +271,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         # camera has no provider, so closes are passed on to these.
         self._session_providers: list[Any] = []
         self._push_stopped_at = float("-inf")
+        # When a local stop last reached the camera. The push stays connected
+        # for a moment after its stop, and another one would be answered late.
+        self._local_stop_reached_at = float("-inf")
         self._warned_stop_unsupported = False
         # Stills from the live stream when the cloud snapshot fails: always
         # from a stream already running, and with this option on, also by
@@ -577,6 +580,8 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def _async_stop_own_pushes(self) -> None:
         """Stop the pushes this entity recorded, by name. Best effort.
 
+        A live local push with no record is stopped by the URL the receiver
+        hands this camera, as the idle stop does, within the same limit.
         Run on removal (reload, rename, delete) and when Home Assistant stops.
         A local push nobody reads is stopped by ``_handle_local_idle`` instead.
         """
@@ -584,7 +589,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         # it would leave the push recorded and send a second stop below for a
         # push the camera is already ending, answered late.
         idle_stop = self._local_stop_task
-        if idle_stop is not None and not idle_stop.done():
+        idle_pending = idle_stop is not None and not idle_stop.done()
+        if idle_stop is not None and idle_pending:
             await asyncio.wait((idle_stop,), timeout=ACK_TIMEOUT + 1)
             idle_stop.cancel()
         self._local_stop_task = None
@@ -602,14 +608,16 @@ class NanitCameraEntity(NanitEntity, Camera):
             local is not None
             and publishing
             and local_url is None
-            and idle_stop is None
+            and not idle_pending
+            and time.monotonic() - self._local_stop_reached_at >= _STOP_SETTLE_WINDOW
             and self._derived_stop_attempts < _DERIVED_STOP_ATTEMPTS
         ):
             # A live push with no record (one that outlived a restart, or a
             # start cancelled after the camera connected) is stopped by the
             # URL the receiver hands this camera, as the idle stop does. Not
-            # after an idle stop: the push stays connected for a moment after
-            # its stop, and a second one would be answered late.
+            # right after a local stop reached the camera: the push stays
+            # connected for a moment after it, and a second one would be
+            # answered late.
             try:
                 local_url, _host = await local.async_publish_url()
             except Exception as err:  # noqa: BLE001
@@ -617,12 +625,17 @@ class NanitCameraEntity(NanitEntity, Camera):
                 local_url = None
             if not local.channel.publishing:
                 local_url = None  # the push ended while we got here
+        derived = local_url is not None and local_url != self._local_push_url
         cloud_url = self._live_cloud_push_url()
         # A cloud start accepted while the stops are out records a newer push,
         # which has to stay recorded and stored for the next start.
         generation = self._cloud_push_generation
         urls = [url for url in (cloud_url, local_url) if url]
-        stopped = await asyncio.gather(*(self._async_stop_push(url) for url in urls))
+        answers = await asyncio.gather(*(self._async_send_stop(url) for url in urls))
+        stopped = [answer[0] for answer in answers]
+        if derived and answers[-1][1]:
+            # Counted as the idle stop counts its own.
+            self._derived_stop_attempts += 1
         if any(stopped):
             # A rename adds this object back at once, and a viewer then can
             # land in the wind-down.
@@ -1676,7 +1689,7 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._cancel_local_cooldown_timer()
             self._cancel_local_cooldown_timer = None
         local = self._local
-        if local is None:
+        if local is None or self._shutting_down:
             return
         self._update_local_accepting()
         if not local.active:
@@ -1894,6 +1907,8 @@ class NanitCameraEntity(NanitEntity, Camera):
             return  # a viewer arrived, or the push ended, while we got here
         derived = url != self._local_push_url
         stopped, reached = await self._async_send_stop(url)
+        if reached:
+            self._local_stop_reached_at = time.monotonic()
         if stopped:
             self._push_stopped_at = time.monotonic()
             if self._local_push_url == url:

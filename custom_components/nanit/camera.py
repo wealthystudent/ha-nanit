@@ -543,12 +543,12 @@ class NanitCameraEntity(NanitEntity, Camera):
         is cancelled, and the keepalive and the idle stop don't come back.
 
         A local start cancelled after its request went out can still leave
-        the camera pushing. That push isn't stopped here: a stop for a push
-        the camera isn't making yet is answered late, and the next start
-        reuses the same URL, so it could end that start's push instead. A
-        cloud request already sent isn't cancelled either. If the camera
-        accepts it, the push is recorded and stored, and the next start stops
-        it by name.
+        the camera pushing. That push is stopped only if it is already
+        publishing when the stop runs: a stop for a push the camera isn't
+        making yet is answered late, and the next start reuses the same URL,
+        so it could end that start's push instead. A cloud request already
+        sent isn't cancelled either. If the camera accepts it, the push is
+        recorded and stored, and the next start stops it by name.
         """
         if self._removed or self._shutting_down or getattr(self, "hass", None) is None:
             return
@@ -560,6 +560,11 @@ class NanitCameraEntity(NanitEntity, Camera):
             local.channel.cancel_start()
         self._cancel_stream_timers()
         self._cancel_local_idle_stop()
+        # The end of a cooldown stops the cloud push too, which would send
+        # a second stop for the one below.
+        if self._cancel_local_cooldown_timer is not None:
+            self._cancel_local_cooldown_timer()
+            self._cancel_local_cooldown_timer = None
         for task in (self._stream_refresh_task, self._stream_keepalive_task):
             if task is not None and not task.done():
                 task.cancel()
@@ -588,22 +593,47 @@ class NanitCameraEntity(NanitEntity, Camera):
         # only while it is live: the camera answers a stop for one it isn't
         # making very late (about 70 s in testing), and the next setup reuses
         # the same URL, so a late stop could end that one's first push.
-        if self._local_push_url is not None and (
-            self._local is None or not self._local.channel.publishing
-        ):
+        local = self._local
+        publishing = local is not None and local.channel.publishing
+        if not publishing:
             self._local_push_url = None
+        local_url = self._local_push_url
+        if (
+            local is not None
+            and publishing
+            and local_url is None
+            and idle_stop is None
+            and self._derived_stop_attempts < _DERIVED_STOP_ATTEMPTS
+        ):
+            # A live push with no record (one that outlived a restart, or a
+            # start cancelled after the camera connected) is stopped by the
+            # URL the receiver hands this camera, as the idle stop does. Not
+            # after an idle stop: the push stays connected for a moment after
+            # its stop, and a second one would be answered late.
+            try:
+                local_url, _host = await local.async_publish_url()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("No local URL to stop the push with: %s", type(err).__name__)
+                local_url = None
+            if not local.channel.publishing:
+                local_url = None  # the push ended while we got here
         cloud_url = self._live_cloud_push_url()
-        urls = [url for url in (cloud_url, self._local_push_url) if url]
+        # A cloud start accepted while the stops are out records a newer push,
+        # which has to stay recorded and stored for the next start.
+        generation = self._cloud_push_generation
+        urls = [url for url in (cloud_url, local_url) if url]
         stopped = await asyncio.gather(*(self._async_stop_push(url) for url in urls))
         if any(stopped):
             # A rename adds this object back at once, and a viewer then can
             # land in the wind-down.
             self._push_stopped_at = time.monotonic()
-        self._cloud_push_url = self._local_push_url = None
-        if cloud_url is None or stopped[0]:
-            # A cloud push the stop didn't reach stays stored, so the next
-            # setup (a reload) can still stop it by name.
-            self._persist_cloud_push()
+        self._local_push_url = None
+        if self._cloud_push_generation == generation:
+            self._cloud_push_url = None
+            if cloud_url is None or stopped[0]:
+                # A cloud push the stop didn't reach stays stored, so the next
+                # setup (a reload) can still stop it by name.
+                self._persist_cloud_push()
 
     async def _async_drop_webrtc_provider(self) -> None:
         """Unregister what Home Assistant's own removal cleanup could not see.
@@ -1215,7 +1245,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Start stopping our cloud push in the background, once at a time."""
         url = self._live_cloud_push_url()
         hass = getattr(self, "hass", None)
-        if url is None or hass is None:
+        if url is None or hass is None or self._shutting_down:
+            # The shutdown stop is the only one sent once it has begun.
             return
         if self._cloud_stop_task is not None and not self._cloud_stop_task.done():
             return

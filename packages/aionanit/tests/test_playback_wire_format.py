@@ -150,6 +150,16 @@ class TestCurrentPlaybackWireFormat:
         assert playback.track.filename == "Birds.wav"
         assert playback.track.type == 0
 
+    @pytest.mark.parametrize("seconds", [0, 1800, 28800, 86400])
+    async def test_explicit_duration_is_present(self, seconds: int) -> None:
+        """Zero must be encoded explicitly, not omitted or replaced by the default."""
+        cam = _make_camera()
+        sent = _setup_camera_transport(cam)
+        await cam.async_start_playback(track="Birds.wav", duration=seconds)
+        playback = decode_message(sent[0]).request.playback
+        assert playback.HasField("duration")
+        assert playback.duration == seconds
+
     async def test_start_playback_sends_default_duration(self) -> None:
         cam = _make_camera()
         sent = _setup_camera_transport(cam)

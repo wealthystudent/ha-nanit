@@ -54,6 +54,8 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 ## What you get
 
 **Per camera:**
+- Sound Machine Duration sets the next Play or track selection to 30 minutes, 1, 2, 4, 8, 12 or 24 hours (default), or Continuous. Home Assistant remembers the choice for each camera. Changing it leaves current playback alone.
+  Choose Continuous to play until you press Stop.
 - 📷 Live camera stream (RTMPS)
 - 🌡️ Temperature & humidity sensors
 - 👁️ Motion & sound detection

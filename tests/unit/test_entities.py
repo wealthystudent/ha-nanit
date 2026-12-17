@@ -16,6 +16,8 @@ from homeassistant.components.media_player import MediaPlayerState
 from homeassistant.core import HomeAssistant, is_callback
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from aionanit.exceptions import NanitRequestTimeout
+
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
 _MODELS = importlib.import_module("aionanit.models")
@@ -126,6 +128,7 @@ def _push_coordinator(
     coordinator.last_update_success = last_update_success
     coordinator.connected = connected
     coordinator.async_request_refresh = AsyncMock()
+    coordinator.camera.async_get_playback = AsyncMock(return_value=PlaybackState())
     return coordinator
 
 
@@ -317,6 +320,7 @@ async def test_media_player_resumes_after_stop_and_reload() -> None:
     camera.async_start_playback.reset_mock()
     await restored.async_media_play()
     assert camera.async_start_playback.call_args.kwargs["track"] == "Birds.wav"
+    coordinator.camera.async_get_playback.assert_not_awaited()
 
 
 async def test_media_player_follows_external_playback_and_ignores_idle_track() -> None:
@@ -346,8 +350,71 @@ async def test_media_player_skips_missing_source_and_failed_selection() -> None:
     await entity.async_media_play()
     assert camera.async_start_playback.call_args.kwargs["track"] == "Birds.wav"
     coordinator.data = _camera_state(playback=PlaybackState(available_tracks=("Wind.wav",)))
+    coordinator.camera.async_get_playback.return_value = PlaybackState(current_track="Wind.wav")
     await entity.async_media_play()
+    assert camera.async_start_playback.call_args.kwargs["track"] == "Wind.wav"
+
+
+@pytest.mark.parametrize("playing", [False, True])
+async def test_media_player_queries_camera_before_first_play(playing: bool) -> None:
+    coordinator = _push_coordinator(_camera_state())
+    camera = coordinator.camera
+    camera.async_start_playback = AsyncMock()
+    camera.async_get_playback.return_value = PlaybackState(
+        playing=playing, current_track="Wind.wav"
+    )
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    await entity.async_media_play()
+    camera.async_get_playback.assert_awaited_once_with(reconnect_on_failure=False)
+    assert camera.async_start_playback.call_args.kwargs["track"] == "Wind.wav"
+    assert entity.source == "Wind.wav"
+    await entity.async_media_play()
+    assert camera.async_get_playback.await_count == 1
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_media_player_falls_back_when_lookup_unusable(timeout: bool) -> None:
+    coordinator = _push_coordinator(
+        _camera_state(playback=PlaybackState(available_tracks=("Birds.wav",)))
+    )
+    camera = coordinator.camera
+    camera.async_start_playback = AsyncMock()
+    if timeout:
+        camera.async_get_playback.side_effect = NanitRequestTimeout("GET_PLAYBACK", 1, 10.0)
+    else:
+        camera.async_get_playback.return_value = PlaybackState(current_track="Removed.wav")
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    await entity.async_media_play()
+    camera.async_get_playback.assert_awaited_once()
+    camera.async_start_playback.assert_awaited_once()
     assert "track" not in camera.async_start_playback.call_args.kwargs
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_media_player_late_lookup_cannot_override_new_command(stop: bool) -> None:
+    coordinator = _push_coordinator(_camera_state())
+    camera = coordinator.camera
+    camera.async_start_playback = AsyncMock()
+    camera.async_stop_playback = AsyncMock()
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+
+    async def lookup(*, reconnect_on_failure: bool) -> PlaybackState:
+        if stop:
+            await entity.async_media_stop()
+        else:
+            await entity.async_select_source("Birds.wav")
+        return PlaybackState(current_track="Wind.wav")
+
+    camera.async_get_playback.side_effect = lookup
+    await entity.async_media_play()
+    if stop:
+        camera.async_start_playback.assert_not_awaited()
+    else:
+        camera.async_start_playback.assert_awaited_once()
+        assert camera.async_start_playback.call_args.kwargs["track"] == "Birds.wav"
 
 
 def test_media_player_state_playing_when_playback_playing_true() -> None:

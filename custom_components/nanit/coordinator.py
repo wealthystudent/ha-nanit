@@ -165,6 +165,8 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
             name=f"{DOMAIN}_{camera.uid}",
         )
         self.camera = camera
+        # Local preference shared by the duration select and this camera's player.
+        self.playback_duration: int | None = None
         self.baby = baby
         self.connected: bool = False
         self._unsubscribe: Callable[[], None] | None = None

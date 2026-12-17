@@ -511,7 +511,7 @@ class NanitCamera:
         Args:
             track: Filename of the track to play (e.g. "Birds.wav").
                    If None, starts/resumes the last-used track.
-            duration: Playback duration in seconds. Defaults to 8 hours.
+            duration: Playback duration in seconds. Defaults to 24 hours.
         """
         self._cancel_track_lookup()
         proto_playback = Playback(

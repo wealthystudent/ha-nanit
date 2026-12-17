@@ -52,6 +52,7 @@ from custom_components.nanit.coordinator import (
     NanitPushCoordinator,
 )
 from custom_components.nanit.media_player import NanitMediaPlayer
+from custom_components.nanit.select import NanitDurationSelect
 from custom_components.nanit.sensor import SENSORS, NanitSensor
 from custom_components.nanit.switch import SWITCHES, NanitSwitch
 
@@ -122,6 +123,7 @@ def _push_coordinator(
     coordinator = MagicMock()
     coordinator.data = state
     coordinator.camera = MagicMock(uid="cam_1", baby_uid="baby_1")
+    coordinator.playback_duration = None
     coordinator.baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     coordinator.last_update_success = last_update_success
     coordinator.connected = connected
@@ -394,7 +396,7 @@ async def test_media_player_play_calls_camera_start_playback() -> None:
 
     await entity.async_media_play()
 
-    camera.async_start_playback.assert_awaited_once_with()
+    camera.async_start_playback.assert_awaited_once_with(duration=None)
 
 
 async def test_media_player_stop_calls_camera_stop_playback() -> None:
@@ -418,7 +420,60 @@ async def test_media_player_select_source_calls_start_playback_with_track() -> N
 
     await entity.async_select_source("Birds.wav")
 
-    camera.async_start_playback.assert_awaited_once_with(track="Birds.wav")
+    camera.async_start_playback.assert_awaited_once_with(track="Birds.wav", duration=None)
+
+
+@pytest.mark.parametrize(
+    ("option", "seconds"),
+    [
+        ("30_minutes", 1800),
+        ("1_hour", 3600),
+        ("2_hours", 7200),
+        ("4_hours", 14400),
+        ("8_hours", 28800),
+        ("12_hours", 43200),
+        ("24_hours", 86400),
+        ("continuous", 0),
+    ],
+)
+async def test_sound_duration_applies_to_next_start_only(option: str, seconds: int) -> None:
+    coordinator = _push_coordinator(_camera_state(playback=PlaybackState(playing=True)))
+    other = _push_coordinator(_camera_state())
+    camera = MagicMock(uid="cam_1", async_start_playback=AsyncMock())
+    player = NanitMediaPlayer(coordinator, camera)
+    duration = NanitDurationSelect(coordinator)
+    _disable_state_writes(player)
+    _disable_state_writes(duration)
+    assert duration.current_option == "24_hours"
+    assert option in duration.options
+    await duration.async_select_option(option)
+    assert duration.current_option == option
+    assert other.playback_duration is None
+    camera.async_start_playback.assert_not_awaited()
+    await player.async_media_play()
+    camera.async_start_playback.assert_awaited_once_with(duration=seconds)
+    await player.async_select_source("Wind.wav")
+    camera.async_start_playback.assert_awaited_with(track="Wind.wav", duration=seconds)
+
+
+@pytest.mark.parametrize(
+    ("saved", "option", "seconds"),
+    [(None, "24_hours", 86400), ("unknown", "24_hours", 86400), ("continuous", "continuous", 0)],
+)
+async def test_sound_duration_restores_offline(
+    saved: str | None, option: str, seconds: int
+) -> None:
+    coordinator = _push_coordinator(None, connected=False)
+    duration = NanitDurationSelect(coordinator)
+    state = MagicMock(state=saved) if saved else None
+    with (
+        patch("custom_components.nanit.select.NanitEntity.async_added_to_hass"),
+        patch.object(duration, "async_get_last_state", return_value=state),
+    ):
+        await duration.async_added_to_hass()
+    assert duration.available
+    assert duration.current_option == option
+    assert coordinator.playback_duration == seconds
 
 
 async def test_media_player_set_volume_level_calls_set_settings_with_volume() -> None:

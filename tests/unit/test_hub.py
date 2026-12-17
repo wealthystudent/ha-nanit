@@ -16,7 +16,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
-from aionanit.models import Baby, CareLogFetch, NetworkInfo
+from aionanit.models import Baby, CameraState, CareLogFetch, NetworkInfo
 from aionanit.rest import NanitRestClient
 from custom_components.nanit.const import CONF_CAMERA_IPS, CONF_REFRESH_TOKEN, DOMAIN
 from custom_components.nanit.coordinator import (
@@ -56,7 +56,8 @@ def _make_mock_camera(uid: str, baby_uid: str) -> MagicMock:
     cam.uid = uid
     cam.baby_uid = baby_uid
     cam.connected = True
-    cam.state = MagicMock()
+    # Restored media players serialize their state when the entry unloads.
+    cam.state = CameraState()
     cam.subscribe = MagicMock(return_value=lambda: None)
     cam.async_start = AsyncMock()
     cam.async_stop = AsyncMock()
@@ -1035,6 +1036,7 @@ async def test_a_baby_row_without_a_string_uid_never_stops_its_siblings(
         return await rest.async_get_babies("token")
 
     mock_nanit_client.async_get_babies.side_effect = get_babies
+    mock_nanit_client.camera.return_value.state = CameraState()
     mock_nanit_client.async_get_calendar_result = AsyncMock(
         side_effect=lambda _uid, start, end: CareLogFetch(logs=(), start=start, end=end, dropped=0)
     )

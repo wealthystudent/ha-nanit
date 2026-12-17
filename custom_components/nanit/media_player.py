@@ -15,8 +15,9 @@ from homeassistant.components.media_player.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 
-from aionanit import NanitCamera
+from aionanit import NanitCamera, NanitError
 
 from . import NanitConfigEntry
 from .coordinator import NanitPushCoordinator
@@ -42,7 +43,7 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
+class NanitMediaPlayer(NanitEntity, RestoreEntity, MediaPlayerEntity):
     """Media player entity for the Nanit camera's built-in sound machine.
 
     Controls white noise playback via the camera WebSocket: start/stop,
@@ -71,6 +72,28 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         self._command_playing: bool | None = None
         self._command_track: str | None = None
         self._command_ts: float = 0.0
+        self._last_track: str | None = None
+        self._play_request: object | None = None
+
+    @property
+    def extra_restore_state_data(self) -> RestoredExtraData:
+        """Keep the last played filename separate from the current source while idle."""
+        return RestoredExtraData({"last_track": self._last_track})
+
+    async def async_added_to_hass(self) -> None:
+        """Prefer a currently playing track over a saved one."""
+        await super().async_added_to_hass()
+        saved = await self.async_get_last_extra_data()
+        if saved is not None and isinstance(track := saved.as_dict().get("last_track"), str):
+            self._last_track = track
+        self._remember_playing_track()
+
+    def _remember_playing_track(self) -> None:
+        """Ignore idle reports, even when the camera names a different track."""
+        if self.coordinator.data is not None:
+            playback = self.coordinator.data.playback
+            if playback.playing and playback.current_track:
+                self._last_track = playback.current_track
 
     @property
     def state(self) -> MediaPlayerState | None:
@@ -125,8 +148,31 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
         await self._camera.async_set_settings(volume=int(volume * 100))
         self.async_write_ha_state()
 
+    def _usable_track(self, track: str | None) -> bool:
+        """Accept a named track unless the camera's catalogue rules it out."""
+        tracks = self.source_list
+        return bool(track and (not tracks or track in tracks))
+
     async def async_media_play(self) -> None:
-        """Start sound machine playback."""
+        """Prefer the last playing track, then ask the camera before a bare start."""
+        request = self._play_request = object()
+        track = self._last_track
+        if not self._usable_track(track):
+            try:
+                playback = await self.coordinator.camera.async_get_playback(
+                    reconnect_on_failure=False
+                )
+                track = playback.current_track
+            except NanitError:
+                _LOGGER.debug("Could not read the camera track before Play")
+                track = None
+            # Stop, source selection or another Play supersedes this lookup.
+            if self._play_request is not request:
+                return
+        if track and self._usable_track(track):
+            await self.async_select_source(track)
+            return
+
         self._command_playing = True
         self._command_ts = time.monotonic()
         self.async_write_ha_state()
@@ -139,6 +185,7 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
 
     async def async_media_stop(self) -> None:
         """Stop sound machine playback."""
+        self._play_request = None
         self._command_playing = False
         self._command_ts = time.monotonic()
         self.async_write_ha_state()
@@ -151,6 +198,7 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
 
     async def async_select_source(self, source: str) -> None:
         """Select a sound track and start playback."""
+        self._play_request = None
         self._command_playing = True
         self._command_track = source
         self._command_ts = time.monotonic()
@@ -162,6 +210,8 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
             self._command_track = None
             self.async_write_ha_state()
             raise
+        self._last_track = source
+        self.async_write_ha_state()
 
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator.
@@ -182,4 +232,6 @@ class NanitMediaPlayer(NanitEntity, MediaPlayerEntity):
                 # Grace period expired — accept whatever the camera says.
                 self._command_playing = None
                 self._command_track = None
+        if self._command_playing is None:
+            self._remember_playing_track()
         self.async_write_ha_state()

@@ -275,6 +275,10 @@ The card provides:
 - Header power button (can be hidden in card settings)
 - Night light slider (drag to adjust brightness, 0% = off; can be hidden in card settings)
 - Sound machine controls with icon-based track selection (can be hidden in card settings)
+  - Play resumes the last sound played on that camera, even after a Home Assistant restart.
+    If the saved track is missing or no longer listed, Home Assistant asks Nanit for the
+    selected track before starting playback. It sends Play without a filename only if
+    neither source provides a usable track.
 - Volume slider
 - Network info popup (WiFi name, frequency, signal strength)
 

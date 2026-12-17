@@ -635,9 +635,13 @@ class NanitCameraEntity(NanitEntity, Camera):
         urls = [url for url in (cloud_url, local_url) if url]
         answers = await asyncio.gather(*(self._async_send_stop(url) for url in urls))
         stopped = [answer[0] for answer in answers]
-        if derived and answers[-1][1]:
-            # Counted as the idle stop counts its own.
-            self._derived_stop_attempts += 1
+        if local_url is not None and answers[-1][1]:
+            # A rename adds this object back, and a stop at shutdown then
+            # must not follow this one for the same push.
+            self._local_stop_reached_at = time.monotonic()
+            if derived:
+                # Counted as the idle stop counts its own.
+                self._derived_stop_attempts += 1
         if any(stopped):
             # A rename adds this object back at once, and a viewer then can
             # land in the wind-down.

@@ -275,6 +275,8 @@ The card provides:
 - Header power button (can be hidden in card settings)
 - Night light slider (drag to adjust brightness, 0% = off; can be hidden in card settings)
 - Sound machine controls with icon-based track selection (can be hidden in card settings)
+  - Play resumes the last sound played on that camera, even after a Home Assistant restart.
+    If no sound is remembered or the track is no longer listed, the camera chooses.
 - Volume slider
 - Network info popup (WiFi name, frequency, signal strength)
 

@@ -291,6 +291,65 @@ async def test_switch_camera_power_turn_off_calls_sleep_mode() -> None:
     assert entity.is_on is False
 
 
+async def test_media_player_resumes_after_stop_and_reload() -> None:
+    coordinator = _push_coordinator(_camera_state())
+    camera = MagicMock(
+        uid="cam_1", async_start_playback=AsyncMock(), async_stop_playback=AsyncMock()
+    )
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    await entity.async_select_source("Birds.wav")
+    await entity.async_media_stop()
+    coordinator.data = _camera_state(playback=PlaybackState(current_track="Wind.wav"))
+    entity._handle_coordinator_update()
+    await entity.async_media_play()
+    assert camera.async_start_playback.call_args.kwargs["track"] == "Birds.wav"
+
+    restored = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(restored)
+    with (
+        patch("custom_components.nanit.media_player.NanitEntity.async_added_to_hass"),
+        patch.object(
+            restored, "async_get_last_extra_data", return_value=entity.extra_restore_state_data
+        ),
+    ):
+        await restored.async_added_to_hass()
+    camera.async_start_playback.reset_mock()
+    await restored.async_media_play()
+    assert camera.async_start_playback.call_args.kwargs["track"] == "Birds.wav"
+
+
+async def test_media_player_follows_external_playback_and_ignores_idle_track() -> None:
+    coordinator = _push_coordinator(_camera_state())
+    camera = MagicMock(uid="cam_1", async_start_playback=AsyncMock())
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    for track in ("Birds.wav", "Wind.wav"):
+        coordinator.data = _camera_state(playback=PlaybackState(playing=True, current_track=track))
+        entity._handle_coordinator_update()
+    coordinator.data = _camera_state()
+    entity._handle_coordinator_update()
+    await entity.async_media_play()
+    assert camera.async_start_playback.call_args.kwargs["track"] == "Wind.wav"
+
+
+async def test_media_player_skips_missing_source_and_failed_selection() -> None:
+    coordinator = _push_coordinator(_camera_state())
+    camera = MagicMock(uid="cam_1", async_start_playback=AsyncMock())
+    entity = NanitMediaPlayer(coordinator, camera)
+    _disable_state_writes(entity)
+    await entity.async_select_source("Birds.wav")
+    camera.async_start_playback.side_effect = RuntimeError
+    with pytest.raises(RuntimeError):
+        await entity.async_select_source("Wind.wav")
+    camera.async_start_playback.side_effect = None
+    await entity.async_media_play()
+    assert camera.async_start_playback.call_args.kwargs["track"] == "Birds.wav"
+    coordinator.data = _camera_state(playback=PlaybackState(available_tracks=("Wind.wav",)))
+    await entity.async_media_play()
+    assert "track" not in camera.async_start_playback.call_args.kwargs
+
+
 def test_media_player_state_playing_when_playback_playing_true() -> None:
     coordinator = _push_coordinator(
         _camera_state(playback=PlaybackState(playing=True, current_track="White Noise.wav"))

@@ -41,6 +41,7 @@ jobs:
       actions: read # read the release-stable environment's protection rules
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
       is_stable: ${{ steps.meta.outputs.is_stable }}
       semver: ${{ steps.meta.outputs.semver }}
       pep440: ${{ steps.meta.outputs.pep440 }}
@@ -69,18 +70,22 @@ jobs:
             exit 1
           fi
 
-          if ! git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+          tag_sha=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}") || {
             echo "::error::Tag $TAG does not exist"
+            exit 1
+          }
+          if [[ ! "$tag_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Tag $TAG did not resolve to a commit SHA"
             exit 1
           fi
           # Only reviewed code ships: the tag must point into main's history.
-          if ! git merge-base --is-ancestor "$TAG" origin/main; then
+          if ! git merge-base --is-ancestor "$tag_sha" origin/main; then
             echo "::error::Tag $TAG is not on main"
             exit 1
           fi
           # The gate below is main's ci.yaml run against the tag's tree, which
           # needs uv.lock. Tags from before the uv pipeline can't be rebuilt.
-          if ! git cat-file -e "$TAG:uv.lock" 2> /dev/null; then
+          if ! git cat-file -e "$tag_sha:uv.lock" 2> /dev/null; then
             echo "::error::Tag $TAG predates the uv pipeline and can't be rebuilt"
             exit 1
           fi
@@ -103,9 +108,11 @@ jobs:
             exit 1
           fi
 
-          # Fail closed: nothing reaches PyPI or HACS, betas included, until
-          # the owner approves the pypi environment's gate. A missing reviewer
-          # would let any merged, labelled PR publish on its own.
+          # Fail closed: official workflow publishes to PyPI and HACS (betas
+          # included) wait for the owner to approve the pypi environment. A
+          # missing reviewer would let any merged, labelled PR publish on its own.
+          # (This gates the workflow; GitHub Write collaborator API permissions
+          # on releases are documented separately in SECURITY.md and docs/RELEASING.md.)
           if ! has_reviewer pypi; then
             echo "::error::The pypi environment needs a required reviewer (docs/RELEASING.md)"
             exit 1
@@ -113,6 +120,7 @@ jobs:
 
           {
             echo "tag=$TAG"
+            echo "sha=$tag_sha"
             echo "is_stable=$is_stable"
             echo "semver=$semver"
             echo "pep440=$pep440"
@@ -145,7 +153,7 @@ jobs:
     # The exact checks a PR runs, against the tagged commit.
     uses: ./.github/workflows/ci.yaml
     with:
-      ref: ${{ needs.resolve.outputs.tag }}
+      ref: ${{ needs.resolve.outputs.sha }}
 
   build:
     name: Build
@@ -158,7 +166,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.resolve.outputs.tag }}
+          ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -257,19 +265,69 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
           IS_STABLE: ${{ needs.resolve.outputs.is_stable }}
         run: |
-          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null || true)
-          if [ -n "$draft" ]; then
-            # Releases are immutable once published: the zip and tag never
-            # change, so a rerun only refreshes the notes. A draft left by an
-            # interrupted create still takes the zip.
-            if [ "$draft" = "true" ]; then
-              gh release upload "$TAG" nanit.zip --clobber
-            fi
+          set -euo pipefail
+          if gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > rel_resp.txt 2> rel_err.txt; then
+            awk 'BEGIN{body=0} body{print} !body && /^\r?$/{body=1}' rel_resp.txt > rel_body.json
+            # Tripwire: refuse to polish notes on an out-of-band or mutable published release.
+            jq -e '
+              .author.login == "github-actions[bot]"
+              and .draft == false
+              and .immutable == true
+              and ([.assets[] | select(.name == "nanit.zip")] | length > 0 and all(.uploader.login == "github-actions[bot]"))
+            ' rel_body.json > /dev/null || {
+              echo "::error::Existing published release ${TAG} failed bot-author/uploader/immutability check; refusing to edit"
+              exit 1
+            }
+            # Releases are immutable once published: the zip and tag never change, so a rerun only refreshes notes.
             gh release edit "$TAG" --notes-file notes.md
-          elif [ "$IS_STABLE" = "true" ]; then
-            gh release create "$TAG" nanit.zip --verify-tag --title "$TAG" \
-              --notes-file notes.md --latest
           else
-            gh release create "$TAG" nanit.zip --verify-tag --title "$TAG" \
-              --notes-file notes.md --prerelease --latest=false
+            http_code=$(head -n1 rel_resp.txt | tr -d '\r' | awk '{print $2}')
+            if [ "$http_code" != "404" ]; then
+              cat rel_err.txt >&2
+              exit 1
+            fi
+            # Not published yet: fetch all releases completely before checking for an interrupted draft.
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > all_releases.json
+            drafts_json=$(jq -s --arg tag "$TAG" '[.[][] | select(.draft == true and .tag_name == $tag)]' all_releases.json)
+            draft_count=$(jq 'length' <<< "$drafts_json")
+            if [ "$draft_count" -gt 1 ]; then
+              echo "::error::Multiple draft releases exist for ${TAG}; refusing to guess"
+              exit 1
+            elif [ "$draft_count" -eq 1 ]; then
+              jq -e '.[0] |
+                .author.login == "github-actions[bot]"
+                and (.assets | all(.name == "nanit.zip" and .uploader.login == "github-actions[bot]"))
+              ' <<< "$drafts_json" > /dev/null || {
+                echo "::error::Existing draft release ${TAG} failed bot-author/asset check; refusing to publish"
+                exit 1
+              }
+              draft_id=$(jq -r '.[0].id' <<< "$drafts_json")
+              if [[ ! "$draft_id" =~ ^[0-9]+$ ]]; then
+                echo "::error::Invalid draft release id for ${TAG}"
+                exit 1
+              fi
+              for aid in $(jq -r '.[0].assets[] | select(.name == "nanit.zip") | .id' <<< "$drafts_json"); do
+                if [[ "$aid" =~ ^[0-9]+$ ]]; then
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${aid}"
+                fi
+              done
+              gh api -X POST "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${draft_id}/assets?name=nanit.zip" \
+                -H "Content-Type: application/zip" \
+                --input nanit.zip > /dev/null
+              if [ "$IS_STABLE" = "true" ]; then
+                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
+                  -F draft=false -F prerelease=false -f make_latest=true \
+                  -f name="$TAG" -F body=@notes.md > /dev/null
+              else
+                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
+                  -F draft=false -F prerelease=true -f make_latest=false \
+                  -f name="$TAG" -F body=@notes.md > /dev/null
+              fi
+            elif [ "$IS_STABLE" = "true" ]; then
+              gh release create "$TAG" nanit.zip --verify-tag --title "$TAG" \
+                --notes-file notes.md --latest
+            else
+              gh release create "$TAG" nanit.zip --verify-tag --title "$TAG" \
+                --notes-file notes.md --prerelease --latest=false
+            fi
           fi

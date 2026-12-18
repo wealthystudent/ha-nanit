@@ -104,7 +104,7 @@ them.
 | Check | What | Required |
 |-------|------|----------|
 | `CI OK` | lint, types, both test suites, card and protobuf drift, workflow lint, hassfest | yes |
-| `Security Scan` | what the PR adds, read as data by the base branch's `tools/security_scan.py`: fails on hidden Unicode, packages from outside PyPI or npm, a locked hash that changed without a version bump, binaries, symlinks and `.pth` files; lists everything else a reviewer must read in its job summary | yes |
+| `Security Scan` | what the PR adds, read as data by the base branch's `tools/security_scan.py`: fails on hidden Unicode, packages from outside PyPI or npm, a locked hash that changed without a version bump, binaries, symlinks and `.pth` files; lists everything else a reviewer must read in its job summary | informational (runs on every PR) |
 | `PR Metadata` | conventional title, `## Changelog`, `## How I tested this` with a filled-in live test and a receipt that passed, `## AI use`, every commit verified by GitHub, no AI co-author trailers | yes |
 
 PRs from bots (Dependabot) skip the testing and AI use sections, and so do

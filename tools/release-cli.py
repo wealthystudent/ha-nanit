@@ -5,9 +5,11 @@ Single entry point for the release lifecycle:
   create PR → label → merge (publishes a beta automatically) → release stable
 
 Stable releases are owner only: the tag ruleset restricts stable tags and
-the release-stable environment needs the owner's approval. Every release,
-betas included, also waits for the owner at the pypi environment before
-anything reaches PyPI or HACS. This CLI gives both approvals for you.
+the release-stable environment needs the owner's approval. Every official
+workflow release, betas included, also waits for the owner at the pypi
+environment before PyPI or official HACS publishing runs (see docs/RELEASING.md
+for GitHub Write collaborator release API caveats). This CLI gives both
+approvals for you.
 
 Usage: python tools/release-cli.py
        just release
@@ -186,7 +188,7 @@ async def fetch_state() -> State:
     )
 
     # All remaining network + git calls fire in parallel
-    ahead, tags_raw, releases_json, pr_json, repo_json = await asyncio.gather(
+    ahead, tags_raw, releases_json, runs_json, pr_json, repo_json = await asyncio.gather(
         sh("git", "rev-list", "--count", f"origin/{MAIN_BRANCH}..HEAD"),
         sh(
             "git",
@@ -195,14 +197,11 @@ async def fetch_state() -> State:
             "--format=%(refname:short) %(creatordate:short)",
             "refs/tags/v*",
         ),
+        sh("gh", "api", "repos/{owner}/{repo}/releases?per_page=100"),
         sh(
             "gh",
-            "release",
-            "list",
-            "--limit",
-            "100",
-            "--json",
-            "tagName,isPrerelease,isDraft,publishedAt",
+            "api",
+            f"repos/{{owner}}/{{repo}}/actions/workflows/{RELEASE_WORKFLOW}/runs?branch={MAIN_BRANCH}&event=workflow_dispatch&per_page=100",
         ),
         sh(
             "gh",
@@ -240,18 +239,26 @@ async def fetch_state() -> State:
         if len(parts) == 2:
             tag_dates[parts[0]] = parts[1]
 
-    # Parse releases from GitHub
+    # Parse releases and release.yaml runs from GitHub
     released_tags: set[str] = set()
     release_dates: dict[str, str] = {}
     releases = json.loads(releases_json) if releases_json else []
+    ok_titles, runs_bounded, oldest_run = _parse_successful_release_runs(runs_json)
 
     for r in releases:
-        tag = r["tagName"]
-        is_pre = r.get("isPrerelease", False)
-        is_draft = r.get("isDraft", False)
-        date = r.get("publishedAt", "")[:10]
-        released_tags.add(tag)
-        release_dates[tag] = date
+        tag = r["tag_name"]
+        is_pre = r.get("prerelease", False)
+        is_draft = r.get("draft", False)
+        date = (r.get("published_at") or "")[:10]
+        if (
+            not is_draft
+            and is_pre
+            and _check_official_beta_release(
+                r, ok_titles, runs_bounded=runs_bounded, oldest_run_at=oldest_run
+            )[0]
+        ):
+            released_tags.add(tag)
+            release_dates[tag] = date
 
         if not is_pre and not is_draft and STABLE_RE.match(tag):
             info = StableInfo(
@@ -639,6 +646,10 @@ async def action_release_stable(state: State) -> None:
     if not await sh_ok("git", "cat-file", "-e", f"{sha}:uv.lock"):
         console.print("  [red]✗ That commit predates the uv pipeline and can't be released.[/]")
         return
+    beta_ok, beta_reason = await _verify_official_beta(state, beta.tag)
+    if not beta_ok:
+        console.print(f"  [red]✗ Refusing to promote {beta.tag}: {escape(beta_reason)}[/]")
+        return
     for environment in (STABLE_ENVIRONMENT, PUBLISH_ENVIRONMENT):
         if not await _has_reviewer(state, environment):
             console.print(
@@ -663,6 +674,87 @@ async def action_release_stable(state: State) -> None:
     if not await _dispatch(f"v{ver}"):
         return
     await _approve_gates(state, f"v{ver}")
+
+
+def _parse_successful_release_runs(runs_json: str) -> tuple[set[str] | None, bool, str]:
+    """Parse release.yaml runs on main into (successful_titles, bounded_100, oldest_created_at)."""
+    if not runs_json:
+        return None, False, ""
+    try:
+        data = json.loads(runs_json)
+    except json.JSONDecodeError:
+        return None, False, ""
+    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        return None, False, ""
+    bounded = len(runs) >= 100
+    ts_vals = [
+        str(r.get("created_at") or "") for r in runs if isinstance(r, dict) and r.get("created_at")
+    ]
+    oldest = min(ts_vals) if ts_vals else ""
+    titles = {
+        str(r["display_title"])
+        for r in runs
+        if isinstance(r, dict)
+        and r.get("event") == "workflow_dispatch"
+        and r.get("head_branch") == MAIN_BRANCH
+        and r.get("status") == "completed"
+        and r.get("conclusion") == "success"
+        and r.get("display_title")
+    }
+    return titles, bounded, oldest
+
+
+def _check_official_beta_release(
+    rel: dict[str, Any],
+    ok_titles: set[str] | None,
+    *,
+    runs_bounded: bool = False,
+    oldest_run_at: str = "",
+) -> tuple[bool, str]:
+    """Validate that a GitHub release is an official workflow-published beta prerelease."""
+    if not isinstance(rel, dict) or rel.get("draft") or not rel.get("prerelease"):
+        return False, "release is not a published prerelease"
+    tag = str(rel.get("tag_name") or "")
+    author = (rel.get("author") or {}).get("login")
+    if author != "github-actions[bot]":
+        return False, f"release author is {author or 'unknown'}, expected github-actions[bot]"
+    zips = [
+        a for a in (rel.get("assets") or []) if isinstance(a, dict) and a.get("name") == "nanit.zip"
+    ]
+    if not zips or any(
+        (z.get("uploader") or {}).get("login") != "github-actions[bot]" for z in zips
+    ):
+        return False, "nanit.zip missing or not uploaded by github-actions[bot]"
+    if rel.get("immutable") is not True:
+        return False, "beta release is not immutable"
+    pub = str(rel.get("published_at") or "")
+    if ok_titles is None:
+        return False, "could not verify matching successful release.yaml run on main"
+    within = (not runs_bounded) or (not oldest_run_at) or (not pub) or (pub >= oldest_run_at)
+    if within and f"Release {tag}" not in ok_titles:
+        return False, f"no matching successful {RELEASE_WORKFLOW} run on {MAIN_BRANCH}"
+    return True, ""
+
+
+async def _verify_official_beta(state: State, tag: str) -> tuple[bool, str]:
+    """Verify a beta tag has an official published prerelease and successful release.yaml provenance."""
+    raw, runs_json = await asyncio.gather(
+        sh("gh", "api", f"repos/{state.repo}/releases/tags/{tag}"),
+        sh(
+            "gh",
+            "api",
+            f"repos/{state.repo}/actions/workflows/{RELEASE_WORKFLOW}/runs?branch={MAIN_BRANCH}&event=workflow_dispatch&per_page=100",
+        ),
+    )
+    if not raw:
+        return False, "no published GitHub release found for tag"
+    try:
+        rel = json.loads(raw)
+    except json.JSONDecodeError:
+        return False, "could not parse GitHub release metadata"
+    ok_titles, bounded, oldest = _parse_successful_release_runs(runs_json)
+    return _check_official_beta_release(rel, ok_titles, runs_bounded=bounded, oldest_run_at=oldest)
 
 
 async def _has_reviewer(state: State, environment: str) -> bool:

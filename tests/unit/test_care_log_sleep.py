@@ -503,8 +503,14 @@ def _ago(hours: float) -> float:
 
 def _reads(
     *answers: tuple[list[CareLog], float, float, float],
+    carry_camera: bool = True,
 ) -> list[Any]:
-    """Make reads one after another: (answer, request start, request end, now) each."""
+    """Make reads one after another: (answer, request start, request end, now) each.
+
+    ``carry_camera`` goes to every read: False for reads made while the plan
+    has no sleep tracking. The first read has nothing kept, so it reads the
+    same either way.
+    """
     kept: tuple[SleepRecord, ...] = ()
     made = []
     for logs, start, end, now in answers:
@@ -516,6 +522,7 @@ def _reads(
             kept=kept,
             day_start=MIDNIGHT,
             day_end=MIDNIGHT + DAY,
+            carry_camera=carry_camera,
         )
         made.append(read)
         kept = read.records
@@ -850,13 +857,13 @@ def test_an_older_sleeps_start_does_not_stand_in_for_the_newest_ones() -> None:
     assert second.summary.last_sleep_length is None
 
 
-def test_when_a_plan_ends_the_ranges_camera_sleep_goes_and_an_older_one_stays() -> None:
-    """Today's behavior, a known limit in the README.
+def test_until_the_reader_knows_a_plan_ended_an_older_camera_sleep_stays() -> None:
+    """Reads that carry camera sleep, as a reader makes them until it sees the plan ended.
 
     Once a plan ends Nanit marks no session eligible. The next read drops the
     camera sleep inside its range, but a kept session that ended before the
     range isn't asked about, so it stays and the "last" values step back to
-    it. A change that reads the plan's own limit is meant to turn this around.
+    it. A reader goes on doing this when nothing reads the device list.
     """
     older = _log("auto_sleep", _ago(30), _ago(26), uid="c1")
     last_night = _log("auto_sleep", _ago(14), _ago(5), uid="c2")
@@ -872,6 +879,75 @@ def test_when_a_plan_ends_the_ranges_camera_sleep_goes_and_an_older_one_stays() 
     assert second.summary.last_sleep_length == 4 * HOUR
     assert second.summary.sleep_today == 0
     assert second.summary.sleep_sessions_today == 0
+
+
+def test_once_the_plan_has_no_sleep_tracking_the_older_camera_sleep_goes_too() -> None:
+    """The same two reads, made without carrying camera sleep.
+
+    The kept session that ended before the second read's range is no longer
+    carried, so nothing is left: the three "last" values are unknown and the
+    day's two totals are 0.
+    """
+    older = _log("auto_sleep", _ago(30), _ago(26), uid="c1")
+    last_night = _log("auto_sleep", _ago(14), _ago(5), uid="c2")
+    lapsed = _log("auto_sleep", _ago(14), _ago(5), uid="c2", status="not_eligible")
+
+    first, second = _reads(_seed([older, last_night]), _later([lapsed]), carry_camera=False)
+
+    assert first.summary.last_sleep_end == _ago(5)
+    assert len(first.records) == 2
+    assert second.records == ()
+    assert second.summary.last_sleep_start is None
+    assert second.summary.last_sleep_end is None
+    assert second.summary.last_sleep_length is None
+    assert second.summary.sleep_today == 0
+    assert second.summary.sleep_sessions_today == 0
+
+
+def test_with_no_sleep_tracking_a_kept_nap_stays_and_the_last_values_come_from_it() -> None:
+    """Naps logged by hand need no plan: only the camera session kept beside one goes."""
+    nap = _log("sleep", _ago(31), _ago(30), uid="n1")
+    session = _log("auto_sleep", _ago(28), _ago(26), uid="c1")
+
+    first, second = _reads(_seed([nap, session]), _later([]), carry_camera=False)
+
+    assert first.summary.last_sleep_end == _ago(26)
+    assert [(r.source, r.start, r.end) for r in second.records] == [
+        (SleepSource.MANUAL, _ago(31), _ago(30))
+    ]
+    assert second.summary.last_sleep_start == _ago(31)
+    assert second.summary.last_sleep_end == _ago(30)
+    assert second.summary.last_sleep_length == HOUR
+
+
+def test_with_no_sleep_tracking_only_kept_camera_sleep_is_dropped() -> None:
+    """Both camera kinds go once kept, and what a read returns as eligible is used as ever.
+
+    The records themselves are checked: in the summary a newer sleep would
+    hide an older one that had wrongly stayed. A session Nanit still marks
+    eligible inside the range counts, a cut one takes back the start a kept
+    copy was seen with, and both go once they have left the range.
+    """
+    detected = _log("auto_sleep", _ago(40), _ago(36), uid="c1")
+    hand_ended = _log("semi_auto_sleep", _ago(34), _ago(32), uid="c2")
+    whole = _log("auto_sleep", _ago(30), _ago(20), uid="c3")
+    cut = _log("auto_sleep", _ago(24) - 437, _ago(20), uid="c3")
+    recent = _log("semi_auto_sleep", _ago(5), _ago(4), uid="c4")
+
+    first, second, third = _reads(
+        _seed([detected, hand_ended, whole]),
+        _later([cut, recent]),
+        _later([], now=NOW + 30 * HOUR),
+        carry_camera=False,
+    )
+
+    assert len(first.records) == 3
+    assert [(r.source, r.start, r.end, r.start_trusted) for r in second.records] == [
+        (SleepSource.CAMERA, _ago(30), _ago(20), True),
+        (SleepSource.CAMERA_STARTED, _ago(5), _ago(4), True),
+    ]
+    assert second.summary.last_sleep_end == _ago(4)
+    assert third.records == ()
 
 
 def test_a_record_is_kept_for_seven_days_after_it_ended() -> None:

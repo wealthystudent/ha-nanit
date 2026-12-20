@@ -41,7 +41,9 @@ HTTP_FILTER_LOGGER = "homeassistant.components.http.security_filter"
 # aiohttp's access log, off unless a user turns it on, logs every request line.
 ACCESS_LOGGER = "aiohttp.access"
 # Supported media players documented in README and their transport libraries
-# log signed or token audio URLs at DEBUG.
+# log signed or token audio URLs at DEBUG, and core logs state_changed events
+# carrying a player's media_content_id at DEBUG.
+HOMEASSISTANT_CORE_LOGGER = "homeassistant.core"
 CAST_MEDIA_PLAYER_LOGGER = "homeassistant.components.cast.media_player"
 PYCHROMECAST_SOCKET_LOGGER = "pychromecast.socket_client"
 PYCHROMECAST_CONTROLLERS_LOGGER = "pychromecast.controllers"
@@ -182,6 +184,7 @@ def async_mask_audio_urls_in_ban_log() -> None:
         BAN_LOGGER,
         HTTP_FILTER_LOGGER,
         ACCESS_LOGGER,
+        HOMEASSISTANT_CORE_LOGGER,
         CAST_MEDIA_PLAYER_LOGGER,
         PYCHROMECAST_SOCKET_LOGGER,
         PYCHROMECAST_CONTROLLERS_LOGGER,

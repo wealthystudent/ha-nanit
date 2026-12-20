@@ -24,6 +24,7 @@ from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.log_redaction import (
     CAST_MEDIA_PLAYER_LOGGER,
+    HOMEASSISTANT_CORE_LOGGER,
     PYCHROMECAST_CONTROLLERS_LOGGER,
     PYCHROMECAST_SOCKET_LOGGER,
     SOCO_EVENTS_BASE_LOGGER,
@@ -71,6 +72,7 @@ def _clean_loggers():
         for name in (
             *EXPECTED_LOGGERS,
             CAMERA_STREAM_LOGGER,
+            HOMEASSISTANT_CORE_LOGGER,
             CAST_MEDIA_PLAYER_LOGGER,
             PYCHROMECAST_SOCKET_LOGGER,
             PYCHROMECAST_CONTROLLERS_LOGGER,
@@ -207,6 +209,7 @@ def test_audio_log_redaction_covers_cast_and_sonos_players(
     async_mask_audio_urls_in_ban_log()
     signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
     for name in (
+        HOMEASSISTANT_CORE_LOGGER,
         CAST_MEDIA_PLAYER_LOGGER,
         PYCHROMECAST_SOCKET_LOGGER,
         PYCHROMECAST_CONTROLLERS_LOGGER,
@@ -216,6 +219,13 @@ def test_audio_log_redaction_covers_cast_and_sonos_players(
         SOCO_EVENTS_BASE_LOGGER,
     ):
         caplog.set_level(logging.DEBUG, logger=name)
+
+    logging.getLogger(HOMEASSISTANT_CORE_LOGGER).debug(
+        "Bus:Handling <Event state_changed[L]: entity_id=media_player.bedroom_speaker, "
+        "new_state=<state media_player.bedroom_speaker=playing; media_content_id=%s, "
+        "media_content_type=audio/aac>>",
+        signed,
+    )
 
     logging.getLogger(CAST_MEDIA_PLAYER_LOGGER).debug(
         "[%s %s] Playing %s with default_media_receiver",
@@ -249,6 +259,7 @@ def test_audio_log_redaction_covers_cast_and_sonos_players(
     )
 
     assert TOKEN not in caplog.text
+    assert f"media_content_id=http://ha.local:8123/api/nanit/audio/{CAMERA}?***," in caplog.text
     assert f"'http://ha.local:8123/api/nanit/audio/{CAMERA}?***'," in caplog.text
     assert f"media_id http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
     assert f"'http://ha.local:8123/api/nanit/audio/{CAMERA}?***')," in caplog.text

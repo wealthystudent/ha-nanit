@@ -40,9 +40,12 @@ BAN_LOGGER = "homeassistant.components.http.ban"
 HTTP_FILTER_LOGGER = "homeassistant.components.http.security_filter"
 # aiohttp's access log, off unless a user turns it on, logs every request line.
 ACCESS_LOGGER = "aiohttp.access"
-# Supported media players documented in README log signed or token audio URLs at DEBUG.
+# Supported media players documented in README and their transport libraries
+# log signed or token audio URLs at DEBUG.
 CAST_MEDIA_PLAYER_LOGGER = "homeassistant.components.cast.media_player"
+PYCHROMECAST_SOCKET_LOGGER = "pychromecast.socket_client"
 SONOS_MEDIA_PLAYER_LOGGER = "homeassistant.components.sonos.media_player"
+SOCO_SERVICES_LOGGER = "soco.services"
 
 # The baby uid has no dots, and the token is a JWT: base64url segments joined by
 # dots. The host may carry a port, and the slashes may be percent-encoded.
@@ -91,10 +94,10 @@ def _mask_audio_query(match: re.Match[str]) -> str:
     # query. Encoding nested deeper than we look is masked too.
     decoded = _fully_unquoted(match.group(0))
     if decoded is None or "/api/nanit/audio/" in decoded:
-        # Preserve closing quotes or dict delimiters from the log line
-        # (aiohttp quotes Referer; Cast logs app_data as a dict repr).
+        # Preserve closing quotes or container delimiters from the log line
+        # (aiohttp quotes Referer; Cast logs dicts; SoCo logs tuples).
         text = match.group(0)
-        suffix = text[len(text.rstrip("\"',}")) :]
+        suffix = text[len(text.rstrip("\"',})")) :]
         return f"{match.group(1)}{_REDACTED}{suffix}"
     return match.group(0)
 
@@ -177,7 +180,9 @@ def async_mask_audio_urls_in_ban_log() -> None:
         HTTP_FILTER_LOGGER,
         ACCESS_LOGGER,
         CAST_MEDIA_PLAYER_LOGGER,
+        PYCHROMECAST_SOCKET_LOGGER,
         SONOS_MEDIA_PLAYER_LOGGER,
+        SOCO_SERVICES_LOGGER,
     ):
         logging.getLogger(name).addFilter(_FILTER)
 

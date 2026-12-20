@@ -73,11 +73,12 @@ _LOCAL_FLV_SECRET = re.compile(
 _LOCAL_PUSH_KEY = re.compile(
     r"(rtmps?://(?!media-secured\.nanit\.com)[^/\s]+/nanit/)[A-Za-z0-9_\-]+", re.IGNORECASE
 )
-# The audio endpoint's whole query: ?token= or a signed path's authSig=. A
-# path or query may hold a literal quote, so only whitespace ends it, and the
-# logged path may keep escapes that the router decodes (%61udio). A match
-# starts only at a word's start, so a long URL is scanned once.
-_URL_QUERY = re.compile(r"(?<!\S)(\S*?\?)\S+")
+# The audio endpoint's whole query: ?token= or a signed path's authSig=,
+# including standalone percent-encoded URLs (%3F, %253F, ...). A path or query
+# may hold a literal quote, so only whitespace ends it, and the logged path may
+# keep escapes that the router decodes (%61udio). A match starts only at a
+# word's start, so a long URL is scanned once.
+_URL_QUERY = re.compile(r"(?<!\S)(\S*?(?:\?|%(?:25)*3[fF]))\S+")
 _REDACTED = "***"
 _MAX_UNQUOTE = 4
 _FORMATTER = logging.Formatter()
@@ -111,9 +112,37 @@ def _mask_audio_query(match: re.Match[str]) -> str:
 
 def redact_audio_url(text: str) -> str:
     """Mask the query string of any Nanit audio URL in ``text``."""
-    if "?" not in text:
+    if "?" not in text and "%" not in text:
         return text
     return _URL_QUERY.sub(_mask_audio_query, text)
+
+
+def _exception_has_audio_url(exc: BaseException | None) -> bool:
+    """Return True if ``exc`` or any chained exception carries a Nanit audio URL.
+
+    Inspects exception messages in memory without formatting stack frames, so
+    unrelated exceptions never trigger linecache file I/O on the event loop.
+    """
+    stack: list[BaseException] = []
+    if exc is not None:
+        stack.append(exc)
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        message = str(current)
+        if redact_audio_url(message) != message:
+            return True
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        if isinstance(current, BaseExceptionGroup):
+            stack.extend(current.exceptions)
+    return False
 
 
 def redact_stream_token(text: str) -> str:
@@ -185,10 +214,9 @@ class AudioUrlFilter(logging.Filter):
             if redacted_headers != headers:
                 record.request_header = redacted_headers
         if record.exc_info and not record.exc_text:
-            exc_text = _FORMATTER.formatException(record.exc_info)
-            redacted_exc = redact_audio_url(exc_text)
-            if redacted_exc != exc_text:
-                record.exc_text = redacted_exc
+            if _exception_has_audio_url(record.exc_info[1]):
+                exc_text = _FORMATTER.formatException(record.exc_info)
+                record.exc_text = redact_audio_url(exc_text)
         elif record.exc_text:
             redacted_exc = redact_audio_url(record.exc_text)
             if redacted_exc != record.exc_text:

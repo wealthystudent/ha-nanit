@@ -230,6 +230,50 @@ def test_redact_leaves_deeply_encoded_unrelated_queries_alone() -> None:
     assert redact_stream_token(line) == line
 
 
+@pytest.mark.parametrize(
+    ("encoded", "expected_prefix"),
+    [
+        (
+            _quoted(f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}", times=1),
+            _quoted(f"http://ha.local:8123/api/nanit/audio/{CAMERA}?", times=1),
+        ),
+        (
+            _quoted(f"/api/nanit/audio/{CAMERA}?token={TOKEN}", times=2),
+            _quoted(f"/api/nanit/audio/{CAMERA}?", times=2),
+        ),
+    ],
+)
+def test_redact_masks_standalone_percent_encoded_audio_urls(
+    encoded: str, expected_prefix: str
+) -> None:
+    redacted = redact_audio_url(f"Failed to load {encoded}")
+    assert TOKEN not in redacted
+    assert redacted == f"Failed to load {expected_prefix}***"
+
+
+def test_redact_leaves_standalone_percent_encoded_unrelated_urls_alone() -> None:
+    encoded = _quoted(f"http://example.com/other/path?token={TOKEN}", times=1)
+    line = f"Failed to load {encoded}"
+    assert redact_audio_url(line) == line
+
+
+def test_audio_filter_skips_traceback_formatting_for_unrelated_exceptions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async_mask_audio_urls_in_ban_log()
+    with patch(
+        "custom_components.nanit.log_redaction._FORMATTER.formatException",
+        side_effect=AssertionError("formatException should not run for unrelated errors"),
+    ):
+        try:
+            raise ValueError("unrelated boom")
+        except ValueError:
+            logging.getLogger("homeassistant.components.automation.other").exception(
+                "Action failed"
+            )
+    assert "Action failed" in caplog.text
+
+
 async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:

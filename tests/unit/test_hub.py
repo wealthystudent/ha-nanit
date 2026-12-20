@@ -13,10 +13,11 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
 
-from aionanit.models import Baby, CameraState, CareLogFetch, NetworkInfo
+from aionanit.models import Baby, CameraState, CareLogFetch, NetworkInfo, PlaybackState
 from aionanit.rest import NanitRestClient
 from custom_components.nanit.const import CONF_CAMERA_IPS, CONF_REFRESH_TOKEN, DOMAIN
 from custom_components.nanit.coordinator import (
@@ -67,6 +68,58 @@ def _make_mock_camera(uid: str, baby_uid: str) -> MagicMock:
 aionanit = importlib.import_module("aionanit")
 NanitAuthError = aionanit.NanitAuthError
 NanitConnectionError = aionanit.NanitConnectionError
+
+
+@pytest.mark.parametrize("already_playing", [False, True])
+async def test_sound_machine_restores_tracks_per_camera(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, already_playing: bool
+) -> None:
+    """Reload real entities and prefer current playback over the persisted filename."""
+    entry = _make_entry(hass)
+    mock_nanit_client.async_get_babies.return_value = [MOCK_BABY_1, MOCK_BABY_2]
+    tracks = {"cam_1": "Birds.wav", "cam_2": "Wind.wav"}
+    cameras: dict[str, MagicMock] = {}
+    reloading = False
+
+    def make_camera(uid: str, baby_uid: str, **_kwargs: object) -> MagicMock:
+        camera = _make_mock_camera(uid, baby_uid)
+        camera.async_start_playback = AsyncMock()
+        camera.async_stop_playback = AsyncMock()
+        camera.async_get_playback = AsyncMock()
+        if reloading and already_playing and uid == "cam_1":
+            camera.state = CameraState(
+                playback=PlaybackState(playing=True, current_track="Waves.wav")
+            )
+        cameras[uid] = camera
+        return camera
+
+    mock_nanit_client.camera.side_effect = make_camera
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    players = {}
+    for uid, track in tracks.items():
+        player = registry.async_get_entity_id("media_player", DOMAIN, f"{uid}_sound_machine")
+        assert player is not None
+        players[uid] = player
+        await hass.services.async_call(
+            "media_player", "select_source", {"entity_id": player, "source": track}, blocking=True
+        )
+        await hass.services.async_call(
+            "media_player", "media_stop", {"entity_id": player}, blocking=True
+        )
+
+    reloading = True
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    for uid, player in players.items():
+        await hass.services.async_call(
+            "media_player", "media_play", {"entity_id": player}, blocking=True
+        )
+        expected = "Waves.wav" if already_playing and uid == "cam_1" else tracks[uid]
+        cameras[uid].async_get_playback.assert_not_awaited()
+        cameras[uid].async_start_playback.assert_awaited_once()
+        assert cameras[uid].async_start_playback.call_args.kwargs["track"] == expected
 
 
 async def test_setup_single_baby(hass: HomeAssistant, mock_nanit_client) -> None:

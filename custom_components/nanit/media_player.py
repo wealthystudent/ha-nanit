@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoredExtraData, RestoreEntity
 
-from aionanit import NanitCamera, NanitError
+from aionanit import NanitCamera
 
 from . import NanitConfigEntry
 from .coordinator import NanitPushCoordinator
@@ -73,7 +73,6 @@ class NanitMediaPlayer(NanitEntity, RestoreEntity, MediaPlayerEntity):
         self._command_track: str | None = None
         self._command_ts: float = 0.0
         self._last_track: str | None = None
-        self._play_request: object | None = None
 
     @property
     def extra_restore_state_data(self) -> RestoredExtraData:
@@ -148,29 +147,11 @@ class NanitMediaPlayer(NanitEntity, RestoreEntity, MediaPlayerEntity):
         await self._camera.async_set_settings(volume=int(volume * 100))
         self.async_write_ha_state()
 
-    def _usable_track(self, track: str | None) -> bool:
-        """Accept a named track unless the camera's catalogue rules it out."""
-        tracks = self.source_list
-        return bool(track and (not tracks or track in tracks))
-
     async def async_media_play(self) -> None:
-        """Prefer the last playing track, then ask the camera before a bare start."""
-        request = self._play_request = object()
-        track = self._last_track
-        if not self._usable_track(track):
-            try:
-                playback = await self.coordinator.camera.async_get_playback(
-                    reconnect_on_failure=False
-                )
-                track = playback.current_track
-            except NanitError:
-                _LOGGER.debug("Could not read the camera track before Play")
-                track = None
-            # Stop, source selection or another Play supersedes this lookup.
-            if self._play_request is not request:
-                return
-        if track and self._usable_track(track):
-            await self.async_select_source(track)
+        """Resume the last played track when the camera still offers it."""
+        tracks = self.source_list
+        if self._last_track and (not tracks or self._last_track in tracks):
+            await self.async_select_source(self._last_track)
             return
 
         self._command_playing = True
@@ -185,7 +166,6 @@ class NanitMediaPlayer(NanitEntity, RestoreEntity, MediaPlayerEntity):
 
     async def async_media_stop(self) -> None:
         """Stop sound machine playback."""
-        self._play_request = None
         self._command_playing = False
         self._command_ts = time.monotonic()
         self.async_write_ha_state()
@@ -198,7 +178,6 @@ class NanitMediaPlayer(NanitEntity, RestoreEntity, MediaPlayerEntity):
 
     async def async_select_source(self, source: str) -> None:
         """Select a sound track and start playback."""
-        self._play_request = None
         self._command_playing = True
         self._command_track = source
         self._command_ts = time.monotonic()

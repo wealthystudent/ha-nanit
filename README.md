@@ -59,6 +59,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 👁️ Motion & sound detection
 - 😴 Sleep state: asleep, awake or out of bed, as the Nanit app's activity timeline shows it (see [Sleep state](#sleep-state))
 - 💡 Night light switch
+- 🔊 Sound machine — Play resumes the last sound played on that camera, even after a Home Assistant restart.
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
@@ -275,10 +276,6 @@ The card provides:
 - Header power button (can be hidden in card settings)
 - Night light slider (drag to adjust brightness, 0% = off; can be hidden in card settings)
 - Sound machine controls with icon-based track selection (can be hidden in card settings)
-  - Play resumes the last sound played on that camera, even after a Home Assistant restart.
-    If the saved track is missing or no longer listed, Home Assistant asks Nanit for the
-    selected track before starting playback. It sends Play without a filename only if
-    neither source provides a usable track.
 - Volume slider
 - Network info popup (WiFi name, frequency, signal strength)
 

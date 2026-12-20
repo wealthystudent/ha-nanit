@@ -922,7 +922,14 @@ class NanitCameraEntity(NanitEntity, Camera):
 
     def local_audio_channel(self) -> StreamChannel | None:
         """Return the receiver channel for the audio view, on the local route only."""
-        if self._removed or self._local is None or not self.is_on or not self._local.active:
+        if (
+            self._removed
+            or self._shutting_down
+            or self._sleep_requested
+            or self._local is None
+            or not self.is_on
+            or not self._local.active
+        ):
             return None
         return self._local.channel
 

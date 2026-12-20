@@ -900,3 +900,43 @@ async def test_audio_does_not_subscribe_when_removed_during_start(
     assert response.status == 503
     subscribe.assert_not_called()
     assert channel.consumer_count == 0
+
+
+async def test_audio_refused_while_turning_off(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+    channel.publish_started(1, "192.168.1.20", lambda: None)
+    stopping = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def slow_stop() -> None:
+        stopping.set()
+        await finish.wait()
+
+    view_entity._camera.async_stop_streaming = AsyncMock(side_effect=slow_stop)
+    view_entity._camera.async_set_settings = AsyncMock()
+    turn_off = asyncio.create_task(view_entity.async_turn_off())
+    await stopping.wait()
+    try:
+        client = await hass_client()
+        with patch.object(channel, "subscribe", wraps=channel.subscribe) as subscribe:
+            response = await client.get("/api/nanit/audio/camera.nursery")
+        assert response.status == 503
+        subscribe.assert_not_called()
+    finally:
+        finish.set()
+        await turn_off
+
+
+async def test_audio_refused_during_shutdown(
+    hass: HomeAssistant, hass_client: Any, view_entity: NanitCameraEntity
+) -> None:
+    channel = _channel(view_entity)
+    channel.publish_started(1, "192.168.1.20", lambda: None)
+    await view_entity.async_stop_pushes_on_shutdown()
+    client = await hass_client()
+    with patch.object(channel, "subscribe", wraps=channel.subscribe) as subscribe:
+        response = await client.get("/api/nanit/audio/camera.nursery")
+    assert response.status == 503
+    subscribe.assert_not_called()

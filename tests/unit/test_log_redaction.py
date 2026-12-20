@@ -13,7 +13,9 @@ from urllib.parse import quote
 
 import av
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.script import Script
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -23,8 +25,11 @@ _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.log_redaction import (
+    ACCESS_LOGGER,
+    BAN_LOGGER,
     CAST_MEDIA_PLAYER_LOGGER,
     HOMEASSISTANT_CORE_LOGGER,
+    HTTP_FILTER_LOGGER,
     PYCHROMECAST_CONTROLLERS_LOGGER,
     PYCHROMECAST_SOCKET_LOGGER,
     SOCO_EVENTS_BASE_LOGGER,
@@ -33,11 +38,13 @@ from custom_components.nanit.log_redaction import (
     SONOS_MEDIA_PLAYER_LOGGER,
     STREAM_LOGGERS,
     WEBSOCKET_CONNECTION_LOGGER,
+    AudioUrlFilter,
     StreamTokenFilter,
     async_attach_to_camera_stream,
     async_install_stream_token_filter,
     async_mask_audio_urls_in_ban_log,
     async_remove_stream_token_filter,
+    redact_audio_url,
     redact_stream_token,
 )
 
@@ -61,8 +68,12 @@ CAMERA = "camera.nursery"
 CAMERA_STREAM_LOGGER = f"homeassistant.components.stream.stream.{CAMERA}"
 
 
-def _filters_on(name: str) -> list[StreamTokenFilter]:
-    return [f for f in logging.getLogger(name).filters if isinstance(f, StreamTokenFilter)]
+def _filters_on(name: str) -> list[logging.Filter]:
+    return [
+        f
+        for f in logging.getLogger(name).filters
+        if isinstance(f, (StreamTokenFilter, AudioUrlFilter))
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -73,6 +84,9 @@ def _clean_loggers():
         for name in (
             *EXPECTED_LOGGERS,
             CAMERA_STREAM_LOGGER,
+            BAN_LOGGER,
+            HTTP_FILTER_LOGGER,
+            ACCESS_LOGGER,
             HOMEASSISTANT_CORE_LOGGER,
             WEBSOCKET_CONNECTION_LOGGER,
             CAST_MEDIA_PLAYER_LOGGER,
@@ -85,6 +99,10 @@ def _clean_loggers():
         ):
             for f in _filters_on(name):
                 logging.getLogger(name).removeFilter(f)
+        for handler in logging.getLogger().handlers:
+            for f in list(handler.filters):
+                if isinstance(f, AudioUrlFilter):
+                    handler.removeFilter(f)
 
     strip()
     yield
@@ -195,14 +213,63 @@ def _quoted(text: str, *, times: int) -> str:
         f"http://ha.local/page?next=/api/nanit/audio/camera.nursery?token={TOKEN}",
         f"http://ha.local/page?next=%2Fapi%2Fnanit%2Faudio%2Fcamera.nursery%3Ftoken%3D{TOKEN}",
         f"http://ha.local/page?next=%2Fapi%2Fnanit%2F%2561udio%2Fcamera.nursery%3Ftoken%3D{TOKEN}",
-        # Nested deeper than the filter decodes: masked whatever it holds.
-        "http://ha.local/page?next=" + _quoted(f"/x?token={TOKEN}", times=5),
+        "http://ha.local/page?next="
+        + _quoted(f"/api/nanit/audio/camera.nursery?token={TOKEN}", times=3),
     ],
 )
 def test_redact_masks_an_audio_url_inside_another_query(url: str) -> None:
     redacted = redact_stream_token(f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"')
     assert TOKEN not in redacted
     assert '"http://ha.local/page?***" "speaker"' in redacted
+
+
+def test_redact_leaves_deeply_encoded_unrelated_queries_alone() -> None:
+    url = "http://ha.local/page?next=" + _quoted(f"/other/path?token={TOKEN}", times=5)
+    line = f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"'
+    assert redact_audio_url(line) == line
+    assert redact_stream_token(line) == line
+
+
+async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    async_mask_audio_urls_in_ban_log()
+    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
+
+    async def fail_cast(call: ServiceCall) -> None:
+        raise HomeAssistantError(
+            f"Failed to cast media {signed} from internal_url (http://ha.local:8123)."
+        )
+
+    hass.services.async_register("media_player", "play_media", fail_cast)
+
+    for domain, logger_name in (
+        ("automation", "homeassistant.components.automation.nursery_audio"),
+        ("script", "homeassistant.components.script.nursery_audio"),
+    ):
+        caplog.clear()
+        caplog.set_level(logging.ERROR, logger=logger_name)
+        script = Script(
+            hass,
+            [
+                {
+                    "action": "media_player.play_media",
+                    "target": {"entity_id": "media_player.bedroom_speaker"},
+                    "data": {
+                        "media_content_id": f"/api/nanit/audio/{CAMERA}",
+                        "media_content_type": "audio/aac",
+                    },
+                }
+            ],
+            "Nursery audio",
+            domain,
+            logger=logging.getLogger(logger_name),
+        )
+        with pytest.raises(HomeAssistantError):
+            await script.async_run(context=None)
+
+        assert TOKEN not in caplog.text
+        assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
 
 
 def test_audio_log_redaction_covers_cast_and_sonos_players(

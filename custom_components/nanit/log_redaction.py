@@ -85,21 +85,22 @@ _FORMATTER = logging.Formatter()
 _DATA_KEY = f"{DOMAIN}_stream_token_filter"
 
 
-def _fully_unquoted(text: str) -> str | None:
-    """Undo nested percent-encoding, or None if it is nested deeper than we look."""
+def _fully_unquoted(text: str) -> str:
+    """Undo up to ``_MAX_UNQUOTE`` layers of percent-encoding."""
     for _ in range(_MAX_UNQUOTE):
         decoded = unquote(text)
         if decoded == text:
             return text
         text = decoded
-    return None
+    return text
 
 
 def _mask_audio_query(match: re.Match[str]) -> str:
     # The whole span: an audio URL can also sit, encoded, inside another URL's
-    # query. Encoding nested deeper than we look is masked too.
+    # query. Require a positive match for the Nanit audio route so unrelated
+    # logs are never altered.
     decoded = _fully_unquoted(match.group(0))
-    if decoded is None or "/api/nanit/audio/" in decoded:
+    if "/api/nanit/audio/" in decoded:
         # Preserve closing quotes or container delimiters from the log line
         # (aiohttp quotes Referer; Cast logs dicts; SoCo logs tuples).
         text = match.group(0)
@@ -108,11 +109,18 @@ def _mask_audio_query(match: re.Match[str]) -> str:
     return match.group(0)
 
 
+def redact_audio_url(text: str) -> str:
+    """Mask the query string of any Nanit audio URL in ``text``."""
+    if "?" not in text:
+        return text
+    return _URL_QUERY.sub(_mask_audio_query, text)
+
+
 def redact_stream_token(text: str) -> str:
     """Mask the access token in any Nanit stream URL in ``text``."""
     text = _STREAM_TOKEN.sub(rf"\g<1>{_REDACTED}", text)
     text = _LOCAL_FLV_SECRET.sub(rf"\g<1>{_REDACTED}", text)
-    text = _URL_QUERY.sub(_mask_audio_query, text)
+    text = redact_audio_url(text)
     return _LOCAL_PUSH_KEY.sub(rf"\g<1>{_REDACTED}", text)
 
 
@@ -149,9 +157,49 @@ class StreamTokenFilter(logging.Filter):
         return True
 
 
-# One shared instance: loggers are process-wide and addFilter() ignores a filter
+class AudioUrlFilter(logging.Filter):
+    """Rewrite log records so a Nanit audio URL never carries its query secret."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Mask audio URL query strings in the message, headers, and traceback."""
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            # A malformed record is the logging call's problem, not ours to break.
+            return True
+        redacted = redact_audio_url(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        line = getattr(record, "first_request_line", None)
+        if isinstance(line, str):
+            redacted_line = redact_audio_url(line)
+            if redacted_line != line:
+                record.first_request_line = redacted_line
+        headers = getattr(record, "request_header", None)
+        if isinstance(headers, dict):
+            redacted_headers = {
+                name: redact_audio_url(value) if isinstance(value, str) else value
+                for name, value in headers.items()
+            }
+            if redacted_headers != headers:
+                record.request_header = redacted_headers
+        if record.exc_info and not record.exc_text:
+            exc_text = _FORMATTER.formatException(record.exc_info)
+            redacted_exc = redact_audio_url(exc_text)
+            if redacted_exc != exc_text:
+                record.exc_text = redacted_exc
+        elif record.exc_text:
+            redacted_exc = redact_audio_url(record.exc_text)
+            if redacted_exc != record.exc_text:
+                record.exc_text = redacted_exc
+        return True
+
+
+# One shared instance per filter type: loggers and handlers ignore a filter
 # that is already attached, so installing twice can never stack copies.
 _FILTER = StreamTokenFilter()
+_AUDIO_FILTER = AudioUrlFilter()
 
 
 @callback
@@ -176,11 +224,16 @@ def async_remove_stream_token_filter(hass: HomeAssistant, entry_id: str) -> None
 
 @callback
 def async_mask_audio_urls_in_ban_log() -> None:
-    """Mask audio URLs in the HTTP and player logs, while the audio view is registered.
+    """Mask audio URLs in the HTTP, player, and root log handlers.
 
     Not tied to an entry: the view stays until Home Assistant stops, and a
     player retrying its URL while the entry reloads is refused and logged.
+    Attaching to the root logger's handlers also covers dynamic child loggers
+    such as ``homeassistant.components.automation.<id>`` and
+    ``homeassistant.components.script.<id>`` when a player action fails.
     """
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_AUDIO_FILTER)
     for name in (
         BAN_LOGGER,
         HTTP_FILTER_LOGGER,
@@ -195,7 +248,7 @@ def async_mask_audio_urls_in_ban_log() -> None:
         SOCO_EVENTS_LOGGER,
         SOCO_EVENTS_BASE_LOGGER,
     ):
-        logging.getLogger(name).addFilter(_FILTER)
+        logging.getLogger(name).addFilter(_AUDIO_FILTER)
 
 
 def camera_stream_logger(entity_id: str) -> str:

@@ -41,7 +41,17 @@ from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.log_redaction import (
     ACCESS_LOGGER,
     BAN_LOGGER,
+    CAST_MEDIA_PLAYER_LOGGER,
+    HOMEASSISTANT_CORE_LOGGER,
     HTTP_FILTER_LOGGER,
+    PYCHROMECAST_CONTROLLERS_LOGGER,
+    PYCHROMECAST_SOCKET_LOGGER,
+    SOCO_EVENTS_BASE_LOGGER,
+    SOCO_EVENTS_LOGGER,
+    SOCO_SERVICES_LOGGER,
+    SONOS_MEDIA_PLAYER_LOGGER,
+    WEBSOCKET_CONNECTION_LOGGER,
+    AudioUrlFilter,
     StreamTokenFilter,
     async_install_stream_token_filter,
     async_remove_stream_token_filter,
@@ -157,11 +167,28 @@ async def view_entity(hass: HomeAssistant) -> Any:
     entity._cancel_stream_timers()
     entity._cancel_local_idle_stop()
     local.owner.cancel_timers()
-    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER, ACCESS_LOGGER):
+    for name in (
+        BAN_LOGGER,
+        HTTP_FILTER_LOGGER,
+        ACCESS_LOGGER,
+        HOMEASSISTANT_CORE_LOGGER,
+        WEBSOCKET_CONNECTION_LOGGER,
+        CAST_MEDIA_PLAYER_LOGGER,
+        PYCHROMECAST_SOCKET_LOGGER,
+        PYCHROMECAST_CONTROLLERS_LOGGER,
+        SONOS_MEDIA_PLAYER_LOGGER,
+        SOCO_SERVICES_LOGGER,
+        SOCO_EVENTS_LOGGER,
+        SOCO_EVENTS_BASE_LOGGER,
+    ):
         logger = logging.getLogger(name)
         for log_filter in list(logger.filters):
-            if isinstance(log_filter, StreamTokenFilter):
+            if isinstance(log_filter, (StreamTokenFilter, AudioUrlFilter)):
                 logger.removeFilter(log_filter)
+    for handler in logging.getLogger().handlers:
+        for log_filter in list(handler.filters):
+            if isinstance(log_filter, AudioUrlFilter):
+                handler.removeFilter(log_filter)
 
 
 def _publish_on_start(entity: NanitCameraEntity) -> None:

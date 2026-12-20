@@ -40,6 +40,9 @@ BAN_LOGGER = "homeassistant.components.http.ban"
 HTTP_FILTER_LOGGER = "homeassistant.components.http.security_filter"
 # aiohttp's access log, off unless a user turns it on, logs every request line.
 ACCESS_LOGGER = "aiohttp.access"
+# Supported media players documented in README log signed or token audio URLs at DEBUG.
+CAST_MEDIA_PLAYER_LOGGER = "homeassistant.components.cast.media_player"
+SONOS_MEDIA_PLAYER_LOGGER = "homeassistant.components.sonos.media_player"
 
 # The baby uid has no dots, and the token is a JWT: base64url segments joined by
 # dots. The host may carry a port, and the slashes may be percent-encoded.
@@ -88,10 +91,11 @@ def _mask_audio_query(match: re.Match[str]) -> str:
     # query. Encoding nested deeper than we look is masked too.
     decoded = _fully_unquoted(match.group(0))
     if decoded is None or "/api/nanit/audio/" in decoded:
-        # A closing quote is the log line's (aiohttp quotes the Referer), and
-        # no token or signature ends in one.
-        quote = '"' if match.group(0).endswith('"') else ""
-        return f"{match.group(1)}{_REDACTED}{quote}"
+        # Preserve closing quotes or dict delimiters from the log line
+        # (aiohttp quotes Referer; Cast logs app_data as a dict repr).
+        text = match.group(0)
+        suffix = text[len(text.rstrip("\"',}")) :]
+        return f"{match.group(1)}{_REDACTED}{suffix}"
     return match.group(0)
 
 
@@ -163,12 +167,18 @@ def async_remove_stream_token_filter(hass: HomeAssistant, entry_id: str) -> None
 
 @callback
 def async_mask_audio_urls_in_ban_log() -> None:
-    """Mask audio URLs in the HTTP logs, for as long as the audio view is registered.
+    """Mask audio URLs in the HTTP and player logs, while the audio view is registered.
 
     Not tied to an entry: the view stays until Home Assistant stops, and a
     player retrying its URL while the entry reloads is refused and logged.
     """
-    for name in (BAN_LOGGER, HTTP_FILTER_LOGGER, ACCESS_LOGGER):
+    for name in (
+        BAN_LOGGER,
+        HTTP_FILTER_LOGGER,
+        ACCESS_LOGGER,
+        CAST_MEDIA_PLAYER_LOGGER,
+        SONOS_MEDIA_PLAYER_LOGGER,
+    ):
         logging.getLogger(name).addFilter(_FILTER)
 
 

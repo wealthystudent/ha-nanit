@@ -23,10 +23,13 @@ _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.log_redaction import (
+    CAST_MEDIA_PLAYER_LOGGER,
+    SONOS_MEDIA_PLAYER_LOGGER,
     STREAM_LOGGERS,
     StreamTokenFilter,
     async_attach_to_camera_stream,
     async_install_stream_token_filter,
+    async_mask_audio_urls_in_ban_log,
     async_remove_stream_token_filter,
     redact_stream_token,
 )
@@ -60,7 +63,12 @@ def _clean_loggers():
     """Loggers outlive each test's hass, so start and end every test without the filter."""
 
     def strip() -> None:
-        for name in (*EXPECTED_LOGGERS, CAMERA_STREAM_LOGGER):
+        for name in (
+            *EXPECTED_LOGGERS,
+            CAMERA_STREAM_LOGGER,
+            CAST_MEDIA_PLAYER_LOGGER,
+            SONOS_MEDIA_PLAYER_LOGGER,
+        ):
             for f in _filters_on(name):
                 logging.getLogger(name).removeFilter(f)
 
@@ -181,6 +189,29 @@ def test_redact_masks_an_audio_url_inside_another_query(url: str) -> None:
     redacted = redact_stream_token(f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"')
     assert TOKEN not in redacted
     assert '"http://ha.local/page?***" "speaker"' in redacted
+
+
+def test_audio_log_redaction_covers_cast_and_sonos_players(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async_mask_audio_urls_in_ban_log()
+    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
+    caplog.set_level(logging.DEBUG, logger=CAST_MEDIA_PLAYER_LOGGER)
+    caplog.set_level(logging.DEBUG, logger=SONOS_MEDIA_PLAYER_LOGGER)
+
+    logging.getLogger(CAST_MEDIA_PLAYER_LOGGER).debug(
+        "[%s %s] Playing %s with default_media_receiver",
+        "media_player.bedroom_speaker",
+        "Bedroom",
+        {"media_id": signed, "media_type": "audio/aac"},
+    )
+    logging.getLogger(SONOS_MEDIA_PLAYER_LOGGER).debug(
+        "_play_media media_type %s media_id %s", "music", signed
+    )
+
+    assert TOKEN not in caplog.text
+    assert f"'http://ha.local:8123/api/nanit/audio/{CAMERA}?***'," in caplog.text
+    assert f"media_id http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
 
 
 def test_redact_leaves_other_text_alone() -> None:

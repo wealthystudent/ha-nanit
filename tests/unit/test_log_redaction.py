@@ -274,6 +274,41 @@ def test_audio_filter_skips_traceback_formatting_for_unrelated_exceptions(
     assert "Action failed" in caplog.text
 
 
+def test_audio_filter_handles_broken_exception_str(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async_mask_audio_urls_in_ban_log()
+
+    class BrokenStrError(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("str failed")
+
+    try:
+        raise BrokenStrError
+    except BrokenStrError:
+        logging.getLogger("homeassistant.components.automation.other").exception(
+            "Broken error logged"
+        )
+    assert "Broken error logged" in caplog.text
+
+
+def test_audio_filter_redacts_audio_url_in_exception_notes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async_mask_audio_urls_in_ban_log()
+    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
+    try:
+        err = HomeAssistantError("Playback failed")
+        err.add_note(f"Target URL: {signed}")
+        raise err
+    except HomeAssistantError:
+        logging.getLogger("homeassistant.components.automation.nursery_audio").exception(
+            "Action failed"
+        )
+    assert TOKEN not in caplog.text
+    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+
+
 async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:

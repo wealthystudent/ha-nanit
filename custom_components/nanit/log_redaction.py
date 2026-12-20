@@ -120,8 +120,9 @@ def redact_audio_url(text: str) -> str:
 def _exception_has_audio_url(exc: BaseException | None) -> bool:
     """Return True if ``exc`` or any chained exception carries a Nanit audio URL.
 
-    Inspects exception messages in memory without formatting stack frames, so
-    unrelated exceptions never trigger linecache file I/O on the event loop.
+    Inspects exception messages and ``__notes__`` in memory without formatting
+    stack frames, so unrelated exceptions never trigger linecache file I/O on
+    the event loop.
     """
     stack: list[BaseException] = []
     if exc is not None:
@@ -133,9 +134,21 @@ def _exception_has_audio_url(exc: BaseException | None) -> bool:
         if obj_id in seen:
             continue
         seen.add(obj_id)
-        message = str(current)
-        if redact_audio_url(message) != message:
+        try:
+            message = str(current)
+        except Exception:  # noqa: BLE001
+            message = ""
+        if message and redact_audio_url(message) != message:
             return True
+        notes = getattr(current, "__notes__", None)
+        if isinstance(notes, list):
+            for note in notes:
+                try:
+                    note_text = str(note)
+                except Exception:  # noqa: BLE001
+                    continue
+                if redact_audio_url(note_text) != note_text:
+                    return True
         if current.__cause__ is not None:
             stack.append(current.__cause__)
         if current.__context__ is not None:

@@ -1,0 +1,28 @@
+# Time-bounded waivers for unfixed advisories in dev/test-only dependencies.
+# Every entry MUST scope ecosystem, package, exact version, expiry date and
+# reason. tools/dep_audit.py flags expired waivers automatically, and MAL-*
+# (malicious package) advisories can never be waived.
+
+[[waiver]]
+id = "PYSEC-2026-4403"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "PYSEC-2026-4405"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "PYSEC-2026-4406"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; no fixed orjson release above 3.13.0 yet."

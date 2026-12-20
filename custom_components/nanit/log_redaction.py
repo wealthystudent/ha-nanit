@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from urllib.parse import unquote
 
 from homeassistant.core import HomeAssistant, callback
@@ -140,9 +141,16 @@ def _exception_has_audio_url(exc: BaseException | None) -> bool:
             message = ""
         if message and redact_audio_url(message) != message:
             return True
-        notes = getattr(current, "__notes__", None)
-        if isinstance(notes, list):
-            for note in notes:
+        try:
+            notes = getattr(current, "__notes__", None)
+        except Exception:  # noqa: BLE001
+            notes = None
+        if isinstance(notes, Sequence) and not isinstance(notes, (str, bytes)):
+            try:
+                note_items = tuple(notes)
+            except Exception:  # noqa: BLE001
+                note_items = ()
+            for note in note_items:
                 try:
                     note_text = str(note)
                 except Exception:  # noqa: BLE001

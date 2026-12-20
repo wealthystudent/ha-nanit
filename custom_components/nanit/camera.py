@@ -248,6 +248,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._removed = False
         # Set for good once Home Assistant stops and our pushes were stopped.
         self._shutting_down = False
+        # How many turn_offs are still running. No start request is made until none is.
+        self._turn_offs = 0
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         self._derived_stop_attempts = 0
         # go2rtc's WebRTC is offered only on the local route (see
@@ -899,6 +901,11 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._schedule_stream_expiry_timer()
         self._schedule_stream_keepalive_timer()
 
+    @property
+    def _sleep_requested(self) -> bool:
+        """Return whether a turn_off is waiting for the camera to sleep."""
+        return self._turn_offs > 0
+
     def _local_stream_source(self) -> str | None:
         """Return the receiver's FLV URL while local streaming is active.
 
@@ -909,7 +916,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         """
         if self._local is None or not self._local.active:
             return None
-        self._local.channel.accepting = not self._shutting_down
+        self._local.channel.accepting = not self._shutting_down and not self._sleep_requested
         return self._local.flv_url()
 
     def _schedule_stream_expiry_timer(self, delay: float = _STREAM_SOURCE_MAX_AGE) -> None:
@@ -1098,9 +1105,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         """
         maybe_sent = False
         for attempt in range(1, _STREAM_START_ATTEMPTS + 1):
-            if self._shutting_down:
-                # Our pushes were stopped for Home Assistant's stop, also
-                # while a retry waited (#279).
+            if self._shutting_down or not self.is_on or self._sleep_requested:
+                # Home Assistant is stopping and our pushes were stopped
+                # (#279), or the camera sleeps or is being put to sleep (#277).
+                # Also while the request was prepared or a retry waited.
                 return False
             try:
                 status = await self._async_send_put_streaming(rtmps_url, reconnect_on_failure)
@@ -1383,7 +1391,13 @@ class NanitCameraEntity(NanitEntity, Camera):
         data = self.coordinator.data
         connected = data is None or data.connection.state is ConnectionState.CONNECTED
         # Readers get a 503 at once while the camera can't be asked to push.
-        accepting = self.is_on and local.active and connected and not self._shutting_down
+        accepting = (
+            self.is_on
+            and local.active
+            and connected
+            and not self._shutting_down
+            and not self._sleep_requested
+        )
         local.channel.accepting = accepting
         if not self.is_on:
             local.channel.close_subscribers()
@@ -1456,6 +1470,11 @@ class NanitCameraEntity(NanitEntity, Camera):
         await self._async_release_cloud_push()
 
         async def put() -> object:
+            # Put to sleep while this start waited (on the address, the cloud
+            # push release or the settle delay): a sleeping camera gets no
+            # request (#277).
+            if not self.is_on or self._sleep_requested:
+                raise _CameraAsleepError
             # aionanit leaves a late ACK to resolve a future nobody awaits,
             # which is harmless.
             async with asyncio.timeout(ACK_TIMEOUT):
@@ -1468,6 +1487,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             if status == STREAM_LIMIT_STATUS and self._push_just_stopped():
                 await asyncio.sleep(_STOP_SETTLE_DELAY)
                 status = await put()
+        except _CameraAsleepError:
+            # Sleep stopped this start, not the camera, so nothing to fall back
+            # from: sleep turns readers away, and waking serves local again.
+            return False
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Local PUT_STREAMING failed for camera %s: %s", self._camera.uid, err)
             self._fall_back_to_cloud("camera did not accept the local stream request")
@@ -1967,6 +1990,9 @@ class NanitCameraEntity(NanitEntity, Camera):
             _LOGGER.debug("Nanit local keepalive has no address to advertise: %s", err)
             return False
         await self._async_release_cloud_push()
+        if not self.is_on:
+            # Put to sleep while we waited: a sleeping camera gets no request (#277).
+            return False
         return await self._async_start_streaming_safe(url, reconnect_on_failure=False, local=True)
 
     # ------------------------------------------------------------------
@@ -2056,7 +2082,7 @@ class NanitCameraEntity(NanitEntity, Camera):
             return
         if self._stream_still_task is not None and not self._stream_still_task.done():
             return
-        if not self.is_on or not self.available:
+        if not self.is_on or self._sleep_requested or not self.available:
             return
         now = time.monotonic()
         max_age = _SNAPSHOT_CACHE_TTL if running else _STREAM_STILL_MAX_AGE
@@ -2201,7 +2227,8 @@ class NanitCameraEntity(NanitEntity, Camera):
             return
         source = await self.stream_source()
         if source is None:
-            self._stream_still_failed("no stream source")
+            if self.is_on and not self._sleep_requested:
+                self._stream_still_failed("no stream source")
             return
         if not self.is_on:
             # Put to sleep while the source was being prepared.
@@ -2265,12 +2292,29 @@ class NanitCameraEntity(NanitEntity, Camera):
         # A grab still waiting on its stream source would otherwise resume
         # after the STOPPED below and send PUT_STREAMING to a sleeping camera.
         self._cancel_stream_still()
-        self._invalidate_stream()
+        # So would a local start waiting on the address to advertise or on our
+        # cloud push's release, or any request sent before the camera reports
+        # itself asleep (#277).
+        self._turn_offs += 1
         try:
-            await self._camera.async_stop_streaming()
-        except Exception:
-            _LOGGER.debug("Failed to stop streaming before sleep", exc_info=True)
-        await self._camera.async_set_settings(sleep_mode=True)
+            if self._local is not None:
+                self._local.channel.accepting = False
+                self._local.channel.cancel_start()
+            self._invalidate_stream()
+            try:
+                await self._camera.async_stop_streaming()
+            except Exception:
+                _LOGGER.debug("Failed to stop streaming before sleep", exc_info=True)
+            await self._camera.async_set_settings(sleep_mode=True)
+        finally:
+            # Asleep now, or still awake if this failed or was cancelled: the
+            # camera's own state decides again once no turn_off waits.
+            self._turn_offs -= 1
+            self._update_local_accepting()
+
+
+class _CameraAsleepError(Exception):
+    """The camera went to sleep while a local start was under way."""
 
 
 async def _async_check_ffmpeg(hass: HomeAssistant) -> bool:

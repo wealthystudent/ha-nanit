@@ -24,7 +24,10 @@ from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.log_redaction import (
     CAST_MEDIA_PLAYER_LOGGER,
+    PYCHROMECAST_CONTROLLERS_LOGGER,
     PYCHROMECAST_SOCKET_LOGGER,
+    SOCO_EVENTS_BASE_LOGGER,
+    SOCO_EVENTS_LOGGER,
     SOCO_SERVICES_LOGGER,
     SONOS_MEDIA_PLAYER_LOGGER,
     STREAM_LOGGERS,
@@ -70,8 +73,11 @@ def _clean_loggers():
             CAMERA_STREAM_LOGGER,
             CAST_MEDIA_PLAYER_LOGGER,
             PYCHROMECAST_SOCKET_LOGGER,
+            PYCHROMECAST_CONTROLLERS_LOGGER,
             SONOS_MEDIA_PLAYER_LOGGER,
             SOCO_SERVICES_LOGGER,
+            SOCO_EVENTS_LOGGER,
+            SOCO_EVENTS_BASE_LOGGER,
         ):
             for f in _filters_on(name):
                 logging.getLogger(name).removeFilter(f)
@@ -203,8 +209,11 @@ def test_audio_log_redaction_covers_cast_and_sonos_players(
     for name in (
         CAST_MEDIA_PLAYER_LOGGER,
         PYCHROMECAST_SOCKET_LOGGER,
+        PYCHROMECAST_CONTROLLERS_LOGGER,
         SONOS_MEDIA_PLAYER_LOGGER,
         SOCO_SERVICES_LOGGER,
+        SOCO_EVENTS_LOGGER,
+        SOCO_EVENTS_BASE_LOGGER,
     ):
         caplog.set_level(logging.DEBUG, logger=name)
 
@@ -216,6 +225,10 @@ def test_audio_log_redaction_covers_cast_and_sonos_players(
     )
     logging.getLogger(PYCHROMECAST_SOCKET_LOGGER).debug(
         'Sending: Message {"type":"LOAD","media":{"contentId":"%s","contentType":"audio/aac"}}',
+        signed,
+    )
+    logging.getLogger(PYCHROMECAST_CONTROLLERS_LOGGER).debug(
+        "Media:Updated status <MediaStatus {'content_id': '%s', 'content_type': 'audio/aac'}>",
         signed,
     )
     logging.getLogger(SONOS_MEDIA_PLAYER_LOGGER).debug(
@@ -230,12 +243,17 @@ def test_audio_log_redaction_covers_cast_and_sonos_players(
         "Sending <CurrentURI>%s</CurrentURI>",
         signed,
     )
+    logging.getLogger(SOCO_EVENTS_LOGGER).debug(
+        "Event content: <LastChange>&lt;CurrentTrackURI val=&quot;%s&quot;/&gt;</LastChange>",
+        signed,
+    )
 
     assert TOKEN not in caplog.text
     assert f"'http://ha.local:8123/api/nanit/audio/{CAMERA}?***'," in caplog.text
     assert f"media_id http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
     assert f"'http://ha.local:8123/api/nanit/audio/{CAMERA}?***')," in caplog.text
     assert f"<CurrentURI>http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+    assert f"val=&quot;http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
 
 
 def test_redact_leaves_other_text_alone() -> None:

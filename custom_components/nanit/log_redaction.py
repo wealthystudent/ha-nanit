@@ -44,8 +44,11 @@ ACCESS_LOGGER = "aiohttp.access"
 # log signed or token audio URLs at DEBUG.
 CAST_MEDIA_PLAYER_LOGGER = "homeassistant.components.cast.media_player"
 PYCHROMECAST_SOCKET_LOGGER = "pychromecast.socket_client"
+PYCHROMECAST_CONTROLLERS_LOGGER = "pychromecast.controllers"
 SONOS_MEDIA_PLAYER_LOGGER = "homeassistant.components.sonos.media_player"
 SOCO_SERVICES_LOGGER = "soco.services"
+SOCO_EVENTS_LOGGER = "soco.events_asyncio"
+SOCO_EVENTS_BASE_LOGGER = "soco.events_base"
 
 # The baby uid has no dots, and the token is a JWT: base64url segments joined by
 # dots. The host may carry a port, and the slashes may be percent-encoded.
@@ -181,8 +184,11 @@ def async_mask_audio_urls_in_ban_log() -> None:
         ACCESS_LOGGER,
         CAST_MEDIA_PLAYER_LOGGER,
         PYCHROMECAST_SOCKET_LOGGER,
+        PYCHROMECAST_CONTROLLERS_LOGGER,
         SONOS_MEDIA_PLAYER_LOGGER,
         SOCO_SERVICES_LOGGER,
+        SOCO_EVENTS_LOGGER,
+        SOCO_EVENTS_BASE_LOGGER,
     ):
         logging.getLogger(name).addFilter(_FILTER)
 

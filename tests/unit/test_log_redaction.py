@@ -318,10 +318,13 @@ def test_audio_filter_handles_tuple_and_raising_exception_notes(
     class TupleNotesError(Exception):
         __notes__ = (f"Tuple note: {signed}",)
 
+    class StringNotesError(Exception):
+        __notes__ = f"String note: {signed}"
+
     class RaisingNotesError(Exception):
         @property
         def __notes__(self) -> list[str]:
-            raise RuntimeError("notes failed")
+            raise RuntimeError(f"notes failed for {signed}")
 
     try:
         raise TupleNotesError("Playback failed")
@@ -332,6 +335,17 @@ def test_audio_filter_handles_tuple_and_raising_exception_notes(
     assert TOKEN not in caplog.text
     assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
 
+    caplog.clear()
+    try:
+        raise StringNotesError("Playback failed")
+    except StringNotesError:
+        logging.getLogger("homeassistant.components.automation.nursery_audio").exception(
+            "String note failed"
+        )
+    assert TOKEN not in caplog.text
+    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+
+    caplog.clear()
     try:
         raise RaisingNotesError("Other error")
     except RaisingNotesError:
@@ -339,6 +353,8 @@ def test_audio_filter_handles_tuple_and_raising_exception_notes(
             "Raising notes logged"
         )
     assert "Raising notes logged" in caplog.text
+    assert TOKEN not in caplog.text
+    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
 
 
 async def test_audio_log_redaction_covers_cast_failure_in_automation_action(

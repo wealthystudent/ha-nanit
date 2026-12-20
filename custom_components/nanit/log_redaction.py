@@ -143,12 +143,14 @@ def _exception_has_audio_url(exc: BaseException | None) -> bool:
             return True
         try:
             notes = getattr(current, "__notes__", None)
-        except Exception:  # noqa: BLE001
+        except Exception as note_err:  # noqa: BLE001
+            stack.append(note_err)
             notes = None
         if isinstance(notes, Sequence) and not isinstance(notes, (str, bytes)):
             try:
                 note_items = tuple(notes)
-            except Exception:  # noqa: BLE001
+            except Exception as iter_err:  # noqa: BLE001
+                stack.append(iter_err)
                 note_items = ()
             for note in note_items:
                 try:
@@ -157,6 +159,13 @@ def _exception_has_audio_url(exc: BaseException | None) -> bool:
                     continue
                 if redact_audio_url(note_text) != note_text:
                     return True
+        elif notes is not None:
+            try:
+                notes_repr = repr(notes)
+            except Exception:  # noqa: BLE001
+                notes_repr = ""
+            if notes_repr and redact_audio_url(notes_repr) != notes_repr:
+                return True
         if current.__cause__ is not None:
             stack.append(current.__cause__)
         if current.__context__ is not None:

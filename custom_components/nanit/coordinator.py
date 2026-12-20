@@ -742,6 +742,7 @@ def build_care_log_data(
     previous: CareLogData | None,
     request_coverage: CareLogRequestCoverage | None = None,
     now: datetime | None = None,
+    carry_camera: bool = True,
 ) -> CareLogData:
     """Summarise one calendar fetch covering ``window_start`` up to now.
 
@@ -751,10 +752,13 @@ def build_care_log_data(
     longer returns was deleted in the app, so it no longer counts.
 
     Sleep needs the bounds the fetch sent and when it was made: without
-    ``request_coverage`` and ``now`` there is none.
+    ``request_coverage`` and ``now`` there is none. ``carry_camera`` is
+    False while the baby's plan is known to have no sleep tracking: camera
+    sleep kept from earlier fetches is then not carried
+    (``care_log_sleep.read_sleep``). It changes nothing else.
     """
     logs = tuple(logs)
-    sleep = _read_sleep(logs, request_coverage, now, day_start, previous)
+    sleep = _read_sleep(logs, request_coverage, now, day_start, previous, carry_camera)
     if request_coverage is not None:
         # Every row is checked against the range asked for before one copy
         # per uid is chosen (see ``CareLogData``).
@@ -812,6 +816,7 @@ def _read_sleep(
     now: datetime | None,
     day_start: datetime,
     previous: CareLogData | None,
+    carry_camera: bool,
 ) -> SleepRead | None:
     """Pick the sleep out of one fetch's whole answer, with the records the last summary kept."""
     if request_coverage is None or now is None:
@@ -825,6 +830,7 @@ def _read_sleep(
         kept=previous.sleep_records if previous is not None else (),
         day_start=day_start_ts,
         day_end=day_end_ts,
+        carry_camera=carry_camera,
     )
 
 
@@ -839,6 +845,12 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
     successful one is more than 24 hours old, so entries logged during an
     outage are not skipped, and when the last summary asks for it
     (``CareLogData.needs_seed``).
+
+    Camera sleep kept from earlier polls is carried unless the baby's plan,
+    as the hub last read it, has no sleep tracking
+    (``care_log_sleep.read_sleep``). The first poll after the plan has it
+    again looks back the full CARE_LOG_SEED_DAYS too, to find the camera
+    sleep that was not carried meanwhile, if Nanit marks it eligible again.
     """
 
     config_entry: NanitConfigEntry
@@ -864,6 +876,9 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         self.baby = baby
         # When the last successful fetch started.
         self._last_fetch: datetime | None = None
+        # Whether that fetch was made while the baby's plan had no sleep
+        # tracking, so that no kept camera sleep was carried through it.
+        self._read_without_sleep_tracking = False
         # The hold every Care Log request of this sign-in for this baby goes
         # through (``async_request``). Until when, on the loop's monotonic
         # clock, no request may be sent; None when one may.
@@ -992,11 +1007,19 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         """Fetch Care Logs from the Nanit API and summarise them."""
         now = dt_util.utcnow()
         day_start = dt_util.start_of_local_day()
+        # The plan limit as the hub last read it from the device list: a
+        # plain look, never a request from here. 0 is a plan with no sleep
+        # tracking. While the limit is unknown, kept camera sleep is
+        # carried.
+        carry_camera = self._hub.sleep_window_days(self.baby.uid) != 0
         seed = (
             self.data is None
             or self.data.needs_seed
             or self._last_fetch is None
             or now - self._last_fetch > _CARE_LOG_LOOKBACK
+            # The plan has sleep tracking again: the camera sleep that was
+            # not carried meanwhile ended before the usual range.
+            or (carry_camera and self._read_without_sleep_tracking)
         )
         lookback = timedelta(days=CARE_LOG_SEED_DAYS) if seed else _CARE_LOG_LOOKBACK
         window_start = min(day_start, now - lookback)
@@ -1044,6 +1067,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
 
         self.update_interval = timedelta(seconds=CARE_LOG_POLL_INTERVAL)
         self._last_fetch = now
+        self._read_without_sleep_tracking = not carry_camera
         coverage = CareLogRequestCoverage(
             start=fetch.start,
             end=fetch.end,
@@ -1056,6 +1080,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             previous=self.data,
             request_coverage=coverage,
             now=now,
+            carry_camera=carry_camera,
         )
 
 

@@ -440,6 +440,7 @@ async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
 
         assert TOKEN not in caplog.text
         assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_audio_log_redaction_covers_cast_and_sonos_players(

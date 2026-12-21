@@ -255,10 +255,14 @@ class AudioUrlFilter(logging.Filter):
             if _exception_has_audio_url(record.exc_info[1]):
                 exc_text = _FORMATTER.formatException(record.exc_info)
                 record.exc_text = redact_audio_url(exc_text)
+                record.exc_info = None
         elif record.exc_text:
             redacted_exc = redact_audio_url(record.exc_text)
             if redacted_exc != record.exc_text:
                 record.exc_text = redacted_exc
+                record.exc_info = None
+            elif record.exc_info and _exception_has_audio_url(record.exc_info[1]):
+                record.exc_info = None
         return True
 
 

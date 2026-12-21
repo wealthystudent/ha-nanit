@@ -59,7 +59,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 👁️ Motion & sound detection
 - 😴 Sleep state: asleep, awake or out of bed, as the Nanit app's activity timeline shows it (see [Sleep state](#sleep-state))
 - 💡 Night light switch
-- 🔊 Sound machine — Play resumes the last sound played on that camera, even after a Home Assistant restart.
+- 🔊 **Sound machine** — Play resumes the camera’s last sound, even after a Home Assistant restart. Under Configuration, set **Sound Machine Duration** for each camera to 30 minutes, 1, 2, 4, 8, 12 or 24 hours (default), or Continuous (the Nanit app’s **None** timer). Changing the duration leaves current playback alone. Pressing Play or choosing a track starts the full duration again.
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))

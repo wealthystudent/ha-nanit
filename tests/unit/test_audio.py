@@ -970,3 +970,32 @@ async def test_audio_refused_during_shutdown(
         response = await client.get("/api/nanit/audio/camera.nursery")
     assert response.status == 503
     subscribe.assert_not_called()
+
+
+async def test_audio_503_returns_response_without_raising_http_exception(
+    hass: HomeAssistant, view_entity: NanitCameraEntity
+) -> None:
+    """Expected 503 paths return a Response so error middleware does not capture the URL."""
+    from aiohttp import web
+    from aiohttp.test_utils import make_mocked_request
+    from homeassistant.components.http import KEY_AUTHENTICATED
+
+    view = NanitAudioView(hass.data[DATA_COMPONENT])
+    token = view_entity.access_tokens[0]
+    request = make_mocked_request("GET", f"/api/nanit/audio/camera.nursery?token={token}")
+    request[KEY_AUTHENTICATED] = False
+
+    # Camera off (inherited from CameraView.get)
+    view_entity.coordinator.data = _camera_state(sleep_mode=True)
+    response = await view.get(request, "camera.nursery")
+    assert isinstance(response, web.Response)
+    assert response.status == 503
+    assert token not in (response.text or "")
+
+    # Camera on, but no local audio channel (cloud fallback)
+    view_entity.coordinator.data = _camera_state(sleep_mode=False)
+    with patch.object(view_entity, "local_audio_channel", return_value=None):
+        response = await view.get(request, "camera.nursery")
+    assert isinstance(response, web.Response)
+    assert response.status == 503
+    assert token not in (response.text or "")

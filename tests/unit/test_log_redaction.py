@@ -400,6 +400,28 @@ def test_audio_formatter_redacts_source_line_url_in_traceback(
     assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in record.msg
 
 
+def test_audio_filter_clears_exc_info_and_keeps_redacted_exc_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Clearing exc_info stops downstream handlers from reading the raw exception."""
+    async_mask_audio_urls_in_ban_log()
+    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
+    try:
+        raise RuntimeError(f"Failed to cast media {signed}")
+    except RuntimeError:
+        logging.getLogger("homeassistant.components.automation.nursery_audio").exception(
+            "Unexpected playback failure"
+        )
+
+    assert TOKEN not in caplog.text
+    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+    record = caplog.records[-1]
+    assert record.exc_info is None
+    assert record.exc_text is not None
+    assert TOKEN not in record.exc_text
+    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in record.exc_text
+
+
 async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:

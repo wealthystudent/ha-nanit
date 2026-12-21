@@ -116,6 +116,24 @@ def adts_frame(config: Tag | None, tag: Tag) -> bytes | None:
     return header + body[2:]
 
 
+def _service_unavailable() -> web.Response:
+    """Return a plain 503 response without raising an aiohttp HTTPException.
+
+    Returning instead of raising keeps expected unavailability (camera off,
+    cloud fallback, first-frame timeout) out of error-reporting middlewares
+    such as Sentry that capture raised 5xx exceptions along with the request's
+    query string.
+    """
+    return web.Response(
+        status=503,
+        text="503: Service Unavailable",
+        headers={
+            hdrs.CACHE_CONTROL: "no-store",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
+
 class NanitAudioView(CameraView):
     """Serve a Nanit camera's local audio as an ADTS stream.
 
@@ -134,7 +152,10 @@ class NanitAudioView(CameraView):
             if hdrs.AUTHORIZATION in request.headers:
                 raise web.HTTPUnauthorized
             raise web.HTTPForbidden
-        return await super().get(request, entity_id)
+        try:
+            return await super().get(request, entity_id)
+        except web.HTTPServiceUnavailable:
+            return _service_unavailable()
 
     async def handle(self, request: web.Request, camera: Camera) -> web.StreamResponse:
         """Stream the camera's audio until the listener or the push goes away."""
@@ -143,9 +164,9 @@ class NanitAudioView(CameraView):
         channel = camera.local_audio_channel()
         # The first reader starts the camera's push, as for the video.
         if channel is None or not await channel.ensure_publishing():
-            raise web.HTTPServiceUnavailable
+            return _service_unavailable()
         if camera.local_audio_channel() is not channel:
-            raise web.HTTPServiceUnavailable
+            return _service_unavailable()
         # Stays through a stream reset and a new publisher, and ends when the
         # camera can't supply sound any more (asleep, off the local route,
         # removed, its push gone or silent). Live frames only: replaying the
@@ -173,10 +194,10 @@ class NanitAudioView(CameraView):
             except TimeoutError:
                 frame = None
             if frame is None or sub.closed:
-                raise web.HTTPServiceUnavailable
+                return _service_unavailable()
             if camera.local_audio_channel() is not channel:
                 # Moved to the cloud or went to sleep while we waited.
-                raise web.HTTPServiceUnavailable
+                return _service_unavailable()
             # Home Assistant adds its security headers only after the handler
             # returns, too late for a stream, and this URL may carry a token.
             response = web.StreamResponse(

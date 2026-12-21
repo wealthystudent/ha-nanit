@@ -341,6 +341,10 @@ class TestTrackLookupAfterStart:
     async def test_stop_discards_lookup_reply_still_in_flight(self) -> None:
         """A lookup reply that lands after a stop must not report playing."""
         cam = _make_camera()
+        cam._update_state(
+            playback=PlaybackState(playing=False, current_track="Wind.wav"),
+            kind=CameraEventKind.PLAYBACK_UPDATE,
+        )
         cam._transport = MagicMock()
         cam._transport.connected = True
         cam._transport.idle_seconds = 0.0
@@ -364,6 +368,7 @@ class TestTrackLookupAfterStart:
                 break
             await asyncio.sleep(0)
         assert held_get_ids
+        assert cam.state.playback.current_track is None
 
         await cam.async_stop_playback()
         late = Response(

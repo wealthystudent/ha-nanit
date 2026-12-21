@@ -59,6 +59,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 👁️ Motion & sound detection
 - 😴 Sleep state: asleep, awake or out of bed, as the Nanit app's activity timeline shows it (see [Sleep state](#sleep-state))
 - 💡 Night light switch
+- 🔊 Sound machine — Play resumes the last sound played on that camera, even after a Home Assistant restart.
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
 - 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))

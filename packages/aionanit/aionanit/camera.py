@@ -529,10 +529,12 @@ class NanitCamera:
 
         # Optimistic state update — camera doesn't always echo playback.
         current = self._state.playback
+        # An idle filename may be the next track. Wait for the lookup to name it.
+        track_to_display = current.current_track if track is None and current.playing else track
         new_playback = dataclasses.replace(
             current,
             playing=True,
-            current_track=track if track is not None else current.current_track,
+            current_track=track_to_display,
         )
         self._update_state(playback=new_playback, kind=CameraEventKind.PLAYBACK_UPDATE)
         if track is None:

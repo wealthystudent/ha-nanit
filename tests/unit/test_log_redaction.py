@@ -321,10 +321,17 @@ def test_audio_filter_handles_tuple_and_raising_exception_notes(
     class StringNotesError(Exception):
         __notes__ = f"String note: {signed}"
 
+    class ReprOnlyNoteError(RuntimeError):
+        def __str__(self) -> str:
+            return "notes failed"
+
+        def __repr__(self) -> str:
+            return f"ReprOnlyNoteError({signed!r})"
+
     class RaisingNotesError(Exception):
         @property
         def __notes__(self) -> list[str]:
-            raise RuntimeError(f"notes failed for {signed}")
+            raise ReprOnlyNoteError(signed)
 
     try:
         raise TupleNotesError("Playback failed")

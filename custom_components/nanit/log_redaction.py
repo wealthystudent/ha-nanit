@@ -144,6 +144,12 @@ def _exception_has_audio_url(exc: BaseException | None) -> bool:
         try:
             notes = getattr(current, "__notes__", None)
         except Exception as note_err:  # noqa: BLE001
+            try:
+                note_err_repr = repr(note_err)
+            except Exception:  # noqa: BLE001
+                note_err_repr = ""
+            if note_err_repr and redact_audio_url(note_err_repr) != note_err_repr:
+                return True
             stack.append(note_err)
             notes = None
         if isinstance(notes, Sequence) and not isinstance(notes, (str, bytes)):

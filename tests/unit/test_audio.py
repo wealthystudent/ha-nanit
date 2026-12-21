@@ -53,6 +53,7 @@ from custom_components.nanit.log_redaction import (
     WEBSOCKET_CONNECTION_LOGGER,
     AudioUrlFilter,
     StreamTokenFilter,
+    _AudioRedactingFormatter,
     async_install_stream_token_filter,
     async_remove_stream_token_filter,
 )
@@ -189,6 +190,8 @@ async def view_entity(hass: HomeAssistant) -> Any:
         for log_filter in list(handler.filters):
             if isinstance(log_filter, AudioUrlFilter):
                 handler.removeFilter(log_filter)
+        if isinstance(handler.formatter, _AudioRedactingFormatter):
+            handler.setFormatter(handler.formatter._wrapped)
 
 
 def _publish_on_start(entity: NanitCameraEntity) -> None:

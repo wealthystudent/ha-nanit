@@ -191,8 +191,8 @@ class NanitAudioView(CameraView):
             # The small buffers would stay with a reused connection.
             response.force_close()
             _limit_send_buffer(request.transport)
-            await response.prepare(request)
             try:
+                await response.prepare(request)
                 while (
                     frame is not None
                     and not sub.closed

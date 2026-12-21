@@ -20,6 +20,8 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from types import TracebackType
+from typing import override
 from urllib.parse import unquote
 
 from homeassistant.core import HomeAssistant, callback
@@ -260,6 +262,40 @@ class AudioUrlFilter(logging.Filter):
         return True
 
 
+class _AudioRedactingFormatter(logging.Formatter):
+    """Wrap a handler's formatter so formatted output never carries an audio secret."""
+
+    def __init__(self, wrapped: logging.Formatter | None) -> None:
+        super().__init__()
+        self._wrapped = wrapped
+
+    def _delegate(self) -> logging.Formatter:
+        return self._wrapped if self._wrapped is not None else _FORMATTER
+
+    @override
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_audio_url(self._delegate().format(record))
+
+    @override
+    def formatException(
+        self,
+        ei: tuple[type[BaseException], BaseException, TracebackType | None]
+        | tuple[None, None, None],
+    ) -> str:
+        return redact_audio_url(self._delegate().formatException(ei))
+
+    @override
+    def formatStack(self, stack_info: str) -> str:
+        return redact_audio_url(self._delegate().formatStack(stack_info))
+
+
+def _wrap_handler(handler: logging.Handler) -> None:
+    """Attach the audio filter and redacting formatter to ``handler`` once."""
+    handler.addFilter(_AUDIO_FILTER)
+    if not isinstance(handler.formatter, _AudioRedactingFormatter):
+        handler.setFormatter(_AudioRedactingFormatter(handler.formatter))
+
+
 # One shared instance per filter type: loggers and handlers ignore a filter
 # that is already attached, so installing twice can never stack copies.
 _FILTER = StreamTokenFilter()
@@ -297,7 +333,13 @@ def async_mask_audio_urls_in_ban_log() -> None:
     ``homeassistant.components.script.<id>`` when a player action fails.
     """
     for handler in logging.getLogger().handlers:
-        handler.addFilter(_AUDIO_FILTER)
+        _wrap_handler(handler)
+        listener = getattr(handler, "listener", None)
+        listener_handlers = getattr(listener, "handlers", None)
+        if isinstance(listener_handlers, (list, tuple)):
+            for migrated in listener_handlers:
+                if isinstance(migrated, logging.Handler):
+                    _wrap_handler(migrated)
     for name in (
         BAN_LOGGER,
         HTTP_FILTER_LOGGER,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import logging
+import logging.handlers
 import sys
 import time
 from pathlib import Path
@@ -40,6 +41,7 @@ from custom_components.nanit.log_redaction import (
     WEBSOCKET_CONNECTION_LOGGER,
     AudioUrlFilter,
     StreamTokenFilter,
+    _AudioRedactingFormatter,
     async_attach_to_camera_stream,
     async_install_stream_token_filter,
     async_mask_audio_urls_in_ban_log,
@@ -103,6 +105,8 @@ def _clean_loggers():
             for f in list(handler.filters):
                 if isinstance(f, AudioUrlFilter):
                     handler.removeFilter(f)
+            if isinstance(handler.formatter, _AudioRedactingFormatter):
+                handler.setFormatter(handler.formatter._wrapped)
 
     strip()
     yield
@@ -362,6 +366,38 @@ def test_audio_filter_handles_tuple_and_raising_exception_notes(
     assert "Raising notes logged" in caplog.text
     assert TOKEN not in caplog.text
     assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+
+
+def test_audio_formatter_redacts_source_line_url_in_traceback(
+    tmp_path: Path,
+) -> None:
+    """A URL only in a traceback's source line is still masked at format time."""
+    from queue import SimpleQueue
+
+    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
+    script = tmp_path / "leaky_source.py"
+    script.write_text(f"def boom():\n    raise ValueError('opaque')  # {signed}\n")
+
+    queue: SimpleQueue[logging.LogRecord] = SimpleQueue()
+    q_handler = logging.handlers.QueueHandler(queue)
+    root = logging.getLogger()
+    root.addHandler(q_handler)
+    try:
+        async_mask_audio_urls_in_ban_log()
+        namespace: dict[str, Any] = {}
+        exec(compile(script.read_text(), str(script), "exec"), namespace)
+        try:
+            namespace["boom"]()
+        except ValueError:
+            logging.getLogger("homeassistant.components.automation.source_line").exception(
+                "Source line boom"
+            )
+    finally:
+        root.removeHandler(q_handler)
+
+    record = queue.get_nowait()
+    assert TOKEN not in record.msg
+    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in record.msg
 
 
 async def test_audio_log_redaction_covers_cast_failure_in_automation_action(

@@ -158,7 +158,7 @@ class NanitMediaPlayer(NanitEntity, RestoreEntity, MediaPlayerEntity):
         self._command_ts = time.monotonic()
         self.async_write_ha_state()
         try:
-            await self._camera.async_start_playback()
+            await self._camera.async_start_playback(duration=self.coordinator.playback_duration)
         except Exception:
             self._command_playing = None
             self.async_write_ha_state()
@@ -183,7 +183,9 @@ class NanitMediaPlayer(NanitEntity, RestoreEntity, MediaPlayerEntity):
         self._command_ts = time.monotonic()
         self.async_write_ha_state()
         try:
-            await self._camera.async_start_playback(track=source)
+            await self._camera.async_start_playback(
+                track=source, duration=self.coordinator.playback_duration
+            )
         except Exception:
             self._command_playing = None
             self._command_track = None

@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.components.media_player import MediaPlayerState
 from homeassistant.core import HomeAssistant, is_callback
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
@@ -39,6 +40,8 @@ class _PlaybackStateFallback:
 
 PlaybackState = getattr(_MODELS, "PlaybackState", _PlaybackStateFallback)
 
+# Load the config flow before mock_nanit_client patches the client for real entry setup.
+from custom_components.nanit import config_flow  # noqa: F401
 from custom_components.nanit.binary_sensor import (
     BINARY_SENSORS,
     CLOUD_BINARY_SENSORS,
@@ -52,10 +55,11 @@ from custom_components.nanit.coordinator import (
     NanitPushCoordinator,
 )
 from custom_components.nanit.media_player import NanitMediaPlayer
+from custom_components.nanit.select import NanitDurationSelect
 from custom_components.nanit.sensor import SENSORS, NanitSensor
 from custom_components.nanit.switch import SWITCHES, NanitSwitch
 
-from .conftest import MOCK_BABY_1
+from .conftest import MOCK_BABY_1, MOCK_BABY_2, MOCK_EMAIL, mock_entry_data_v2
 
 pytestmark = [
     pytest.mark.filterwarnings("ignore::pytest.PytestRemovedIn9Warning"),
@@ -122,6 +126,7 @@ def _push_coordinator(
     coordinator = MagicMock()
     coordinator.data = state
     coordinator.camera = MagicMock(uid="cam_1", baby_uid="baby_1")
+    coordinator.playback_duration = None
     coordinator.baby = Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     coordinator.last_update_success = last_update_success
     coordinator.connected = connected
@@ -464,7 +469,7 @@ async def test_media_player_play_calls_camera_start_playback() -> None:
 
     await entity.async_media_play()
 
-    camera.async_start_playback.assert_awaited_once_with()
+    camera.async_start_playback.assert_awaited_once_with(duration=None)
 
 
 async def test_media_player_stop_calls_camera_stop_playback() -> None:
@@ -488,7 +493,127 @@ async def test_media_player_select_source_calls_start_playback_with_track() -> N
 
     await entity.async_select_source("Birds.wav")
 
-    camera.async_start_playback.assert_awaited_once_with(track="Birds.wav")
+    camera.async_start_playback.assert_awaited_once_with(track="Birds.wav", duration=None)
+
+
+@pytest.mark.parametrize(
+    ("option", "seconds"),
+    [
+        ("30_minutes", 1800),
+        ("1_hour", 3600),
+        ("2_hours", 7200),
+        ("4_hours", 14400),
+        ("8_hours", 28800),
+        ("12_hours", 43200),
+        ("24_hours", 86400),
+        ("continuous", -1),
+    ],
+)
+async def test_sound_duration_applies_to_next_start_only(option: str, seconds: int) -> None:
+    coordinator = _push_coordinator(_camera_state(playback=PlaybackState(playing=True)))
+    other = _push_coordinator(_camera_state())
+    camera = MagicMock(uid="cam_1", async_start_playback=AsyncMock())
+    player = NanitMediaPlayer(coordinator, camera)
+    duration = NanitDurationSelect(coordinator)
+    _disable_state_writes(player)
+    _disable_state_writes(duration)
+    assert duration.current_option == "24_hours"
+    assert option in duration.options
+    await duration.async_select_option(option)
+    assert duration.current_option == option
+    assert other.playback_duration is None
+    camera.async_start_playback.assert_not_awaited()
+    await player.async_media_play()
+    camera.async_start_playback.assert_awaited_once_with(duration=seconds)
+    await player.async_select_source("Wind.wav")
+    camera.async_start_playback.assert_awaited_with(track="Wind.wav", duration=seconds)
+
+
+@pytest.mark.parametrize(
+    ("saved", "option", "seconds"),
+    [(None, "24_hours", 86400), ("unknown", "24_hours", 86400), ("continuous", "continuous", -1)],
+)
+async def test_sound_duration_restores_offline(
+    saved: str | None, option: str, seconds: int
+) -> None:
+    coordinator = _push_coordinator(None, connected=False)
+    duration = NanitDurationSelect(coordinator)
+    state = MagicMock(state=saved) if saved else None
+    with (
+        patch("custom_components.nanit.select.NanitEntity.async_added_to_hass"),
+        patch.object(duration, "async_get_last_state", return_value=state),
+    ):
+        await duration.async_added_to_hass()
+    assert duration.available
+    assert duration.current_option == option
+    assert coordinator.playback_duration == seconds
+
+
+@pytest.mark.parametrize("saved_track", [None, "White Noise.wav"])
+async def test_sound_duration_persists_per_camera(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, saved_track: str | None
+) -> None:
+    """Play after reload uses each camera's duration and any saved track."""
+    entry = MockConfigEntry(
+        domain="nanit", data=mock_entry_data_v2(), version=2, unique_id=MOCK_EMAIL
+    )
+    entry.add_to_hass(hass)
+    mock_nanit_client.async_get_babies.return_value = [MOCK_BABY_1, MOCK_BABY_2]
+
+    def make_camera(uid: str, baby_uid: str, **_kwargs: object) -> MagicMock:
+        camera = MagicMock(uid=uid, baby_uid=baby_uid, connected=True)
+        camera.state = _camera_state()
+        camera.subscribe.return_value = lambda: None
+        camera.async_start = AsyncMock()
+        camera.async_stop = AsyncMock()
+        camera.async_start_playback = AsyncMock()
+        camera.async_stop_playback = AsyncMock()
+        return camera
+
+    mock_nanit_client.camera.side_effect = make_camera
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+    if saved_track is not None:
+        player = registry.async_get_entity_id("media_player", "nanit", "cam_1_sound_machine")
+        assert player is not None
+        await hass.services.async_call(
+            "media_player",
+            "select_source",
+            {"entity_id": player, "source": saved_track},
+            blocking=True,
+        )
+        await hass.services.async_call(
+            "media_player", "media_stop", {"entity_id": player}, blocking=True
+        )
+        entry.runtime_data.cameras["cam_1"].camera.async_start_playback.reset_mock()
+
+    durations = {"cam_1": ("30_minutes", 1800), "cam_2": ("8_hours", 28800)}
+    for uid, (option, _) in durations.items():
+        selector = registry.async_get_entity_id("select", "nanit", f"{uid}_sound_machine_duration")
+        assert selector is not None
+        assert hass.states.get(selector).state == "24_hours"
+        await hass.services.async_call(
+            "select", "select_option", {"entity_id": selector, "option": option}, blocking=True
+        )
+        assert hass.states.get(selector).state == option
+        entry.runtime_data.cameras[uid].camera.async_start_playback.assert_not_awaited()
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    for uid, (option, seconds) in durations.items():
+        selector = registry.async_get_entity_id("select", "nanit", f"{uid}_sound_machine_duration")
+        player = registry.async_get_entity_id("media_player", "nanit", f"{uid}_sound_machine")
+        assert selector is not None and player is not None
+        assert hass.states.get(selector).state == option
+        await hass.services.async_call(
+            "media_player", "media_play", {"entity_id": player}, blocking=True
+        )
+        start = entry.runtime_data.cameras[uid].camera.async_start_playback
+        if uid == "cam_1" and saved_track is not None:
+            start.assert_awaited_once_with(track=saved_track, duration=seconds)
+        else:
+            start.assert_awaited_once_with(duration=seconds)
 
 
 async def test_media_player_set_volume_level_calls_set_settings_with_volume() -> None:

@@ -2,7 +2,7 @@
 
 Field 2 in the Playback proto is a duration (int32, seconds), not a loop boolean.
 Setting duration=1 causes 1-second playback; omitting it plays the full track once.
-Still probing whether duration=0 means infinite or if looping requires a different field.
+The Nanit app sends -1 for no timer. Zero played a single track on tested hardware.
 """
 
 from __future__ import annotations
@@ -149,6 +149,16 @@ class TestCurrentPlaybackWireFormat:
         assert playback.HasField("track")
         assert playback.track.filename == "Birds.wav"
         assert playback.track.type == 0
+
+    @pytest.mark.parametrize("seconds", [-1, 0, 1800, 28800, 86400])
+    async def test_explicit_duration_is_present(self, seconds: int) -> None:
+        """Preserve explicit durations, including the no-timer value and zero."""
+        cam = _make_camera()
+        sent = _setup_camera_transport(cam)
+        await cam.async_start_playback(track="Birds.wav", duration=seconds)
+        playback = decode_message(sent[0]).request.playback
+        assert playback.HasField("duration")
+        assert playback.duration == seconds
 
     async def test_start_playback_sends_default_duration(self) -> None:
         cam = _make_camera()

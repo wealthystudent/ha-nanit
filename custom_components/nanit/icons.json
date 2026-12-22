@@ -142,6 +142,11 @@
         }
       }
     },
+    "select": {
+      "sound_machine_duration": {
+        "default": "mdi:timer-outline"
+      }
+    },
     "number": {
       "sl_clock_brightness": {
         "default": "mdi:brightness-6"

@@ -1228,12 +1228,12 @@ class NanitSoundLightCoordinator(DataUpdateCoordinator[SoundLightFullState]):
             if not data or not isinstance(data, dict):
                 return None
             kwargs = {}
-            for field in _SL_PERSIST_FIELDS:
-                if field in data and data[field] is not None:
-                    value = data[field]
-                    clamped = _clamp_restored_value(field, value)
+            for field_name in _SL_PERSIST_FIELDS:
+                if field_name in data and data[field_name] is not None:
+                    value = data[field_name]
+                    clamped = _clamp_restored_value(field_name, value)
                     if clamped is not None:
-                        kwargs[field] = clamped
+                        kwargs[field_name] = clamped
             if not kwargs:
                 return None
             if data.get("available_tracks"):
@@ -1249,10 +1249,10 @@ class NanitSoundLightCoordinator(DataUpdateCoordinator[SoundLightFullState]):
         """Persist current S&L state to HA storage."""
         try:
             data = {}
-            for field in _SL_PERSIST_FIELDS:
-                val = getattr(state, field, None)
+            for field_name in _SL_PERSIST_FIELDS:
+                val = getattr(state, field_name, None)
                 if val is not None:
-                    data[field] = val
+                    data[field_name] = val
             # Also save available_tracks
             if state.available_tracks:
                 data["available_tracks"] = list(state.available_tracks)

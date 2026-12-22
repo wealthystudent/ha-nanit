@@ -72,6 +72,10 @@ class NanitData:
     camera_sleepers: dict[str, Callable[[], Coroutine[Any, Any, None]]] = field(
         default_factory=dict
     )
+    # One lock per camera uid, held across each power command from the camera
+    # entity or the power switch, so a quick off then on can't arrive out of
+    # order and leave the camera asleep (#292).
+    power_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 
 
 type NanitConfigEntry = ConfigEntry[NanitData]

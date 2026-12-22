@@ -179,6 +179,7 @@ async def async_setup_entry(
             still_info=cam_data.stream_still,
             cloud_push=cloud_pushes.get(cam_data.camera.uid),
             native_webrtc=native_webrtc,
+            camera_sleepers=entry.runtime_data.camera_sleepers,
         )
         for cam_data in entry.runtime_data.cameras.values()
     ]
@@ -205,11 +206,15 @@ class NanitCameraEntity(NanitEntity, Camera):
         still_info: StreamStillInfo | None = None,
         cloud_push: object = None,
         native_webrtc: bool = False,
+        camera_sleepers: dict[str, Callable[[], Coroutine[Any, Any, None]]] | None = None,
     ) -> None:
         """Initialize."""
         super().__init__(coordinator)
         Camera.__init__(self)
         self._camera = camera
+        # The entry's map the power switch sleeps cameras through. This
+        # entity's turn_off is in it while the entity is added (#286).
+        self._camera_sleepers = camera_sleepers
         # Local streaming (#175). When set and active, the camera pushes to
         # the receiver and stream_source() returns its loopback FLV URL.
         self._local = local
@@ -478,6 +483,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         # removal detached it from the receiver.
         self._removed = False
         self._attach_local()
+        if self._camera_sleepers is not None:
+            self._camera_sleepers[self._camera.uid] = self.async_turn_off
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         local_cam = self._local
         if local_cam is not None and local_cam.cooldown_until > time.monotonic():
@@ -499,6 +506,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         camera's push away from the replacement entity's stream.
         """
         self._removed = True
+        if self._camera_sleepers is not None:
+            # The power switch sets sleep on the camera directly again.
+            self._camera_sleepers.pop(self._camera.uid, None)
         self._invalidate_stream("entity removal")
         if self._local is not None:
             self._local.channel.start_callback = None
@@ -844,6 +854,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         # Within this wait a trial's outcome decides the URL, and a cloud request
         # can't take the camera's push back from it.
         await self._async_wait_for_local_trial(_STREAM_SOURCE_TRIAL_WAIT)
+        if not self.is_on:
+            # Put to sleep during that wait (#286).
+            _LOGGER.debug("Camera %s went to sleep, no stream source", self._camera.uid)
+            return None
         if (url := self._local_stream_source()) is not None:
             return url
         # go2rtc's register with preload on reads the source only after its
@@ -909,14 +923,17 @@ class NanitCameraEntity(NanitEntity, Camera):
     def _local_stream_source(self) -> str | None:
         """Return the receiver's FLV URL while local streaming is active.
 
-        No side effects here: Home Assistant asks for the source when it
-        picks a WebRTC provider at startup and on every WebRTC offer, not
-        only when someone watches. The camera is started by the receiver's
-        first subscriber (_async_local_start).
+        Its only side effect is letting readers in, and only while the camera
+        is awake. Home Assistant asks for the source when it picks a WebRTC
+        provider at startup and on every WebRTC offer, not only when someone
+        watches. The camera is started by the receiver's first subscriber
+        (_async_local_start).
         """
         if self._local is None or not self._local.active:
             return None
-        self._local.channel.accepting = not self._shutting_down and not self._sleep_requested
+        self._local.channel.accepting = (
+            self.is_on and not self._shutting_down and not self._sleep_requested
+        )
         return self._local.flv_url()
 
     def _schedule_stream_expiry_timer(self, delay: float = _STREAM_SOURCE_MAX_AGE) -> None:

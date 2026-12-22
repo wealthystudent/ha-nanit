@@ -41,6 +41,8 @@ class NanitSwitchEntityDescription(SwitchEntityDescription):
     value_fn: Callable[[CameraState], bool | None]
     turn_on_fn: Callable[[NanitCamera], Coroutine[Any, Any, Any]]
     turn_off_fn: Callable[[NanitCamera], Coroutine[Any, Any, Any]]
+    # Turn off through the camera entity's turn_off when it is added (#286).
+    sleeps_camera: bool = False
 
 
 SWITCHES: tuple[NanitSwitchEntityDescription, ...] = (
@@ -53,6 +55,7 @@ SWITCHES: tuple[NanitSwitchEntityDescription, ...] = (
         value_fn=camera_power_on,
         turn_on_fn=lambda cam: cam.async_set_settings(sleep_mode=False),
         turn_off_fn=lambda cam: cam.async_set_settings(sleep_mode=True),
+        sleeps_camera=True,
     ),
 )
 
@@ -66,7 +69,14 @@ async def async_setup_entry(
     entities: list[SwitchEntity] = []
     for cam_data in entry.runtime_data.cameras.values():
         for description in SWITCHES:
-            entities.append(NanitSwitch(cam_data.push_coordinator, cam_data.camera, description))
+            entities.append(
+                NanitSwitch(
+                    cam_data.push_coordinator,
+                    cam_data.camera,
+                    description,
+                    camera_sleepers=entry.runtime_data.camera_sleepers,
+                )
+            )
 
     # Sound & Light Machine switches
     for speaker_data in entry.runtime_data.speakers.values():
@@ -87,11 +97,17 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
         coordinator: NanitPushCoordinator,
         camera: NanitCamera,
         description: NanitSwitchEntityDescription,
+        *,
+        camera_sleepers: dict[str, Callable[[], Coroutine[Any, Any, None]]] | None = None,
     ) -> None:
         """Initialize."""
         super().__init__(coordinator)
         self.entity_description = description
         self._camera = camera
+        # The camera entities' turn_off by uid. Turning the camera off through
+        # it cancels a stream start in flight and holds back stream requests
+        # until the camera reports itself asleep (#286).
+        self._camera_sleepers = camera_sleepers
         self._attr_is_on: bool | None = None
         # Track the last command so stale push events are suppressed.
         self._command_state: bool | None = None
@@ -161,6 +177,12 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
             # If new_value is None, keep the previous _attr_is_on (last-known).
         self.async_write_ha_state()
 
+    def _camera_sleeper(self) -> Callable[[], Coroutine[Any, Any, None]] | None:
+        """Return the camera entity's turn_off to sleep through, if it is added."""
+        if not self.entity_description.sleeps_camera or self._camera_sleepers is None:
+            return None
+        return self._camera_sleepers.get(self._camera.uid)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the switch."""
         previous = self._attr_is_on
@@ -185,7 +207,10 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
         self._command_ts = time.monotonic()
         self.async_write_ha_state()
         try:
-            await self.entity_description.turn_off_fn(self._camera)
+            if (sleep := self._camera_sleeper()) is not None:
+                await sleep()
+            else:
+                await self.entity_description.turn_off_fn(self._camera)
         except Exception:
             _LOGGER.warning("Failed to turn off %s, reverting state", self.entity_description.key)
             self._attr_is_on = previous

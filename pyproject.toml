@@ -12,7 +12,7 @@ requires-python = ">=3.14.2"  # Home Assistant's floor
 [dependency-groups]
 # Just ruff: the pre-commit hooks and the Claude Code format hook run with
 # `--only-group lint`, so they never pull in Home Assistant on a fresh clone.
-lint = ["ruff>=0.17.6,<0.18"]
+lint = ["ruff>=0.17.7,<0.18"]
 # Standalone group for CI workflow security linting so zizmor is hash-locked
 # in uv.lock without pulling Home Assistant into the workflow-lint job.
 workflow-lint = ["zizmor>=1.30.1,<2"]
@@ -21,7 +21,7 @@ dev = [
     "aionanit",
     # PyAV backs the stream integration, which nanit depends on; without it
     # HA cannot set up `stream` and every entry-setup test fails.
-    "av>=19.0.2,<19.1",  # 19.0.0 is what HA's stream integration pins; 19.0.1 was yanked
+    "av>=19.1.0,<19.2",  # 19.0.0 is what HA's stream integration pins; 19.0.1 was yanked
     # ha-ffmpeg backs the ffmpeg integration, which nanit depends on for
     # stream stills. Without it HA cannot set up `ffmpeg` in tests.
     "ha-ffmpeg==3.2.2",  # the ffmpeg integration in HA 2026.10.1 pins 3.2.2

@@ -416,16 +416,16 @@ async def cmd_stop(session: SoundSession, _arg: str | None = None) -> None:
     print("\n  → Listen: did the sound stop?")
 
 
-# ── 3b. PUT_PLAYBACK STARTED with duration=0 — infinite? ────────────────
+# ── 3b. PUT_PLAYBACK STARTED with duration=0, which plays once ──────────
 
 
 @sound_command(
     name="start-d0",
-    description="PUT_PLAYBACK STARTED with duration=0 — test if 0 means infinite",
+    description="PUT_PLAYBACK STARTED with duration=0, which plays the track once",
     hint=(
         "Sends PUT_PLAYBACK { status: STARTED, duration: 0 }.\n"
-        "  If the camera plays indefinitely, duration=0 means 'no limit'.\n"
-        "  If it stops immediately or after one track, 0 is not infinite.\n"
+        "  The camera plays the track once and stops, the same as no duration.\n"
+        "  The Nanit app's None timer sends -1 with a track (try 'loop-track').\n"
         "  Compare with 'start' (no duration) and 'start-duration 60' (1 min)."
     ),
 )
@@ -437,8 +437,7 @@ async def cmd_start_d0(session: SoundSession, _arg: str | None = None) -> None:
         "PUT_PLAYBACK { status: STARTED, duration: 0 }",
         playback=playback,
     )
-    print("\n  → Listen: is the camera playing? Does it keep playing past ~1 min?")
-    print("  → If it plays indefinitely, duration=0 = infinite (this is our fix).")
+    print("\n  → Listen: it should stop after one play of the track (30 to 60 seconds).")
 
 
 # ── 3c. PUT_PLAYBACK STARTED with custom duration ───────────────────────
@@ -450,7 +449,9 @@ async def cmd_start_d0(session: SoundSession, _arg: str | None = None) -> None:
     hint=(
         "Sends PUT_PLAYBACK { status: STARTED, duration: N }.\n"
         "  Try 60 (1 min) to quickly confirm firmware honors the value.\n"
-        "  If it stops after exactly 60s, the duration field works as expected."
+        "  If it stops after exactly 60s, the duration field works as expected.\n"
+        "  -1 is the Nanit app's None timer, which the app sends with a track.\n"
+        "  -1 with no track, as sent here, has not been tried on a camera."
     ),
     takes_arg="SECONDS",
 )
@@ -722,7 +723,7 @@ async def cmd_select_track(session: SoundSession, arg: str | None = None) -> Non
     hint=(
         "Sends PUT_PLAYBACK { status: STARTED, duration: N, track: ... }.\n"
         "  Field 2 is a duration (seconds), not a loop boolean.\n"
-        "  Try: 0 (infinite?), 3600 (1 hour), or omit entirely.\n"
+        "  Try: -1 (no timer, the app's None), 3600 (1 hour), or omit entirely.\n"
         "  Available tracks: White Noise.wav, Birds.wav, Waves.wav, Wind.wav"
     ),
     takes_arg="TRACK (filename, e.g. Birds.wav)",
@@ -751,7 +752,8 @@ async def cmd_loop_track(session: SoundSession, arg: str | None = None) -> None:
     print()
     print("  Duration options:")
     print("    <empty> = omit field 2 entirely (original behavior, stops after ~1 min)")
-    print("    0       = maybe infinite?")
+    print("    -1      = no timer (the Nanit app's None setting)")
+    print("    0       = plays once, the same as omitting it")
     print("    3600    = 1 hour")
     print("    86400   = 24 hours")
     dur_input = input("  Duration value (or empty to omit): ").strip()

@@ -180,6 +180,7 @@ async def async_setup_entry(
             cloud_push=cloud_pushes.get(cam_data.camera.uid),
             native_webrtc=native_webrtc,
             camera_sleepers=entry.runtime_data.camera_sleepers,
+            power_locks=entry.runtime_data.power_locks,
         )
         for cam_data in entry.runtime_data.cameras.values()
     ]
@@ -207,6 +208,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         cloud_push: object = None,
         native_webrtc: bool = False,
         camera_sleepers: dict[str, Callable[[], Coroutine[Any, Any, None]]] | None = None,
+        power_locks: dict[str, asyncio.Lock] | None = None,
     ) -> None:
         """Initialize."""
         super().__init__(coordinator)
@@ -215,6 +217,12 @@ class NanitCameraEntity(NanitEntity, Camera):
         # The entry's map the power switch sleeps cameras through. This
         # entity's turn_off is in it while the entity is added (#286).
         self._camera_sleepers = camera_sleepers
+        # Shared with the power switch, so power commands run one at a time (#292).
+        self._power_lock = (
+            asyncio.Lock()
+            if power_locks is None
+            else power_locks.setdefault(camera.uid, asyncio.Lock())
+        )
         # Local streaming (#175). When set and active, the camera pushes to
         # the receiver and stream_source() returns its loopback FLV URL.
         self._local = local
@@ -2299,9 +2307,10 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def async_turn_on(self) -> None:
         """Turn the camera on (disable sleep/standby mode)."""
         self._raise_if_read_only()
-        self._cancel_stream_still()
-        self._invalidate_stream()
-        await self._camera.async_set_settings(sleep_mode=False)
+        async with self._power_lock:
+            self._cancel_stream_still()
+            self._invalidate_stream()
+            await self._camera.async_set_settings(sleep_mode=False)
 
     async def async_turn_off(self) -> None:
         """Turn the camera off (enable sleep/standby mode)."""
@@ -2318,11 +2327,14 @@ class NanitCameraEntity(NanitEntity, Camera):
                 self._local.channel.accepting = False
                 self._local.channel.cancel_start()
             self._invalidate_stream()
-            try:
-                await self._camera.async_stop_streaming()
-            except Exception:
-                _LOGGER.debug("Failed to stop streaming before sleep", exc_info=True)
-            await self._camera.async_set_settings(sleep_mode=True)
+            # Held from the stop on, so a turn_on sent meanwhile goes out after
+            # this sleep instead of before it (#292).
+            async with self._power_lock:
+                try:
+                    await self._camera.async_stop_streaming()
+                except Exception:
+                    _LOGGER.debug("Failed to stop streaming before sleep", exc_info=True)
+                await self._camera.async_set_settings(sleep_mode=True)
         finally:
             # Asleep now, or still awake if this failed or was cancelled: the
             # camera's own state decides again once no turn_off waits.

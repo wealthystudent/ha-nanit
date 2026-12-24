@@ -850,9 +850,14 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
 
     Camera sleep kept from earlier polls is carried unless the baby's plan,
     as the hub last read it, has no sleep tracking
-    (``care_log_sleep.read_sleep``). The first poll after the plan has it
-    again looks back the full CARE_LOG_SEED_DAYS too, to find the camera
-    sleep that was not carried meanwhile, if Nanit marks it eligible again.
+    (``care_log_sleep.read_sleep``). After a poll that succeeded without it,
+    the poll that finds the plan has it again looks back the full
+    CARE_LOG_SEED_DAYS too, to find the camera sleep that was not carried
+    meanwhile, if Nanit marks it eligible again. While the hub's last known
+    limit is 0 (not while the limit is unknown), a poll first has the hub
+    read the device list again if its last read is more than
+    ACTIVITY_PLAN_RECHECK seconds old, unless this baby's requests are held.
+    So a renewed plan can be noticed when nothing else reads the list.
     """
 
     config_entry: NanitConfigEntry
@@ -1007,33 +1012,39 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
 
     async def _async_update_data(self) -> CareLogData:
         """Fetch Care Logs from the Nanit API and summarise them."""
-        now = dt_util.utcnow()
-        day_start = dt_util.start_of_local_day()
-        # The plan limit as the hub last read it from the device list: a
-        # plain look, never a request from here. 0 is a plan with no sleep
-        # tracking. While the limit is unknown, kept camera sleep is
-        # carried.
-        carry_camera = self._hub.sleep_window_days(self.baby.uid) != 0
-        seed = (
-            self.data is None
-            or self.data.needs_seed
-            or self._last_fetch is None
-            or now - self._last_fetch > _CARE_LOG_LOOKBACK
-            # The plan has sleep tracking again: the camera sleep that was
-            # not carried meanwhile ended before the usual range.
-            or (carry_camera and self._read_without_sleep_tracking)
-        )
-        lookback = timedelta(days=CARE_LOG_SEED_DAYS) if seed else _CARE_LOG_LOOKBACK
-        window_start = min(day_start, now - lookback)
-        start = int(window_start.timestamp())
-        end = int((now + _CARE_LOG_END_SLACK).timestamp())
         self._polling = True
         try:
+            # Only a known lapse is checked again: at 0 the hub reads the
+            # device list if its last read is over an hour old, which other
+            # readers usually keep it from being. Not while requests are
+            # held: the calendar isn't asked then either. Above 0, and while
+            # the limit is unknown, this stays a plain look.
+            uid = self.baby.uid
+            plan_days = self._hub.sleep_window_days(uid)
+            if plan_days == 0 and not self.requests_held:
+                plan_days = await self._hub.async_sleep_window_days(uid, ACTIVITY_PLAN_RECHECK)
+            carry_camera = plan_days != 0
+            # Taken after that read, which can take a while.
+            now = dt_util.utcnow()
+            day_start = dt_util.start_of_local_day()
+            seed = (
+                self.data is None
+                or self.data.needs_seed
+                or self._last_fetch is None
+                or now - self._last_fetch > _CARE_LOG_LOOKBACK
+                # The plan has sleep tracking again: the camera sleep that was
+                # not carried meanwhile ended before the usual range.
+                or (carry_camera and self._read_without_sleep_tracking)
+            )
+            lookback = timedelta(days=CARE_LOG_SEED_DAYS) if seed else _CARE_LOG_LOOKBACK
+            window_start = min(day_start, now - lookback)
+            start = int(window_start.timestamp())
+            end = int((now + _CARE_LOG_END_SLACK).timestamp())
             client = self._hub.client
             fetch = await _async_fetch_with_retries(
                 self,
                 lambda: self.async_request(
-                    lambda: client.async_get_calendar_result(self.baby.uid, start, end)
+                    lambda: client.async_get_calendar_result(uid, start, end)
                 ),
             )
         except NanitAuthError as err:

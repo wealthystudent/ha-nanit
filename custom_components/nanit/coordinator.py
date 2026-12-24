@@ -24,6 +24,7 @@ NanitSoundLightCoordinator: Push-based coordinator wrapping NanitSoundLight.subs
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -54,6 +55,7 @@ from aionanit.models import (
     CareLog,
     CloudEvent,
     NetworkInfo,
+    NewCareLog,
 )
 
 from .aionanit_sl.models import SoundLightEvent, SoundLightEventKind, SoundLightFullState
@@ -736,6 +738,45 @@ def _by_uid(logs: Iterable[CareLog]) -> dict[str, CareLog]:
     return unique
 
 
+def _latest(
+    before_window: Mapping[str, CareLog], entries: Iterable[CareLog]
+) -> Mapping[str, CareLog]:
+    """Return the newest entry of each type, starting from those before the window."""
+    latest = dict(before_window)
+    for log in entries:
+        _keep_newest(latest, log)
+    return latest
+
+
+def _on_day(entries: Iterable[CareLog], day_start: datetime) -> tuple[CareLog, ...]:
+    """Return the entries on the local day that starts at ``day_start``, oldest first.
+
+    Only that day itself. A fetch runs a little past now, so close to
+    midnight it can return an entry dated just after it; that entry belongs
+    to tomorrow's totals and must not count in today's as well. Adding a day
+    to the local midnight keeps a 23 or 25 hour day whole.
+    """
+    start = day_start.timestamp()
+    end = (day_start + timedelta(days=1)).timestamp()
+    return tuple(sorted((log for log in entries if start <= log.timestamp < end), key=_order))
+
+
+def add_to_care_log_data(data: CareLogData, added: CareLog, *, day_start: datetime) -> CareLogData:
+    """Return ``data`` with an entry Nanit just saved, before a fetch returns it.
+
+    What came before the window, what the last fetch asked for and the sleep
+    stay as that fetch left them.
+    """
+    entries = tuple(_by_uid((*data.entries, added)).values())
+    return dataclasses.replace(
+        data,
+        latest=_latest(data.before_window, entries),
+        today=_on_day(entries, day_start),
+        day_start=day_start,
+        entries=entries,
+    )
+
+
 def build_care_log_data(
     logs: Iterable[CareLog],
     *,
@@ -783,25 +824,9 @@ def build_care_log_data(
                 # must not come back if the entry is deleted later.
                 needs_seed = True
 
-    latest = dict(before_window)
-    for log in entries:
-        _keep_newest(latest, log)
-
-    # Only the local day itself. The fetch runs a little past now, so close
-    # to midnight it can return an entry dated just after it; that entry
-    # belongs to tomorrow's totals and must not count in today's as well.
-    # Adding a day to the local midnight keeps a 23 or 25 hour day whole.
-    day_start_ts = day_start.timestamp()
-    day_end_ts = (day_start + timedelta(days=1)).timestamp()
-    today = tuple(
-        sorted(
-            (log for log in entries if day_start_ts <= log.timestamp < day_end_ts),
-            key=_order,
-        )
-    )
     return CareLogData(
-        latest=latest,
-        today=today,
+        latest=_latest(before_window, entries),
+        today=_on_day(entries, day_start),
         day_start=day_start,
         entries=entries,
         before_window=before_window,
@@ -853,6 +878,9 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
     (``care_log_sleep.read_sleep``). The first poll after the plan has it
     again looks back the full CARE_LOG_SEED_DAYS too, to find the camera
     sleep that was not carried meanwhile, if Nanit marks it eligible again.
+
+    An entry added from Home Assistant is sent by ``async_add_entry``, which
+    also shows it on the sensors at once.
     """
 
     config_entry: NanitConfigEntry
@@ -899,6 +927,19 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         self._refused_last: float | None = None
         # Whether the reader's own poll is under way.
         self._polling = False
+        # Every entry sent that Nanit saved, or may have.
+        self._writes = 0
+        # One for each entry on its way, done when its request ends.
+        self._sending: set[asyncio.Future[None]] = set()
+
+    @property
+    def writes(self) -> int:
+        """Return how many entries this sign-in added, or may have added, for this baby.
+
+        A calendar compares it like ``refusals``: once it changed, what was
+        fetched before may lack an entry.
+        """
+        return self._writes
 
     @property
     def requests_held(self) -> bool:
@@ -972,6 +1013,81 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             self._held_status = None
         return result
 
+    async def async_add_entry(self, access_token: str, entry: NewCareLog) -> None:
+        """Send one new entry to Nanit, once, and show it on the sensors at once.
+
+        Not through ``async_request``: a refused entry (HTTP 403) says
+        nothing about whether Nanit lets this sign-in read. A throttling
+        holds every request, like one a read gets. The caller checks
+        ``requests_held`` just before.
+
+        Raises the library's errors: a NanitAuthError or NanitRequestRefused
+        when Nanit did not save the entry, and any other NanitError when it
+        may have.
+        """
+        maybe_saved = True
+        on_its_way: asyncio.Future[None] = self.hass.loop.create_future()
+        self._sending.add(on_its_way)
+        try:
+            saved = await self._hub.client.async_add_care_log(access_token, self.baby.uid, entry)
+        except (NanitAuthError, NanitRequestRefused) as err:
+            maybe_saved = False
+            if isinstance(err, NanitRateLimited):
+                self._hold(err)
+            raise
+        finally:
+            # Also when the caller was cancelled while the entry was on its way.
+            if maybe_saved:
+                self._writes += 1
+            self._sending.discard(on_its_way)
+            on_its_way.set_result(None)
+        if saved is not None:
+            self._show_added(saved)
+        if self.hass.is_stopping:
+            return
+        # Not awaited: the entry is saved, and a fetch can take a while.
+        self.config_entry.async_create_background_task(
+            self.hass, self.async_request_refresh(), f"{self.name} refresh after an entry"
+        )
+
+    async def async_shutdown(self) -> None:
+        """Stop reading, then wait for the entries on their way.
+
+        A reload reads Care Logs again right after this, and that read must
+        not miss an entry Nanit is still saving. Each request ends by itself,
+        with a timeout. Nothing reads after Home Assistant stops.
+        """
+        await super().async_shutdown()
+        while self._sending and not self.hass.is_stopping:
+            await asyncio.wait(self._sending)
+
+    @callback
+    def _show_added(self, added: CareLog) -> None:
+        """Put an entry Nanit just saved in the summary, without waiting for a fetch.
+
+        Only when the last fetch succeeded, so unavailable sensors stay so,
+        and when the entry lies in the range a fetch now would ask for and
+        the last one did: later fetches could not tell when an older one is
+        deleted in the app.
+        """
+        data = self.data
+        # A reader that has not fetched yet counts as successful, without data.
+        if data is None or not self.last_update_success or added.log_type not in CARE_LOG_TYPES:
+            return
+        day_start = dt_util.start_of_local_day()
+        window_start = min(day_start, dt_util.utcnow() - _CARE_LOG_LOOKBACK).timestamp()
+        if data.request_coverage is not None:
+            window_start = max(window_start, data.request_coverage.start)
+        if added.timestamp < window_start:
+            return
+        self.data = add_to_care_log_data(data, added, day_start=day_start)
+        try:
+            self.async_update_listeners()
+        except Exception:
+            # Home Assistant 2025.12 passes a sensor's error on. The entry is
+            # saved, so the action must not fail for it.
+            _LOGGER.exception("%s: Error showing an added entry", self.name)
+
     def _hold(self, err: NanitRequestRefused) -> None:
         """Hold every request after a refusal or throttling, for as long as it asks."""
         now = self.hass.loop.time()
@@ -1007,6 +1123,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
 
     async def _async_update_data(self) -> CareLogData:
         """Fetch Care Logs from the Nanit API and summarise them."""
+        previous = self.data
         now = dt_util.utcnow()
         day_start = dt_util.start_of_local_day()
         # The plan limit as the hub last read it from the device list: a
@@ -1068,6 +1185,12 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             self._polling = False
 
         self.update_interval = timedelta(seconds=CARE_LOG_POLL_INTERVAL)
+        if self.data is not previous:
+            # An entry was added while this fetch was on its way (_show_added),
+            # so its answer may lack it. The fetch asked for then follows, and
+            # looks back as far as the first one did: this one's range is lost.
+            self._last_fetch = None
+            return self.data
         self._last_fetch = now
         self._read_without_sleep_tracking = not carry_camera
         coverage = CareLogRequestCoverage(
@@ -1079,7 +1202,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             fetch.logs,
             window_start=start,
             day_start=day_start,
-            previous=self.data,
+            previous=previous,
             request_coverage=coverage,
             now=now,
             carry_camera=carry_camera,

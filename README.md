@@ -62,7 +62,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 - 🔊 **Sound machine** — Play resumes the camera’s last sound, even after a Home Assistant restart. Under Configuration, set **Sound Machine Duration** for each camera to 30 minutes, 1, 2, 4, 8, 12 or 24 hours (default), or Continuous (the Nanit app’s **None** timer). Changing the duration leaves current playback alone. Pressing Play or choosing a track starts the full duration again.
 - 🔌 Camera power switch
 - 🔄 Restart button (see [Restarting the camera](#restarting-the-camera))
-- 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
+- 🍼 Care Logs: last diaper change, feeding and pumping, plus today's diaper and feeding counts, bottle and pumped volume, and nursing time, a calendar of the logged entries, actions that [log a diaper, bottle, nursing or pumping session](#add-to-care-logs-from-home-assistant) from a button or an automation, and, when switched on, hourly long-term statistics for charts (see [Care Logs](#care-logs))
 - 🛌 Sleep: when the baby's last sleep started and ended, how long it lasted, and today's sleep and sleep count, from the camera's sleep sessions and the naps logged in the app, which the care log calendar shows too (see [Sleep](#sleep))
 
 **Sound & Light Machine** (works standalone or paired with a camera):
@@ -111,7 +111,7 @@ The diaper changes, bottles, nursing and pumping sessions you log in the Nanit a
 
 The volume sensors report millilitres, which Home Assistant shows in fluid ounces when your unit system is US customary. The "today" sensors start again from zero at midnight in Home Assistant's time zone.
 
-The sensors are read-only: entries are added, changed and deleted in the Nanit app. A change to an entry from the last 24 hours, including one logged after the fact, shows up within 5 minutes. A change to an entry from the last 7 days shows up after the integration next reloads. If the account has no Care Logs from the last 7 days when the sensors are first added, they are added disabled. Enable them under **Settings → Devices & Services → Nanit → Entities** once you start logging. If Nanit can't be reached for them when the integration starts, the sensors are added enabled, show unavailable, and fill in at the first poll that succeeds. If Nanit refuses a request for a baby's Care Logs (HTTP 403, for example for an account whose role can't read them), the sensors show unavailable and the integration asks again once an hour instead of every 5 minutes, or at once when it reloads. If Nanit asks it to slow down (HTTP 429), it asks nothing for as long as Nanit asks, at least 5 minutes and at most 24 hours (15 minutes when Nanit gives no wait it can read); during a wait of more than an hour the sensors check once an hour whether it is over. Either answer holds back every request for that baby's Care Logs on that sign-in, the sensors', the calendar's and the statistics import's alike, whichever of them got it.
+The sensors only show entries. You can [add one from Home Assistant](#add-to-care-logs-from-home-assistant); changing and deleting entries is done in the Nanit app. A change to an entry from the last 24 hours, including one logged after the fact, shows up within 5 minutes. A change to an entry from the last 7 days shows up after the integration next reloads. If the account has no Care Logs from the last 7 days when the sensors are first added, they are added disabled. Enable them under **Settings → Devices & Services → Nanit → Entities** once you start logging. If Nanit can't be reached for them when the integration starts, the sensors are added enabled, show unavailable, and fill in at the first poll that succeeds. If Nanit refuses a request for a baby's Care Logs (HTTP 403, for example for an account whose role can't read them), the sensors show unavailable and the integration asks again once an hour instead of every 5 minutes, or at once when it reloads. If Nanit asks it to slow down (HTTP 429), it asks nothing for as long as Nanit asks, at least 5 minutes and at most 24 hours (15 minutes when Nanit gives no wait it can read); during a wait of more than an hour the sensors check once an hour whether it is over. Either answer holds back every request for that baby's Care Logs on that sign-in, the sensors', the calendar's, the statistics import's and the [actions'](#add-to-care-logs-from-home-assistant) alike, whichever of them got it. The one exception is an entry an action sends: when Nanit refuses that one, reading goes on as before.
 
 A few limits to know about:
 
@@ -123,7 +123,66 @@ A few limits to know about:
 
 Like any sensor, these are kept in Home Assistant's history, visible to everyone who can use your Home Assistant, and available to voice assistants you expose them to.
 
-**Settings → Devices & Services → Nanit → Configure → Care logs** has two choices: **Save diaper, feeding and pumping totals for long-term charts**, for the [care log statistics](#care-log-statistics), and **Show notes and who logged each entry**, for the [care log calendar](#care-log-calendar). Both are off until you turn them on, and setup doesn't ask about them. Changing either reloads the integration.
+**Settings → Devices & Services → Nanit → Configure → Care logs** has three choices: **Save diaper, feeding and pumping totals for long-term charts**, for the [care log statistics](#care-log-statistics), **Show notes and who logged each entry**, for the [care log calendar](#care-log-calendar), and **Say in the note when an entry was added from Home Assistant**, for the [actions](#add-to-care-logs-from-home-assistant). All are off until you turn them on, and setup doesn't ask about them. Changing any of them reloads the integration.
+
+### Add to Care Logs from Home Assistant
+
+Four actions add an entry to a baby's Care Logs in Nanit, so that a button on a dashboard, a switch by the changing table or an automation can log it. Everyone on the Nanit account sees the entry in the app, like one logged there.
+
+| Action | What you give |
+|---|---|
+| `nanit.add_diaper_change` | `kind`: `pee`, `poo`, `mixed` or `dry` |
+| `nanit.add_bottle_feed` | `amount` and `unit` (`ml` or `fl_oz`) |
+| `nanit.add_nursing` | `left_minutes` and `right_minutes`, or just one of them |
+| `nanit.add_pumping` | `left_amount` and `right_amount` (or just one), `unit`, and `minutes`, how long it took |
+
+Each one also takes:
+
+- `calendar` (always needed): the baby's **Care log** calendar. It says which baby the entry is for, and which sign-in sends it.
+- `time`, for a diaper or a bottle: when it happened. Left out, that is now.
+- `start`, for nursing or pumping: when it began. Left out, the session is taken to have just ended. A session has to be over: with a start given, its length must fit before now.
+- `note`: up to 500 characters.
+
+This logs a wet diaper with a tap on a dashboard button:
+
+```yaml
+type: button
+name: Wet diaper
+icon: mdi:water
+tap_action:
+  action: perform-action
+  perform_action: nanit.add_diaper_change
+  data:
+    calendar: calendar.nursery_care_log
+    kind: pee
+```
+
+Put it next to the baby's **Last diaper change** tile: the tile changes to show that the entry is in. The tile can also be the button itself, with the same `tap_action`; add `hold_action` with `action: more-info` to keep its details a long press away. With two babies, make one button for each.
+
+And this logs a bottle in a script or an automation:
+
+```yaml
+action: nanit.add_bottle_feed
+data:
+  calendar: calendar.nursery_care_log
+  amount: 4
+  unit: fl_oz
+  note: Took it slowly
+```
+
+What to know:
+
+- **When the action ends without an error, Nanit accepted the entry.** If the care log sensors are available, an entry from today or the last 24 hours changes them at once: today's totals if it is from today, and a "last" sensor if it is the newest of its kind. If a sensor that should change doesn't, Nanit's answer may have been one the integration couldn't read: look in the Nanit app before you add the entry again. An older entry can change a "last" sensor if it is the newest of its kind and within the next read of the last 7 days, for example after a reload. The calendar shows the entry the next time it asks for its events, and the long-term statistics after their next read of that hour.
+- **An error says what happened.** Most say that nothing was sent, or that the entry wasn't saved. If the connection breaks before Nanit's answer arrives, nobody can tell, and the error says "Nanit may have saved this entry. Check the Nanit app before trying again." The integration never sends an entry a second time by itself, so that a slow connection doesn't log a bottle twice.
+- Pressing a button twice logs two entries, as in the app. To correct or delete an entry, use the Nanit app.
+- Entries go to Nanit's cloud, so adding one needs an internet connection. Nothing is queued to be sent later.
+- Amounts are sent in mL, to a hundredth: 4 fl oz is 118.29 mL, which the Nanit app may show rounded, as 120 mL. The most is 1,000 mL (about 34 fl oz) and 180 minutes for each number.
+- Nanit doesn't accept with a new nursing entry which side came last, so the **Last side** its app shows may be wrong. You can change it in the app.
+- Times are in Home Assistant's time zone unless you give an offset. They can't be in the future or before 2014. In the hour that comes twice when the clocks go back, a time means the first one; a time the clocks skipped when they went forward is refused.
+- With **Say in the note when an entry was added from Home Assistant** on, "Added from Home Assistant" is added to the note, which leaves 472 of its 500 characters for yours. Nanit shows the entry as logged by the person whose sign-in the integration uses, whoever pressed the button.
+- Whoever runs the action needs permission to control the calendar. In [read-only mode](#read-only-mode-optional) the actions are refused.
+- Home Assistant itself keeps what an action was called with, the note included: in its database, in the traces of the automation or script that called it, and in its log when debug logging is on, or when an action fails that was started without waiting for its result. The integration itself writes none of it to the log.
+
 
 ### Sleep
 
@@ -159,7 +218,7 @@ What to know:
 
 ### Care log calendar
 
-Each baby gets a read-only **Care log** calendar, on the camera's device (a baby without a camera gets one of its own, named after the baby). It shows the diaper changes, bottles, nursing and pumping sessions logged in the app, sleep, and any other kind of entry by its name.
+Each baby gets a **Care log** calendar, on the camera's device (a baby without a camera gets one of its own, named after the baby). It shows the diaper changes, bottles, nursing and pumping sessions logged in the app, sleep, and any other kind of entry by its name. You can't add or edit events in the calendar itself; to add an entry, use the [actions](#add-to-care-logs-from-home-assistant).
 
 - Each event's title is the kind and its main number, such as "Bottle, 30 mL" or "Nursing, 15 min". Volumes follow your unit system. The description has the rest: each side's minutes or amounts, and when the entry was logged.
 - Nursing runs for both sides' minutes together and pumping for its duration. A diaper change, a bottle, or an entry without a length is shown as a one-minute event from the moment it happened, cut short at midnight so it stays on its day, and just before the clocks go back. A range includes it when it happened inside the range. A session that crosses a backward clock change and is shorter than the amount the clocks go back would end before it started on the clock, which Home Assistant rejects, so it is shown the same way, with its real length still in its title (for pumping and other kinds, in its description).
@@ -215,11 +274,12 @@ Each camera has a **Restart camera** button in its device's Configuration sectio
 
 ## Read-only mode (optional)
 
-Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings:
+Turn on **Read-only mode** during setup, or later under **Settings → Devices & Services → Nanit → Configure → Read-only mode**, if Home Assistant should only *watch*. It gives Home Assistant no control over device settings, and adds nothing to Care Logs:
 
 - You get the camera stream, temperature and humidity, motion and sound detection, the sleep state sensors, the Care Logs sensors, the sleep sensors and the care log calendar. (Viewing the stream still asks the camera to stream, as it always does.)
 - There are no switches, buttons, lights, numbers, selects or media players. Nothing in Home Assistant (dashboards, automations, scripts or a voice assistant) can put the camera to sleep, restart it, change the night light or volume, or control a Sound & Light Machine.
 - The camera has no on/off. A direct `camera.turn_off` or `camera.turn_on` call is refused.
+- The [actions that add to Care Logs](#add-to-care-logs-from-home-assistant) are refused.
 - A read-only **Camera Power** binary sensor (on = awake, off = asleep) takes the place of the power switch, so you can still see, and automate on, whether the camera is asleep. It exists only in this mode.
 
 Turning it on removes the control entities, so **automations and scripts that use them stop working** while it's on. Turning it off brings them back with the same names and entity IDs, so those automations work again. **Turning it off also removes the Camera Power sensor, so automations that use it stop working**; switch them to the power switch. The dashboard card stays available and still shows "Camera Off" while the camera is asleep, but its controls do nothing in this mode. The setting applies to every device on the account.
@@ -299,7 +359,7 @@ humidity_entity_id: sensor.nursery_humidity
 
 ## Actions
 
-The integration provides one action:
+Four actions add a diaper change, bottle, nursing or pumping session to a baby's Care Logs: see [Add to Care Logs from Home Assistant](#add-to-care-logs-from-home-assistant). One more is for the camera's stream:
 
 **`nanit.reset_stream`** targets a Nanit camera entity and discards Home Assistant's cached camera stream, so the next viewer gets a freshly negotiated stream from the Nanit cloud. The bundled dashboard card calls it automatically when it detects a stalled stream, and it is useful in automations or scripts when a stream shows a stale or frozen picture. It has no parameters beyond the target.
 

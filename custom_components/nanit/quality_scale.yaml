@@ -2,11 +2,11 @@
 rules:
   # Bronze
   action-setup:
-    status: exempt
+    status: done
     comment: >-
-      The only registered action is the reset_stream entity service, which
-      has to be registered by the camera platform (entity services cannot
-      be registered in async_setup).
+      The care log actions are registered in async_setup. The one exception
+      is the reset_stream entity service, which the camera platform
+      registers.
   appropriate-polling: done
   brands:
     status: done
@@ -37,7 +37,9 @@ rules:
     status: done
     comment: >-
       reset_stream is best-effort cache invalidation with no failure mode to
-      surface. Entity command failures raise translated HomeAssistantError.
+      surface. The care log actions and entity commands raise translated
+      errors: an entry that was not added, or may not have been, always ends
+      the action with one.
   config-entry-unloading: done
   docs-configuration-parameters: done
   docs-installation-parameters: done

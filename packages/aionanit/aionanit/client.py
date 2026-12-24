@@ -21,6 +21,7 @@ from .models import (
     CareLogDetailFetch,
     CareLogFetch,
     CloudEvent,
+    NewCareLog,
     SpeakerCandidate,
 )
 from .rest import NanitRestClient
@@ -214,6 +215,37 @@ class NanitClient:
             lambda token: self._rest.async_get_calendar_details(token, baby_uid, start, end),
         )
 
+    async def async_get_access_token(self) -> str:
+        """Return a valid access token, renewing it when it is about to expire.
+
+        For ``async_add_care_log``, so that a failed renewal can be told from
+        a failed request.
+
+        Raises:
+            NanitAuthError: If not authenticated, or the sign-in was rejected.
+            NanitConnectionError: If the token could not be renewed.
+
+        """
+        if self._token_manager is None:
+            raise NanitAuthError("Not authenticated — call async_login first")
+        return await self._token_manager.async_get_access_token()
+
+    async def async_add_care_log(
+        self, access_token: str, baby_uid: str, entry: NewCareLog
+    ) -> CareLog | None:
+        """Add one entry to a baby's Care Logs (see ``NanitRestClient.async_add_care_log``).
+
+        Unlike the methods that read, this takes the token and is never
+        retried, not even after a 401: a second request could add the entry
+        twice. A rejected token is renewed by the next request instead.
+        """
+        try:
+            return await self._rest.async_add_care_log(access_token, baby_uid, entry)
+        except NanitAuthError:
+            if self._token_manager is not None:
+                self._token_manager.reject(access_token)
+            raise
+
     async def async_get_speaker_candidates(self, baby_uid: str) -> list[SpeakerCandidate]:
         """List every Sound & Light Machine on the account with its pairing status.
 
@@ -302,7 +334,7 @@ class NanitClient:
     # ------------------------------------------------------------------
 
     async def async_close(self) -> None:
-        """Stop all cameras and clear the internal cache.
+        """Stop all cameras, clear the internal cache and let a token renewal finish.
 
         Does NOT close the aiohttp session — the caller owns it.
         """
@@ -312,3 +344,5 @@ class NanitClient:
             except Exception:
                 _LOGGER.debug("Error stopping camera %s during close", cam.uid)
         self._cameras.clear()
+        if self._token_manager is not None:
+            await self._token_manager.async_wait_renewed()

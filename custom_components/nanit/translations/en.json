@@ -10,7 +10,7 @@
           "read_only": "Read-only mode"
         },
         "data_description": {
-          "read_only": "Only sensors, motion and sound, the camera picture and the care log calendar. Home Assistant gets no control over device settings: no camera power or sleep, night light, volume or Sound & Light controls. You can change this later in the integration's options."
+          "read_only": "Only sensors, motion and sound, the camera picture and the care log calendar. Home Assistant gets no control over device settings: no camera power or sleep, night light, volume or Sound & Light controls. It adds nothing to Care Logs either. You can change this later in the integration's options."
         }
       },
       "mfa": {
@@ -80,7 +80,7 @@
       },
       "read_only": {
         "title": "Read-only mode",
-        "description": "Read-only mode applies to every device on this account. Home Assistant keeps the camera stream, sensors, motion and sound detection and the care log calendar, but gets no control over device settings: camera power or sleep, night light, volume and Sound & Light controls are removed, and automations that use them stop working. Turning it off brings them back with the same names and entity IDs.",
+        "description": "Read-only mode applies to every device on this account. Home Assistant keeps the camera stream, sensors, motion and sound detection and the care log calendar, but gets no control over device settings: camera power or sleep, night light, volume and Sound & Light controls are removed, adding to Care Logs is refused, and automations that use them stop working. Turning it off brings them back with the same names and entity IDs.",
         "data": {
           "read_only": "Read-only mode"
         }
@@ -119,11 +119,13 @@
         "description": "Applies to every baby on this account. Saving reloads the integration.",
         "data": {
           "care_log_statistics_enabled": "Save diaper, feeding and pumping totals for long-term charts",
-          "show_care_log_notes": "Show notes and who logged each entry"
+          "show_care_log_notes": "Show notes and who logged each entry",
+          "care_log_source_note": "Say in the note when an entry was added from Home Assistant"
         },
         "data_description": {
           "care_log_statistics_enabled": "Keeps hourly totals as long-term statistics, which you can chart with the Statistics graph card. Anyone who can read statistics can see them. Turning this off stops saving new totals and keeps the ones already saved.",
-          "show_care_log_notes": "Adds each entry's note and who logged it to the calendar. Anyone who can read the calendar can see them, including automations and voice assistants. They aren't stored, so turning this on or off applies to every entry, old ones included."
+          "show_care_log_notes": "Adds each entry's note and who logged it to the calendar. Anyone who can read the calendar can see them, including automations and voice assistants. The calendar doesn't store them, so turning this on or off applies to every entry, old ones included.",
+          "care_log_source_note": "Adds \"Added from Home Assistant\" to the note of every entry the \"Add\" actions send to Nanit, as part of its 500 characters. Everyone on the Nanit account sees it."
         }
       },
       "native_webrtc": {
@@ -142,6 +144,132 @@
     },
     "abort": {
       "no_speakers": "This account has no Sound & Light Machine paired with a baby. Unpaired machines are found automatically and need no address."
+    }
+  },
+  "services": {
+    "add_diaper_change": {
+      "name": "Add diaper change",
+      "description": "Adds a diaper change to a baby's Care Logs in Nanit.",
+      "fields": {
+        "calendar": {
+          "name": "Care log calendar",
+          "description": "The baby's Care log calendar. The entry is added for that baby."
+        },
+        "kind": {
+          "name": "Kind",
+          "description": "What was in the diaper."
+        },
+        "time": {
+          "name": "Time",
+          "description": "When it happened. Now, if left out."
+        },
+        "note": {
+          "name": "Note",
+          "description": "Up to 500 characters. Everyone on the Nanit account sees it, and Home Assistant keeps a copy of what an action was called with."
+        }
+      }
+    },
+    "add_bottle_feed": {
+      "name": "Add bottle feed",
+      "description": "Adds a bottle to a baby's Care Logs in Nanit.",
+      "fields": {
+        "calendar": {
+          "name": "Care log calendar",
+          "description": "The baby's Care log calendar. The entry is added for that baby."
+        },
+        "amount": {
+          "name": "Amount",
+          "description": "How much was drunk, up to 1,000 mL (about 34 fl oz)."
+        },
+        "unit": {
+          "name": "Unit",
+          "description": "The unit of the amount."
+        },
+        "time": {
+          "name": "Time",
+          "description": "When it happened. Now, if left out."
+        },
+        "note": {
+          "name": "Note",
+          "description": "Up to 500 characters. Everyone on the Nanit account sees it, and Home Assistant keeps a copy of what an action was called with."
+        }
+      }
+    },
+    "add_nursing": {
+      "name": "Add nursing",
+      "description": "Adds a finished nursing session to a baby's Care Logs in Nanit.",
+      "fields": {
+        "calendar": {
+          "name": "Care log calendar",
+          "description": "The baby's Care log calendar. The entry is added for that baby."
+        },
+        "left_minutes": {
+          "name": "Left side",
+          "description": "Minutes on the left side, up to 180."
+        },
+        "right_minutes": {
+          "name": "Right side",
+          "description": "Minutes on the right side, up to 180."
+        },
+        "start": {
+          "name": "Start",
+          "description": "When it started. If left out, it is taken to have just ended."
+        },
+        "note": {
+          "name": "Note",
+          "description": "Up to 500 characters. Everyone on the Nanit account sees it, and Home Assistant keeps a copy of what an action was called with."
+        }
+      }
+    },
+    "add_pumping": {
+      "name": "Add pumping",
+      "description": "Adds a finished pumping session to a baby's Care Logs in Nanit.",
+      "fields": {
+        "calendar": {
+          "name": "Care log calendar",
+          "description": "The baby's Care log calendar. The entry is added for that baby."
+        },
+        "left_amount": {
+          "name": "Left side",
+          "description": "Amount from the left side, up to 1,000 mL (about 34 fl oz)."
+        },
+        "right_amount": {
+          "name": "Right side",
+          "description": "Amount from the right side, up to 1,000 mL (about 34 fl oz)."
+        },
+        "unit": {
+          "name": "Unit",
+          "description": "The unit of both amounts."
+        },
+        "minutes": {
+          "name": "Length",
+          "description": "How long it took in minutes, up to 180."
+        },
+        "start": {
+          "name": "Start",
+          "description": "When it started. If left out, it is taken to have just ended."
+        },
+        "note": {
+          "name": "Note",
+          "description": "Up to 500 characters. Everyone on the Nanit account sees it, and Home Assistant keeps a copy of what an action was called with."
+        }
+      }
+    }
+  },
+  "selector": {
+    "care_log_diaper": {
+      "options": {
+        "pee": "Pee",
+        "poo": "Poo",
+        "mixed": "Mixed",
+        "dry": "Dry"
+      }
+    },
+    "care_log_unit": {
+      "options": {
+        "ml": "mL",
+        "fl_oz": "fl oz"
+      }
     }
   },
   "exceptions": {
@@ -207,6 +335,51 @@
     },
     "care_log_calendar_unavailable": {
       "message": "Could not read the care log from Nanit. Try again in a few minutes."
+    },
+    "care_log_add_not_a_calendar": {
+      "message": "{calendar} isn't the Care log calendar of a baby on Nanit. Nothing was sent."
+    },
+    "care_log_add_calendar_disabled": {
+      "message": "{calendar} is disabled. Enable it to add to its Care Logs. Nothing was sent."
+    },
+    "care_log_add_not_loaded": {
+      "message": "The Nanit integration isn't running for {calendar} right now. Nothing was sent."
+    },
+    "care_log_add_read_only": {
+      "message": "This Nanit account is in read-only mode, so Home Assistant can't add to Care Logs. Use the Nanit app, or turn read-only mode off in the integration's options."
+    },
+    "care_log_add_held": {
+      "message": "Nanit turned down a Care Logs request a moment ago, so Home Assistant is waiting before it sends another. Nothing was sent. Use the Nanit app, or try again later."
+    },
+    "care_log_add_sign_in": {
+      "message": "Nanit didn't accept Home Assistant's sign-in, or it couldn't be renewed. The entry was not saved. Try again in a moment."
+    },
+    "care_log_add_refused": {
+      "message": "Nanit refused the entry (HTTP {status}). It was not saved."
+    },
+    "care_log_add_throttled": {
+      "message": "Nanit is getting too many requests and asked Home Assistant to wait. The entry was not saved. Use the Nanit app, or try again later."
+    },
+    "care_log_add_unclear": {
+      "message": "Nanit may have saved this entry. Check the Nanit app before trying again."
+    },
+    "care_log_add_amount": {
+      "message": "The amount must be more than 0, and at most 1,000 mL (about 34 fl oz). Nothing was sent."
+    },
+    "care_log_add_no_minutes": {
+      "message": "Give the minutes for at least one side. Nothing was sent."
+    },
+    "care_log_add_time": {
+      "message": "The time can't be in the future, or before 2014. Nothing was sent."
+    },
+    "care_log_add_time_skipped": {
+      "message": "The clocks skipped this time when they went forward. Nothing was sent."
+    },
+    "care_log_add_not_ended": {
+      "message": "With this start, it hasn't ended yet. Give an earlier start, or leave it out if it just ended. Nothing was sent."
+    },
+    "care_log_add_note": {
+      "message": "The note is too long: at most {limit} characters, with what the integration adds. Nothing was sent."
     },
     "activity_fetch_failed": {
       "message": "Failed to fetch the activity timeline: {error}"

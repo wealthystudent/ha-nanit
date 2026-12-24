@@ -4,7 +4,7 @@ Step-by-step guide to check the care log and sleep sensors, the calendar and the
 
 **Related:** PR #220, Issue #49
 
-You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed for care logs and naps logged by hand, but camera sleep needs one), some entries from the last few days, and a night the camera saw, ideally last night. Part 6 logs a test diaper change and a test nap in the Nanit app and deletes them again; nothing else changes your data.
+You need a Nanit account that can read Care Logs (an Owner or Admin account; no Insights plan is needed for care logs and naps logged by hand, but camera sleep needs one), some entries from the last few days, and a night the camera saw, ideally last night. Part 6 logs a test diaper change and a test nap in the Nanit app, Part 7 adds four test entries from Home Assistant, and both delete them again; nothing else changes your data.
 
 ---
 
@@ -29,11 +29,11 @@ just dev
 Open http://localhost:8123, then:
 
 1. Go to **Settings → Devices & Services → Add Integration** and search for **Nanit**
-2. Tick **Read-only mode**: this guide only watches
+2. Tick **Read-only mode**: up to Part 7, this guide only watches
 3. Enter your Nanit **email** and **password**, then the code Nanit sends you
 
 **Verify:**
-- [ ] **Settings → Devices & Services → Nanit → Configure → Care logs** shows **Save diaper, feeding and pumping totals for long-term charts** and **Show notes and who logged each entry**, both unticked
+- [ ] **Settings → Devices & Services → Nanit → Configure → Care logs** shows **Save diaper, feeding and pumping totals for long-term charts**, **Show notes and who logged each entry** and **Say in the note when an entry was added from Home Assistant**, all unticked
 
 Then tick **Save diaper, feeding and pumping totals for long-term charts** and submit. The integration reloads.
 
@@ -104,7 +104,31 @@ The first import reads the whole history in the background, a few seconds for a 
 
 ---
 
-## Part 7 — Restart
+## Part 7 — Add entries from Home Assistant
+
+Everyone on the Nanit account sees these entries, and may get a notification for each. To keep them out of the charts, untick **Save diaper, feeding and pumping totals for long-term charts** in **Configure → Care logs** first, and tick it again after this part.
+
+1. In **Developer tools → Actions** (**Settings → Tools → Actions** on newer versions), choose **Nanit: Add diaper change**, pick the baby's **Care log** calendar and a kind, and perform it
+
+- [ ] It is refused: the account is in read-only mode. Nothing new is in the Nanit app
+
+2. Untick read-only mode in **Configure → Read-only mode**, then perform the action again with the note "HA test"
+
+- [ ] It ends without an error, and **Last diaper change** and **Diaper changes today** change at once
+- [ ] The Nanit app shows the diaper change with its time, kind and note
+
+3. Do the same with **Nanit: Add bottle feed** (4 fl oz), **Nanit: Add nursing** (8 and 6 minutes, started 30 minutes ago) and **Nanit: Add pumping** (2 and 1.5 fl oz, 15 minutes, started 40 minutes ago)
+
+- [ ] The app shows each with the start, amounts and minutes given
+- [ ] The calendar shows all four (reopen it), the nursing session 14 minutes long and the pumping session 15
+
+4. Delete the four entries in the app
+
+- [ ] Within about 5 minutes the sensors drop them, and so does the calendar once you reopen it
+
+---
+
+## Part 8 — Restart
 
 ```bash
 just dev restart
@@ -115,7 +139,7 @@ just dev restart
 
 ---
 
-## Part 8 — Import off
+## Part 9 — Import off
 
 1. In **Configure → Care logs**, untick **Save diaper, feeding and pumping totals for long-term charts** and submit
 
@@ -123,7 +147,7 @@ just dev restart
 
 ---
 
-## Part 9 — Stop the dev instance
+## Part 10 — Stop the dev instance
 
 ```bash
 just dev stop

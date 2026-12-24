@@ -25,10 +25,12 @@ class NanitConnectionError(NanitError):
 
 
 class NanitRequestRefused(NanitConnectionError):
-    """The API refused a request (HTTP 403): asking again soon gets the same answer.
+    """The API refused a request: asking again soon gets the same answer.
 
-    A subclass of NanitConnectionError, so code that handles a failed
-    request keeps doing so; code that retries should not retry this one.
+    HTTP 403, or, for an entry to add, also a 422: Nanit checked the entry
+    and did not save it. A subclass of NanitConnectionError, so code that
+    handles a failed request keeps doing so; code that retries should not
+    retry this one.
     ``status`` is the HTTP status, the only part of the answer kept.
     """
 

@@ -2,6 +2,7 @@
 
 import ipaddress
 import logging
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from homeassistant.config_entries import ConfigEntry
@@ -52,6 +53,9 @@ CARE_LOG_POLL_INTERVAL = 300
 
 # How many days the first Care Logs fetch looks back for each type's latest entry
 CARE_LOG_SEED_DAYS = 7
+
+# No care log is older: Nanit's care logs are younger than this.
+CARE_LOG_EARLIEST = datetime(2014, 1, 1, tzinfo=UTC)
 
 # Activity timeline (sleep state) poll interval (seconds), as for the Care
 # Logs. Nanit adds each sleep event 4 to 22 minutes after it happens, so
@@ -140,6 +144,10 @@ CONF_STREAM_STILLS = "stream_stills"
 # who logged it. Not stored until the user changes it, and off until then.
 CONF_SHOW_CARE_LOG_NOTES = "show_care_log_notes"
 
+# Whether the note of every entry added from Home Assistant says so. Off unless
+# switched on in the options.
+CONF_CARE_LOG_SOURCE_NOTE = "care_log_source_note"
+
 # Whether care log totals are imported into long-term statistics. Off unless
 # switched on in the options. A new key: earlier test builds of this feature
 # stored "import_care_log_statistics": true, which nothing reads, so no entry
@@ -166,6 +174,14 @@ def is_show_care_log_notes(entry: ConfigEntry) -> bool:
     Off unless switched on in the options.
     """
     return entry.options.get(CONF_SHOW_CARE_LOG_NOTES, False) is True
+
+
+def is_care_log_source_note(entry: ConfigEntry) -> bool:
+    """Return whether an entry added from Home Assistant says so in its note.
+
+    Off unless switched on in the options.
+    """
+    return entry.options.get(CONF_CARE_LOG_SOURCE_NOTE, False) is True
 
 
 def is_care_log_statistics_enabled(entry: ConfigEntry) -> bool:

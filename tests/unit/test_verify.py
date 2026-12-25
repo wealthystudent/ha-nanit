@@ -225,7 +225,13 @@ def test_local_run_only_warns_about_a_failed_receipt() -> None:
     assert any("result: pass" in w for w in warnings)
 
 
-def test_bots_skip_the_written_sections() -> None:
+def test_an_agent_with_its_own_app_fills_in_every_section() -> None:
+    errors, _ = verify.pr_body_problems("chore: bump x", "", [], "some-agent[bot]", [])
+    assert any("AI use" in e for e in errors)
+    assert any("How I tested this" in e for e in errors)
+
+
+def test_dependabot_skips_the_written_sections() -> None:
     assert verify.pr_body_problems("chore(deps): bump x", "", [], "dependabot[bot]", []) == (
         [],
         [],

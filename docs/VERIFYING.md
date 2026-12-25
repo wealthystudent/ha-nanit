@@ -107,7 +107,7 @@ them.
 | `Security Scan` | what the PR adds, read as data by the base branch's `tools/security_scan.py`: fails on hidden Unicode, packages from outside PyPI or npm, a locked hash that changed without a version bump, binaries, symlinks and `.pth` files; lists everything else a reviewer must read in its job summary | informational (runs on every PR) |
 | `PR Metadata` | conventional title, `## Changelog`, `## How I tested this` with a filled-in live test and a receipt that passed, `## AI use`, every commit verified by GitHub, no AI co-author trailers | yes |
 
-PRs from bots (Dependabot) skip the testing and AI use sections, and so do
+PRs from Dependabot skip the testing and AI use sections, and so do
 PRs opened before these rules (up to #226). Their commits still have to be
 verified. `PR Metadata` runs the checker from the PR's base branch, so a PR
 that changes `tools/verify.py` is checked by the rules it would replace.

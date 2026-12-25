@@ -302,12 +302,13 @@ def pr_body_problems(
     missing receipt, or one for another commit, only warns: CI runs the same
     checks on the head, and a web edit or a rebase shouldn't need a local
     setup. With new_receipt (`just verify`, which prints the replacement) a
-    receipt that didn't pass only warns too. Bots, and PR number up to
-    LEGACY_LAST_PR, only get the title and changelog check.
+    receipt that didn't pass only warns too. Dependabot, and PR number up to
+    LEGACY_LAST_PR, only get the title and changelog check. An agent that opens
+    PRs as a GitHub App fills in every section, like anyone else.
     """
     errors = release_notes.pr_errors(title, body, labels)
     warnings: list[str] = []
-    if author.endswith("[bot]") or 0 < number <= LEGACY_LAST_PR:
+    if author == "dependabot[bot]" or 0 < number <= LEGACY_LAST_PR:
         return errors, warnings
 
     if not release_notes.section_text(body, "AI use"):

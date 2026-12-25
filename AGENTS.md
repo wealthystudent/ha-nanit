@@ -119,13 +119,13 @@ Full details in [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/VERIFYING.md](docs/
    - `## How I tested this`: `Live test:` with what you ran and saw, then the `just verify` receipt, unchanged.
    - `## AI use`: the tool, and `assisted` or `generated and reviewed`.
 4. After each push, run `just verify` again and replace the receipt, so it names the PR's head commit. `just verify branch` checks the PR description in seconds.
-5. Release labels (`release:patch|minor|major`) publish a beta on merge. Pick the size that matches the change; leave unlabelled if nothing user-facing changed.
+5. Release labels (`release:patch|minor|major`) set the size of the next weekly beta. Pick the one that matches the change; leave unlabelled if nothing user-facing changed.
 
 ### Releases
 
 Full details: [docs/RELEASING.md](docs/RELEASING.md).
 
-- **Betas are automatic**: merging a PR with a `release:*` label tags the merge commit (`vX.Y.Z-beta.N`, one beta train) and publishes it.
+- **Betas go out about once a week**: merging publishes nothing. An agent reviews what's new, asks the owner, and on a yes starts `auto-beta.yaml` for the reviewed commit ([steps](docs/RELEASING.md#the-weekly-beta-step-by-step)).
 - **Stable is owner only**: `just release` → Release stable promotes a beta's commit with a signed `vX.Y.Z` tag. A tag ruleset and the `release-stable` environment enforce this.
 - **Versions come from the tag.** `manifest.json` and `packages/aionanit/pyproject.toml` hold a `0.0.0` placeholder on `main`; `release.yaml` injects the real version at build time, and the integration pins `aionanit==<version>`. Never bump version files by hand.
 - **Release notes** are assembled from each merged PR's `## Changelog` section. There is no changelog file to edit.
@@ -137,7 +137,7 @@ Full details: [docs/RELEASING.md](docs/RELEASING.md).
 
 **Every PR and release MUST pass security review before merge.**
 
-Full checklist: [`docs/SECURITY_AUDIT_CHECKLIST.md`](docs/SECURITY_AUDIT_CHECKLIST.md) (24 categories, 202 items).
+Full checklist: [`docs/SECURITY_AUDIT_CHECKLIST.md`](docs/SECURITY_AUDIT_CHECKLIST.md) (25 categories, 232 items). Section 25, malicious contribution review, applies to every PR.
 
 ### For AI agents performing reviews
 
@@ -164,6 +164,7 @@ Full checklist: [`docs/SECURITY_AUDIT_CHECKLIST.md`](docs/SECURITY_AUDIT_CHECKLI
 - Follow existing code patterns — read neighboring files before writing new ones.
 - Ask questions before starting work if anything is unclear. Do not guess.
 - Do the live test `just verify` lists in the dev Home Assistant instance (`just dev`), not a production one, or say plainly that you didn't.
+- Review every PR from its diff before running its code, and never start an agent inside a PR checkout.
 
 ### Must not
 - Suppress type errors (`# type: ignore`, `cast()` to bypass, `Any` as escape hatch).
@@ -175,7 +176,7 @@ Full checklist: [`docs/SECURITY_AUDIT_CHECKLIST.md`](docs/SECURITY_AUDIT_CHECKLI
 - Commit directly to `main` — always use a PR.
 - Disable or reconfigure the host's commit signing, or bypass pre-commit hooks with `--no-verify`. (PR commits need to be signed for the PR to merge. See [Signed commits](CONTRIBUTING.md#signed-commits).)
 - Merge with `--admin`, or force-push to a branch you did not create. On your own branch, only `--force-with-lease`.
-- **Release anything**: never run `just release`, create or edit tags and GitHub releases, or dispatch workflows. Releases are human actions.
+- **Release anything**: never run `just release`, create or edit tags and GitHub releases, or dispatch workflows. One exception: starting `auto-beta.yaml` for a beta the owner just said yes to in the chat, as [docs/RELEASING.md](docs/RELEASING.md#the-weekly-beta-step-by-step) describes.
 - **Edit `AGENTS.md`** without explicit manual review and approval from the repository owner. All changes to this file must be presented as a diff for human review before being applied.
 - **Add AI co-author attribution** — never include any AI agent as a co-author or in commit trailers.
 
@@ -253,7 +254,8 @@ failure that was observed on real hardware:
 
 - **CI**: `.github/workflows/ci.yaml` runs on every PR and push to `main`, and is reused as the release gate. `CI OK` is the single required check that sums up the jobs (lint, types, tests, protobuf and card bundle drift, workflow lint, hassfest). HACS validation is informational.
 - **PR**: `.github/workflows/pr.yaml` (`PR Metadata`) runs `tools/verify.py pr`: the title, the `## Changelog`, `## How I tested this` (live test, and a receipt that passed) and `## AI use` sections, and that GitHub verifies every commit's signature. Its job summary lists what the live test must show.
-- **Auto beta**: `.github/workflows/auto-beta.yaml` tags labelled merges and dispatches the release.
+- **Beta**: `.github/workflows/auto-beta.yaml`, started by hand, tags a reviewed commit on `main` and dispatches the release.
+- **Test build**: `.github/workflows/test-build.yaml` makes an installable copy of every PR and merge, as an artifact.
 - **Release**: `.github/workflows/release.yaml` resolves the tag, gates stable on owner approval, runs CI, builds, publishes aionanit to PyPI, then creates the GitHub release with nanit.zip and notes.
 
 ### Changelog

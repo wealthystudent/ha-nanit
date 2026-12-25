@@ -57,9 +57,9 @@ owner decides in the chat, everything else is the agent's work.
 1. Fetch, and take the newest commit on `main` whose `CI` run is green. Write
    down its full SHA: this commit is reviewed, asked about and shipped, also if
    `main` moves on meanwhile.
-2. Find what's new: `git log --oneline <last beta tag>..<sha>`. If no PR in it
+2. Find what's new: `git log --oneline <last published beta>..<sha>`. If no PR in it
    has a `release:*` label, say so and stop.
-3. Do a security review of `git diff <last beta tag>..<sha>` with
+3. Do a security review of `git diff <last published beta>..<sha>` with
    [section 25 of the checklist](SECURITY_AUDIT_CHECKLIST.md#25-malicious-contribution-review)
    and the sections its file map names for the changed files. Read the diff,
    don't run it. Check that each commit is a merged PR with an approval from

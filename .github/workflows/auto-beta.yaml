@@ -61,9 +61,21 @@ jobs:
             exit 1
           fi
 
-          # The newest release tag on main. The beta must contain it, and add
-          # at least one PR with a release label.
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' origin/main 2> /dev/null || true)
+          # The newest published release on main. The beta must contain it, and
+          # add at least one PR with a release label. A tag whose release was
+          # rejected or failed doesn't count: nobody got what it holds.
+          published=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          matches=()
+          for t in $published; do
+            if [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+              matches+=(--match "$t")
+            fi
+          done
+          last_tag=""
+          if [ "${#matches[@]}" -gt 0 ]; then
+            last_tag=$(git describe --tags --abbrev=0 "${matches[@]}" origin/main 2> /dev/null || true)
+          fi
           if [ -n "$last_tag" ] && ! git merge-base --is-ancestor "$last_tag" "$COMMIT"; then
             echo "::error::$COMMIT is older than $last_tag"
             exit 1

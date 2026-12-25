@@ -788,7 +788,12 @@ def beta_repo(tmp_path: Path) -> dict[str, str]:
     return {"repo": str(repo), **commits}
 
 
-def _next_beta(tmp_path: Path, beta_repo: dict[str, str], commit: str) -> tuple[int, str]:
+def _next_beta(
+    tmp_path: Path,
+    beta_repo: dict[str, str],
+    commit: str,
+    published: str = "v1.4.0 v1.5.0-beta.9",
+) -> tuple[int, str]:
     """Run auto-beta.yaml's version step on the repo with a stubbed gh."""
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "auto-beta.yaml").read_text())
     steps = workflow["jobs"]["beta-release"]["steps"]
@@ -796,6 +801,7 @@ def _next_beta(tmp_path: Path, beta_repo: dict[str, str], commit: str) -> tuple[
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     cases = "".join(f"{n}) echo '[\"{label}\"]' ;;\n" for n, label in BETA_LABELS.items())
+    cases += f"repos/o/r/releases*) printf '%s\\n' {published} ;;\n"
     (bin_dir / "gh").write_text(f'#!/bin/bash\ncase "$3" in\n{cases}*) exit 1 ;;\nesac\n')
     (bin_dir / "gh").chmod(0o755)
     output = tmp_path / "output"
@@ -828,7 +834,8 @@ def test_a_stable_from_an_older_beta_starts_the_next_train(
     tmp_path: Path, beta_repo: dict[str, str]
 ) -> None:
     _git(Path(beta_repo["repo"]), "tag", "v1.5.0", beta_repo["2"])
-    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"])
+    published = "v1.4.0 v1.5.0-beta.9 v1.5.0"
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"], published)
     assert code == 0, out
     assert "tag=v1.5.1-beta.1\n" in out
 
@@ -850,6 +857,16 @@ def test_no_beta_without_something_new_from_main(
     assert code == 1
     assert why in out
     assert "tag=" not in out
+
+
+def test_a_tag_that_was_never_published_hides_no_changes(
+    tmp_path: Path, beta_repo: dict[str, str]
+) -> None:
+    # The tag took PR 4 with it, but its release was rejected.
+    _git(Path(beta_repo["repo"]), "tag", "v1.5.0-beta.10", beta_repo["4"])
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"])
+    assert code == 0, out
+    assert "tag=v1.5.0-beta.11\n" in out
 
 
 def test_a_merge_does_not_start_a_beta() -> None:

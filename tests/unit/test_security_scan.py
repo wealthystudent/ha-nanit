@@ -91,6 +91,13 @@ class Repo:
         return scan.scan(self.path, "main", "HEAD", online=False, pr_body=pr_body)
 
 
+@pytest.fixture(autouse=True)
+def _clean_actions_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests isolated from the real GitHub Actions runner environment."""
+    for name in ("GITHUB_ACTIONS", "GITHUB_STEP_SUMMARY", "PR_BODY"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Repo:
     return Repo(tmp_path)
@@ -371,6 +378,7 @@ def test_exit_code_and_report(repo: Repo, capsys: pytest.CaptureFixture[str]) ->
     assert scan.main(["--repo", str(repo.path), "--base", "main"]) == 1
     out = capsys.readouterr().out
     assert "1 blocking" in out and "| process or native code |" in out
+    assert "::" not in out
 
 
 def test_duplicate_uv_package_entries_are_all_checked(repo: Repo) -> None:

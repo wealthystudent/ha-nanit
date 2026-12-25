@@ -64,6 +64,18 @@ class NanitData:
     local_stream: LocalStreamEntry | None = None
     # The care log statistics import, None when it is off or polling is.
     care_log_importer: CareLogImporter | None = None
+    # Each camera entity's stop for its own pushes, run when Home Assistant
+    # stops (the camera platform fills it in).
+    push_stoppers: list[Callable[[], Coroutine[Any, Any, None]]] = field(default_factory=list)
+    # Each added camera entity's turn_off, by camera uid. The power switch puts
+    # the camera to sleep through it, so the same requests are held back (#286).
+    camera_sleepers: dict[str, Callable[[], Coroutine[Any, Any, None]]] = field(
+        default_factory=dict
+    )
+    # One lock per camera uid, held across each power command from the camera
+    # entity or the power switch, so a quick off then on can't arrive out of
+    # order and leave the camera asleep (#292).
+    power_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
 
 
 type NanitConfigEntry = ConfigEntry[NanitData]
@@ -165,6 +177,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> boo
     # subscribed to the connections the hub is about to close, and would
     # otherwise start their 30s "still disconnected" timers.
     async def _async_close_on_stop(_event: Event) -> None:
+        # First, while the camera sockets are still up: nothing else tells a
+        # camera to stop pushing when Home Assistant stops, and a push left
+        # running may hold one of its app slots (#279). Each stop bounds
+        # itself, about 10 s at worst, and the cameras run side by side.
+        stoppers = entry.runtime_data.push_stoppers
+        if stoppers:
+            await asyncio.shield(
+                asyncio.gather(*(stop() for stop in stoppers), return_exceptions=True)
+            )
         if importer is not None:
             with contextlib.suppress(Exception):
                 await asyncio.shield(importer.async_stop())

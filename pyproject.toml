@@ -12,13 +12,16 @@ requires-python = ">=3.14.2"  # Home Assistant's floor
 [dependency-groups]
 # Just ruff: the pre-commit hooks and the Claude Code format hook run with
 # `--only-group lint`, so they never pull in Home Assistant on a fresh clone.
-lint = ["ruff>=0.17.6,<0.18"]
+lint = ["ruff>=0.17.7,<0.18"]
+# Standalone group for CI workflow security linting so zizmor is hash-locked
+# in uv.lock without pulling Home Assistant into the workflow-lint job.
+workflow-lint = ["zizmor>=1.30.1,<2"]
 dev = [
     { include-group = "lint" },
     "aionanit",
     # PyAV backs the stream integration, which nanit depends on; without it
     # HA cannot set up `stream` and every entry-setup test fails.
-    "av>=19.0.2,<19.1",  # 19.0.0 is what HA's stream integration pins; 19.0.1 was yanked
+    "av>=19.1.0,<19.2",  # 19.0.0 is what HA's stream integration pins; 19.0.1 was yanked
     # ha-ffmpeg backs the ffmpeg integration, which nanit depends on for
     # stream stills. Without it HA cannot set up `ffmpeg` in tests.
     "ha-ffmpeg==3.2.2",  # the ffmpeg integration in HA 2026.10.1 pins 3.2.2
@@ -41,6 +44,14 @@ python-preference = "only-managed"
 # Floor for contributors; CI pins the exact version in setup-uv. Below 0.13.4
 # uv trusts a CA root with compromised intermediates (GHSA-hq85-5cpj-mr62).
 required-version = ">=0.13.4"
+# Quarantine new releases for 7 days before uv will resolve them (matching
+# dependabot.yml). For an urgent CVE fix, add the package to
+# exclude-newer-package below and run `uv lock --upgrade-package <pkg>`.
+# uv.lock records the exemption, so drop it and relock once the window clears.
+exclude-newer = "7 days"
+# filelock 4.4.1 was published 2026-12-09 to fix a vulnerability (#264).
+# Drop this entry once it clears the 7-day window.
+exclude-newer-package = { filelock = false }
 # Home Assistant 2026.10 pins Pillow 12.3.0, which has known vulnerabilities
 # (fixed in 13.0.0). Pillow only reaches the dev and test environment through
 # Home Assistant; users run their own HA's Pillow. Drop this once the newest

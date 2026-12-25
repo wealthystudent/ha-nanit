@@ -1,0 +1,60 @@
+# Time-bounded waivers for unfixed advisories in dev/test-only dependencies.
+# Every entry MUST scope ecosystem, package, exact version, expiry date and
+# reason. tools/dep_audit.py flags expired waivers automatically, and MAL-*
+# (malicious package) advisories can never be waived.
+
+[[waiver]]
+id = "PYSEC-2026-4403"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "PYSEC-2026-4405"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "PYSEC-2026-4406"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "GHSA-8w9h-qcf8-jg86"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; GHSA alias of PYSEC-2026-4403, no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "GHSA-xx49-6mph-j9xm"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; GHSA alias of PYSEC-2026-4405, no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "GHSA-x24x-6cph-g679"
+ecosystem = "PyPI"
+package = "orjson"
+version = "3.11.9"
+expires = "2027-01-11"
+reason = "Dev/test only via homeassistant in uv.lock; GHSA alias of PYSEC-2026-4406, no fixed orjson release above 3.13.0 yet."
+
+[[waiver]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ecosystem = "PyPI"
+package = "pillow"
+version = "13.0.0"
+expires = "2027-01-22"
+reason = "Dev/test only via homeassistant in uv.lock; no fixed pillow release above 13.0.0 yet."

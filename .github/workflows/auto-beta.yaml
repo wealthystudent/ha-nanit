@@ -9,11 +9,9 @@ name: Auto Beta Release
 # lower than a beta already in flight. A patch merged while v1.13.0-beta.2
 # exists becomes v1.13.0-beta.3, not v1.12.3-beta.1.
 #
-# Checking every PR merged since the latest version tag (not just the last
-# commit) and taking the bump from every PR since the stable means a run
-# superseded by a burst of merges loses nothing: an unlabelled merge after a
-# superseded labelled merge still cuts a beta containing both and honouring
-# every release label.
+# Taking the bump from every PR since the stable (not just this one) means a
+# run cancelled by a burst of merges loses nothing: the next run publishes
+# a beta that contains the cancelled PR and honours its label.
 
 # Runs on the push to main that a merge makes, not on the PR event: a PR from a
 # fork gets a read-only token under pull_request, so tagging failed with a 403.
@@ -44,55 +42,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check unshipped merged PRs for a release label
+      - name: Check the merged PR for a release label
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
         run: |
-          set -euo pipefail
           release=false
-          recover_tag=""
-          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "${SHA}" 2> /dev/null || true)
-          range="${last_tag:+${last_tag}..}${SHA}"
-          prs=$(git log --format=%s "${range}" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p')
-          for n in ${prs}; do
+          n=$(git log -1 --format=%s "${SHA}" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p')
+          if [ -n "${n}" ]; then
             labels=$(gh pr view "${n}" --repo "${GITHUB_REPOSITORY}" --json labels --jq '[.labels[].name]')
             if grep -qE '"release:(patch|minor|major)"' <<< "${labels}"; then
               release=true
-              break
-            fi
-          done
-          if [ "${release}" = "false" ] && [[ "${last_tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]; then
-            # Recover a tagged beta only after a complete paginated lookup confirms no release.yaml dispatch run exists.
-            if gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yaml/runs?branch=main&event=workflow_dispatch&per_page=100" > release_runs.json 2> /dev/null; then
-              has_run=$(jq -s --arg title "Release ${last_tag}" 'any(.[]; any(.workflow_runs[]?; .display_title == $title))' release_runs.json)
-              if [ "${has_run}" = "false" ]; then
-                gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${last_tag}" > rel_check.txt 2> /dev/null || true
-                rel_code=$(head -n1 rel_check.txt | tr -d '\r' | awk '{print $2}')
-                if [ "${rel_code}" = "404" ]; then
-                  recover_tag="${last_tag}"
-                fi
-              fi
             fi
           fi
-          {
-            echo "release=${release}"
-            echo "recover_tag=${recover_tag}"
-          } >> "$GITHUB_OUTPUT"
-          echo "Range ${range}, PRs: ${prs:-none}, release label: ${release}, recover: ${recover_tag:-none}"
-
-      - name: Recover undispatched beta release
-        if: steps.pr.outputs.release != 'true' && steps.pr.outputs.recover_tag != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RECOVER_TAG: ${{ steps.pr.outputs.recover_tag }}
-        run: |
-          gh workflow run release.yaml \
-            --repo "${GITHUB_REPOSITORY}" \
-            --ref main \
-            -f "tag_name=${RECOVER_TAG}"
-          echo "Recovered undispatched release.yaml run for ${RECOVER_TAG}"
+          echo "release=${release}" >> "$GITHUB_OUTPUT"
+          echo "Merged PR: ${n:-none}, release label: ${release}"
 
       - name: Determine bump from every labelled PR since the last stable
         id: bump

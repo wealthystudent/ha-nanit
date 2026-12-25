@@ -69,6 +69,7 @@ class BetaInfo:
     beta_num: int  # 1
     date: str  # 2026-05-10
     released: bool  # has GitHub pre-release
+    unverified: str = ""  # why a published beta can't be promoted, empty when it can
 
 
 @dataclass
@@ -112,7 +113,7 @@ class State:
             # Only betas the pipeline actually published (a GitHub
             # pre-release exists). A bare tag was never gated or tested,
             # and promoting it could burn the stable version on a failure.
-            if not beta.released:
+            if not beta.released or beta.unverified:
                 continue
             if beta.version not in stable_versions and (
                 beta.version not in versions or beta.beta_num > versions[beta.version].beta_num
@@ -241,6 +242,7 @@ async def fetch_state() -> State:
 
     # Parse releases and release.yaml runs from GitHub
     released_tags: set[str] = set()
+    unverified: dict[str, str] = {}
     release_dates: dict[str, str] = {}
     releases = json.loads(releases_json) if releases_json else []
     ok_titles, runs_bounded, oldest_run = _parse_successful_release_runs(runs_json)
@@ -250,15 +252,15 @@ async def fetch_state() -> State:
         is_pre = r.get("prerelease", False)
         is_draft = r.get("draft", False)
         date = (r.get("published_at") or "")[:10]
-        if (
-            not is_draft
-            and is_pre
-            and _check_official_beta_release(
-                r, ok_titles, runs_bounded=runs_bounded, oldest_run_at=oldest_run
-            )[0]
-        ):
+        if not is_draft:
             released_tags.add(tag)
             release_dates[tag] = date
+        if not is_draft and is_pre:
+            verified, reason = _check_official_beta_release(
+                r, ok_titles, runs_bounded=runs_bounded, oldest_run_at=oldest_run
+            )
+            if not verified:
+                unverified[tag] = reason
 
         if not is_pre and not is_draft and STABLE_RE.match(tag):
             info = StableInfo(
@@ -285,6 +287,7 @@ async def fetch_state() -> State:
                     beta_num=int(m.group(2)),
                     date=release_dates.get(tag, date),
                     released=tag in released_tags,
+                    unverified=unverified.get(tag, ""),
                 )
             )
 
@@ -612,6 +615,12 @@ async def action_merge_pr(state: State) -> None:
 async def action_release_stable(state: State) -> None:
     """Promote a beta to stable release."""
     versions = state.promotable_versions
+    floor = _vkey(state.latest_stable.tag.lstrip("v")) if state.latest_stable else [0, 0, 0]
+    skipped = [b for b in state.released_betas if b.unverified and _vkey(b.version) > floor]
+    for beta in skipped[:5]:
+        console.print(f"  [dim]Not offered: {beta.tag}, {escape(beta.unverified)}[/]")
+    if len(skipped) > 5:
+        console.print(f"  [dim]... and {len(skipped) - 5} older betas, see View releases[/]")
     if not versions:
         console.print("  [yellow]No versions to promote.[/]")
         return
@@ -646,6 +655,11 @@ async def action_release_stable(state: State) -> None:
     if not await sh_ok("git", "cat-file", "-e", f"{sha}:uv.lock"):
         console.print("  [red]✗ That commit predates the uv pipeline and can't be released.[/]")
         return
+    # A local tag can differ from the one that was published, and a pushed
+    # stable tag can't be moved, so sign only the commit GitHub has.
+    if await _remote_commit(beta.tag) != sha:
+        console.print(f"  [red]✗ {beta.tag} here is not the commit it is on origin.[/]")
+        return
     beta_ok, beta_reason = await _verify_official_beta(state, beta.tag)
     if not beta_ok:
         console.print(f"  [red]✗ Refusing to promote {beta.tag}: {escape(beta_reason)}[/]")
@@ -674,6 +688,14 @@ async def action_release_stable(state: State) -> None:
     if not await _dispatch(f"v{ver}"):
         return
     await _approve_gates(state, f"v{ver}")
+
+
+async def _remote_commit(tag: str) -> str:
+    """The commit a tag points at on origin, or empty when it can't be read."""
+    ref = f"refs/tags/{tag}"
+    out = await sh("git", "ls-remote", "origin", ref, f"{ref}^{{}}")
+    refs = {parts[1]: parts[0] for line in out.splitlines() if len(parts := line.split()) == 2}
+    return refs.get(f"{ref}^{{}}") or refs.get(ref, "")
 
 
 def _parse_successful_release_runs(runs_json: str) -> tuple[set[str] | None, bool, str]:
@@ -994,7 +1016,8 @@ async def action_view_releases(state: State) -> None:
         table.add_row(s.tag, "[green]stable[/]", status, s.date)
 
     for b in state.released_betas:
-        table.add_row(b.tag, "[yellow]beta[/]", "[yellow]released[/]", b.date)
+        status = f"released [dim]({escape(b.unverified)})[/]" if b.unverified else "released"
+        table.add_row(b.tag, "[yellow]beta[/]", f"[yellow]{status}[/]", b.date)
 
     for b in state.unreleased_betas:
         table.add_row(b.tag, "[cyan]tag[/]", "[dim]unpublished[/]", b.date)

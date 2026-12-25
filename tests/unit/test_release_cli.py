@@ -143,6 +143,11 @@ def test_approve_is_offered_to_the_owner_only() -> None:
 
 
 GH_STUB = """#!/bin/bash
+if [[ "$2" == */releases/tags/* ]]; then
+  if [ -n "$GH_RELEASE" ]; then echo "$GH_RELEASE"; exit 0; fi
+  echo "gh: ${GH_RELEASE_ERROR:-Not Found (HTTP 404)}" >&2
+  exit 1
+fi
 env="${2##*/}"
 var="GH_${env//-/_}"
 answer="${!var}"
@@ -182,12 +187,67 @@ def _resolve_release(tmp_path: Path, tag: str, **reviewers: str) -> tuple[int, s
     }
     result = subprocess.run(
         ["bash", "-e", str(tmp_path / "run.sh")],
+        cwd=tmp_path,
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
     return result.returncode, result.stdout + output.read_text()
+
+
+def _bot_release(**changes: Any) -> dict[str, Any]:
+    """A published release as release.yaml makes it, with some fields changed."""
+    bot = {"login": "github-actions[bot]"}
+    return {
+        "author": bot,
+        "draft": False,
+        "immutable": True,
+        "assets": [{"name": "nanit.zip", "uploader": bot}],
+        **changes,
+    }
+
+
+def test_release_yaml_resolves_when_its_own_release_exists(tmp_path: Path) -> None:
+    release = json.dumps(_bot_release(immutable=False))
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi="1", RELEASE=release)
+    assert code == 0, out
+    assert "tag=v1.2.0-beta.4" in out
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"author": {"login": "collaborator"}},
+        {"assets": [{"name": "nanit.zip", "uploader": {"login": "collaborator"}}]},
+        {"assets": []},
+    ],
+)
+def test_release_yaml_refuses_a_handmade_release_before_any_approval(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    release = json.dumps(_bot_release(**changes))
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi="1", RELEASE=release)
+    assert code == 1
+    assert "was not published by this workflow" in out
+    assert "tag=" not in out
+
+
+def test_release_yaml_stops_when_it_cannot_check_for_a_release(tmp_path: Path) -> None:
+    code, out = _resolve_release(
+        tmp_path, "v1.2.0-beta.4", pypi="1", RELEASE_ERROR="Server Error 404 (HTTP 502)"
+    )
+    assert code == 1
+    assert "Could not check for an existing release" in out
+    assert "tag=" not in out
+
+
+def test_release_yaml_tests_and_builds_the_resolved_commit() -> None:
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())["jobs"]
+    sha = "${{ needs.resolve.outputs.sha }}"
+    assert jobs["ci-gate"]["with"]["ref"] == sha
+    checkout = next(s for s in jobs["build"]["steps"] if "checkout" in s.get("uses", ""))
+    assert checkout["with"]["ref"] == sha
 
 
 @pytest.mark.parametrize("pypi", ["missing", "0", "", "00", "-1"])
@@ -326,6 +386,7 @@ def _run_github_release_step(
     drafts_list: list[dict[str, Any]] | None = None,
     drafts_status: int = 0,
     is_stable: str = "false",
+    tag: str = "v1.15.0-beta.24",
 ) -> tuple[int, str, list[str]]:
     """Run release.yaml's Create or update release step with a stubbed gh."""
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())
@@ -363,7 +424,7 @@ def _run_github_release_step(
     (tmp_path / "nanit.zip").write_bytes(b"zip")
     env = {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
-        "TAG": "v1.15.0-beta.24",
+        "TAG": tag,
         "IS_STABLE": is_stable,
         "GITHUB_REPOSITORY": "o/r",
     }
@@ -379,15 +440,9 @@ def _run_github_release_step(
     return res.returncode, res.stdout + res.stderr, calls
 
 
-def test_release_yaml_tripwire_allows_official_immutable_refresh(tmp_path: Path) -> None:
-    payload = json.dumps(
-        {
-            "author": {"login": "github-actions[bot]"},
-            "draft": False,
-            "immutable": True,
-            "assets": [{"name": "nanit.zip", "uploader": {"login": "github-actions[bot]"}}],
-        }
-    )
+@pytest.mark.parametrize("immutable", [True, False])
+def test_release_yaml_tripwire_allows_official_refresh(tmp_path: Path, immutable: bool) -> None:
+    payload = json.dumps(_bot_release(immutable=immutable))
     code, out, calls = _run_github_release_step(
         tmp_path, tag_status=0, tag_http_code=200, tag_body=payload
     )
@@ -421,6 +476,34 @@ def test_release_yaml_tripwire_recovers_and_publishes_bot_draft(tmp_path: Path) 
     assert any(
         "-X PATCH repos/o/r/releases/4242 -F draft=false -F prerelease=true" in c for c in calls
     )
+
+
+def test_release_yaml_publishes_a_stable_as_the_latest_release(tmp_path: Path) -> None:
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir()
+    draft = {**_bot_release(draft=True, assets=[]), "id": 7, "tag_name": "v1.15.0"}
+    code, out, calls = _run_github_release_step(
+        draft_dir,
+        tag_status=1,
+        tag_http_code=404,
+        drafts_list=[draft],
+        is_stable="true",
+        tag="v1.15.0",
+    )
+    assert code == 0, out
+    patch = next(c for c in calls if "-X PATCH" in c)
+    assert "-F prerelease=false" in patch
+    assert "make_latest=true" in patch
+
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    code, out, calls = _run_github_release_step(
+        new_dir, tag_status=1, tag_http_code=404, is_stable="true", tag="v1.15.0"
+    )
+    assert code == 0, out
+    create = next(c for c in calls if c.startswith("release create v1.15.0"))
+    assert "--latest" in create
+    assert "--prerelease" not in create
 
 
 def test_release_yaml_tripwire_rejects_rogue_draft_unexpected_asset_and_partial_page(
@@ -529,18 +612,12 @@ def test_release_yaml_tripwire_creates_on_404_and_fails_on_500(tmp_path: Path) -
         {
             "author": {"login": "github-actions[bot]"},
             "draft": False,
-            "immutable": False,
-            "assets": [{"name": "nanit.zip", "uploader": {"login": "github-actions[bot]"}}],
-        },
-        {
-            "author": {"login": "github-actions[bot]"},
-            "draft": False,
             "immutable": True,
             "assets": [],
         },
     ],
 )
-def test_release_yaml_tripwire_rejects_rogue_or_mutable_release(
+def test_release_yaml_tripwire_rejects_rogue_release(
     tmp_path: Path, bad_release: dict[str, Any]
 ) -> None:
     code, out, calls = _run_github_release_step(
@@ -549,172 +626,6 @@ def test_release_yaml_tripwire_rejects_rogue_or_mutable_release(
     assert code == 1
     assert "refusing to edit" in out
     assert not any(c.startswith("release edit") for c in calls)
-
-
-def test_auto_beta_checks_all_unshipped_prs_and_recovers_undispatched_beta(tmp_path: Path) -> None:
-    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "auto-beta.yaml").read_text())
-    steps = workflow["jobs"]["beta-release"]["steps"]
-    script = next(s["run"] for s in steps if s.get("id") == "pr")
-
-    def git(cwd: Path, *args: str) -> str:
-        res = subprocess.run(
-            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args],
-            cwd=cwd,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return res.stdout.strip()
-
-    # Case 1: superseded labelled merge followed by an unlabelled merge
-    r1 = tmp_path / "case1"
-    r1.mkdir()
-    git(r1, "init", "-q", "-b", "main")
-    for msg in ("feat: shipped (#10)", "fix: labelled (#11)", "docs: unlabelled (#12)"):
-        git(
-            r1,
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            msg,
-        )
-        if "(#10)" in msg:
-            git(r1, "tag", "v1.15.0-beta.23")
-    head1 = git(r1, "rev-parse", "HEAD")
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    (bin_dir / "gh").write_text(
-        "#!/bin/bash\n"
-        'if [ "$1" = "pr" ] && [ "$3" = "11" ]; then echo \'["release:patch"]\'; exit 0; fi\n'
-        'if [ "$1" = "pr" ]; then echo \'[]\'; exit 0; fi\n'
-        'if [ "$1" = "api" ] && [ "$2" = "--include" ]; then printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{}"; exit 1; fi\n'
-        'if [ "$1" = "api" ]; then echo \'{"workflow_runs":[]}\'; exit 0; fi\n'
-        "exit 0\n"
-    )
-    (bin_dir / "gh").chmod(0o755)
-    out1 = tmp_path / "gh_out1"
-    out1.touch()
-    res1 = subprocess.run(
-        ["bash", "-e", "-c", script],
-        cwd=r1,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
-            "SHA": head1,
-            "GITHUB_REPOSITORY": "o/r",
-            "GITHUB_OUTPUT": str(out1),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res1.returncode == 0, res1.stdout + res1.stderr
-    assert "release=true" in out1.read_text()
-
-    # Case 2: unlabelled merge after a tagged-but-undispatched beta recovers dispatch for that tag
-    r2 = tmp_path / "case2"
-    r2.mkdir()
-    git(r2, "init", "-q", "-b", "main")
-    for msg in ("feat: tagged (#20)", "docs: later (#21)"):
-        git(
-            r2,
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@example.com",
-            "commit",
-            "-q",
-            "--allow-empty",
-            "-m",
-            msg,
-        )
-        if "(#20)" in msg:
-            git(r2, "tag", "v1.15.0-beta.24")
-    head2 = git(r2, "rev-parse", "HEAD")
-    out2 = tmp_path / "gh_out2"
-    out2.touch()
-    res2 = subprocess.run(
-        ["bash", "-e", "-c", script],
-        cwd=r2,
-        env={
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
-            "SHA": head2,
-            "GITHUB_REPOSITORY": "o/r",
-            "GITHUB_OUTPUT": str(out2),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res2.returncode == 0, res2.stdout + res2.stderr
-    assert "release=false" in out2.read_text()
-    assert "recover_tag=v1.15.0-beta.24" in out2.read_text()
-
-    # Execute the actual recovery step and verify gh workflow run dispatch
-    recover_script = next(
-        s["run"] for s in steps if s.get("name") == "Recover undispatched beta release"
-    )
-    rec_calls = tmp_path / "rec_calls.txt"
-    rec_calls.write_text("")
-    rec_bin = tmp_path / "rec_bin"
-    rec_bin.mkdir()
-    (rec_bin / "gh").write_text(f'#!/bin/bash\necho "$*" >> "{rec_calls}"\nexit 0\n')
-    (rec_bin / "gh").chmod(0o755)
-    res_rec = subprocess.run(
-        ["bash", "-e", "-c", recover_script],
-        cwd=r2,
-        env={
-            "PATH": f"{rec_bin}:/usr/bin:/bin",
-            "GITHUB_REPOSITORY": "o/r",
-            "RECOVER_TAG": "v1.15.0-beta.24",
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res_rec.returncode == 0, res_rec.stdout + res_rec.stderr
-    assert (
-        "workflow run release.yaml --repo o/r --ref main -f tag_name=v1.15.0-beta.24"
-        in rec_calls.read_text()
-    )
-
-    # Case 3: matching release.yaml run on page 2 of --paginate prevents duplicate dispatch
-    bin_p2 = tmp_path / "bin_p2"
-    bin_p2.mkdir()
-    (bin_p2 / "gh").write_text(
-        "#!/bin/bash\n"
-        'if [ "$1" = "pr" ]; then echo \'[]\'; exit 0; fi\n'
-        'if [ "$1" = "api" ] && [ "$2" = "--paginate" ]; then\n'
-        '  echo \'{"workflow_runs":[{"display_title":"Release v1.15.0-beta.25"}]}\'\n'
-        '  echo \'{"workflow_runs":[{"display_title":"Release v1.15.0-beta.24"}]}\'\n'
-        "  exit 0\n"
-        "fi\n"
-        'if [ "$1" = "api" ] && [ "$2" = "--include" ]; then printf "HTTP/2.0 404 Not Found\\r\\n\\r\\n{}"; exit 1; fi\n'
-        "exit 0\n"
-    )
-    (bin_p2 / "gh").chmod(0o755)
-    out3 = tmp_path / "gh_out3"
-    out3.touch()
-    res3 = subprocess.run(
-        ["bash", "-e", "-c", script],
-        cwd=r2,
-        env={
-            "PATH": f"{bin_p2}:/usr/bin:/bin",
-            "SHA": head2,
-            "GITHUB_REPOSITORY": "o/r",
-            "GITHUB_OUTPUT": str(out3),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res3.returncode == 0, res3.stdout + res3.stderr
-    assert "recover_tag=\n" in out3.read_text()
 
 
 async def test_verify_official_beta_and_gather_state_provenance(
@@ -800,6 +711,63 @@ async def test_verify_official_beta_and_gather_state_provenance(
     st = await cli.fetch_state()
     assert "1.15.0" in st.promotable_versions
     assert st.promotable_versions["1.15.0"].tag == "v1.15.0-beta.23"
+    # The rogue beta is published all the same, so it is shown as that, with the reason.
+    rogue = next(b for b in st.betas if b.tag == "v1.15.0-beta.24")
+    assert rogue.released
+    assert "someone" in rogue.unverified
+    assert st.unreleased_betas == []
+
+
+async def test_an_unreadable_run_list_leaves_a_beta_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = _bot_release(tag_name="v1.2.0-beta.1", prerelease=True, published_at="2026-12-16")
+
+    async def fake_sh(*args: str) -> str:
+        return "" if "/runs?" in args[2] else json.dumps(release)
+
+    monkeypatch.setattr(cli, "sh", fake_sh)
+    ok, reason = await cli._verify_official_beta(cli.State(repo="o/r"), "v1.2.0-beta.1")
+    assert not ok
+    assert "could not verify" in reason
+
+
+@pytest.mark.parametrize(
+    ("remote", "verified", "tagged"),
+    [("a" * 40, True, True), ("b" * 40, True, False), ("", True, False), ("a" * 40, False, False)],
+)
+async def test_stable_signs_only_the_published_commit_of_a_verified_beta(
+    monkeypatch: pytest.MonkeyPatch, remote: str, verified: bool, tagged: bool
+) -> None:
+    ran: list[tuple[str, ...]] = []
+
+    async def fake_sh(*args: str) -> str:
+        if args[:2] == ("git", "rev-list"):
+            return "a" * 40
+        if args[:2] == ("git", "ls-remote"):
+            return f"{remote}\trefs/tags/v1.2.0-beta.1" if remote else ""
+        return "1"
+
+    async def fake_sh_ok(*args: str) -> bool:
+        ran.append(args)
+        return True
+
+    async def fake_verify(*_: Any) -> tuple[bool, str]:
+        return verified, "" if verified else "made by hand"
+
+    async def fake_step(*_: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(cli, "sh", fake_sh)
+    monkeypatch.setattr(cli, "sh_ok", fake_sh_ok)
+    monkeypatch.setattr(cli, "_verify_official_beta", fake_verify)
+    monkeypatch.setattr(cli, "_dispatch", fake_step)
+    monkeypatch.setattr(cli, "_approve_gates", fake_step)
+    monkeypatch.setattr(cli.Prompt, "ask", staticmethod(lambda *a, **k: "1"))
+    monkeypatch.setattr(cli.Confirm, "ask", staticmethod(lambda *a, **k: True))
+    beta = cli.BetaInfo("v1.2.0-beta.1", "1.2.0", 1, "2026-12-16", released=True)
+    await cli.action_release_stable(cli.State(repo="o/r", betas=[beta]))
+    assert any(args[:2] == ("git", "tag") for args in ran) is tagged
 
 
 def test_pr_yaml_security_scan_fails_closed_without_base_scanner(tmp_path: Path) -> None:

@@ -118,6 +118,24 @@ jobs:
             exit 1
           fi
 
+          # An existing release for this tag must be the pipeline's own. Checked
+          # here so a bad one stops the run before anyone approves it, and
+          # again before the release is edited: a gate can stay open for days.
+          if rel=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2> rel_err.txt); then
+            jq -e '
+              .author.login == "github-actions[bot]"
+              and .draft == false
+              and ([.assets[] | select(.name == "nanit.zip")] | length > 0 and all(.uploader.login == "github-actions[bot]"))
+            ' <<< "$rel" > /dev/null || {
+              echo "::error::Release ${TAG} exists but was not published by this workflow; refusing to continue"
+              exit 1
+            }
+          elif ! grep -q '(HTTP 404)' rel_err.txt; then
+            cat rel_err.txt >&2
+            echo "::error::Could not check for an existing release ${TAG}"
+            exit 1
+          fi
+
           {
             echo "tag=$TAG"
             echo "sha=$tag_sha"
@@ -268,17 +286,17 @@ jobs:
           set -euo pipefail
           if gh api --include "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > rel_resp.txt 2> rel_err.txt; then
             awk 'BEGIN{body=0} body{print} !body && /^\r?$/{body=1}' rel_resp.txt > rel_body.json
-            # Tripwire: refuse to polish notes on an out-of-band or mutable published release.
+            # Tripwire: refuse to polish notes on an out-of-band release. Older
+            # releases are mutable but the pipeline's own, so their notes can be fixed.
             jq -e '
               .author.login == "github-actions[bot]"
               and .draft == false
-              and .immutable == true
               and ([.assets[] | select(.name == "nanit.zip")] | length > 0 and all(.uploader.login == "github-actions[bot]"))
             ' rel_body.json > /dev/null || {
-              echo "::error::Existing published release ${TAG} failed bot-author/uploader/immutability check; refusing to edit"
+              echo "::error::Existing published release ${TAG} failed bot-author/uploader check; refusing to edit"
               exit 1
             }
-            # Releases are immutable once published: the zip and tag never change, so a rerun only refreshes notes.
+            # The zip and tag never change after publishing, so a rerun only refreshes notes.
             gh release edit "$TAG" --notes-file notes.md
           else
             http_code=$(head -n1 rel_resp.txt | tr -d '\r' | awk '{print $2}')

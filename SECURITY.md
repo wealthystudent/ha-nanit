@@ -29,10 +29,9 @@ The latest stable release and the current beta get security fixes.
   token), and `release.yaml` publishes the integration zip HACS installs to an
   immutable GitHub release. GitHub `Write` collaborators still have API
   permission to create GitHub releases directly on existing unreleased tags or
-  unprotected non-`v*` tags, and to edit assets on legacy mutable releases
-  (`<= v1.14.1`, before `v1.15.0-beta.21`).
+  unprotected non-`v*` tags, and to edit assets on older mutable releases.
 
-Immutable releases are enabled from `v1.15.0-beta.21` and `v1.14.2` onward. To
+`v1.14.2` and every release from `v1.15.0-beta.21` onward are immutable. To
 verify a release's integrity and immutability on GitHub (note this proves
 GitHub release integrity and immutability rather than which workflow built it):
 

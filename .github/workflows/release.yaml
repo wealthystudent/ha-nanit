@@ -8,7 +8,7 @@ run-name: Release ${{ inputs.tag_name }}
 # missing.
 #
 # Started by workflow_dispatch only, always from main's copy of this file:
-#   betas  - auto-beta.yaml dispatches after tagging a merged PR
+#   betas  - auto-beta.yaml dispatches after tagging a commit on main
 #   stable - `just release` (owner) pushes the tag and dispatches
 #   retry  - `just release` → Retry, or the Actions tab
 # Retrying after a pipeline fix therefore uses the fixed workflow while
@@ -108,14 +108,24 @@ jobs:
             exit 1
           fi
 
-          # Fail closed: official workflow publishes to PyPI and HACS (betas
-          # included) wait for the owner to approve the pypi environment. A
-          # missing reviewer would let any merged, labelled PR publish on its own.
-          # (This gates the workflow; GitHub Write collaborator API permissions
-          # on releases are documented separately in SECURITY.md and docs/RELEASING.md.)
-          if ! has_reviewer pypi; then
+          # Fail closed: a stable reaches PyPI and HACS only when the owner
+          # approves the pypi environment. (This gates the workflow; what GitHub
+          # Write access can do to releases directly is in docs/RELEASING.md.)
+          if [ "$is_stable" = "true" ] && ! has_reviewer pypi; then
             echo "::error::The pypi environment needs a required reviewer (docs/RELEASING.md)"
             exit 1
+          fi
+
+          # A beta publishes from its own environment, without a reviewer: the
+          # owner says yes before auto-beta.yaml runs. It must exist with a
+          # branch limit, since GitHub creates a missing one with none.
+          if [ "$is_stable" = "false" ]; then
+            limited=$(gh api "repos/${GITHUB_REPOSITORY}/environments/pypi-beta" \
+              --jq '.deployment_branch_policy != null' 2> /dev/null) || limited=false
+            if [ "$limited" != "true" ]; then
+              echo "::error::The pypi-beta environment must exist and be limited to main (docs/RELEASING.md)"
+              exit 1
+            fi
           fi
 
           # An existing release for this tag must be the pipeline's own. Checked
@@ -227,16 +237,16 @@ jobs:
           if-no-files-found: error
 
   publish-pypi:
-    # Waits for the owner's approval (the pypi environment's required
-    # reviewer), for betas and stables alike. `just release` → Approve release
-    # shows what the release contains and approves it.
+    # A stable waits here for the owner's approval (the pypi environment's
+    # required reviewer). `just release` → Approve release shows what the
+    # release contains and approves it. A beta goes straight through.
     name: Publish aionanit to PyPI
     needs: [resolve, build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
-      name: pypi
+      name: ${{ needs.resolve.outputs.is_stable == 'true' && 'pypi' || 'pypi-beta' }}
       url: https://pypi.org/project/aionanit/
     permissions:
       id-token: write

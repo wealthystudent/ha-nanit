@@ -8,33 +8,41 @@ into the build. Nothing is committed to `main` at release time.
 
 ```
 PR with release:patch|minor|major label
-  │  merge (squash)
+  │  merge (squash): on main, installable as a test build, no release yet
   ▼
-auto-beta.yaml ── tags the merge commit vX.Y.Z-beta.N ── dispatches ──┐
-                                                                     ▼
-release.yaml:  resolve → CI gate → build → approve (pypi) → PyPI → GitHub pre-release + nanit.zip
-                                                                                        │
-HACS beta users get it ◄────────────────────────────────────────────────────────────────┘
-
+about once a week: security review of what's new → the owner says yes
+  │  auto-beta.yaml tags the reviewed commit vX.Y.Z-beta.N and dispatches
+  ▼
+release.yaml:  resolve → CI gate → build → PyPI (pypi-beta) → GitHub pre-release + nanit.zip
+  │
+  │  HACS beta users run it for at least 5 days
+  ▼
 owner: just release → Release stable
   │  signed tag vX.Y.Z on the beta's commit, dispatch, approve both gates
   ▼
 release.yaml:  resolve → approve (release-stable) → CI gate → build → approve (pypi) → PyPI → GitHub release
 ```
 
-- **Betas are built automatically, published by the owner.** Merging a PR
-  with a `release:*` label creates a lightweight tag on the signed merge commit
-  and builds a beta, which waits at the `pypi` gate until the owner approves it
-  (`just release` → Approve release, which lists the commits it ships). Official
-  workflow publishes to PyPI and HACS wait on that approval (see the GitHub
-  `Write` collaborator caveat below). PRs without a label (docs, tests, chores)
-  ship with the next labelled merge or stable.
+- **One beta a week, not one per merge.** Merging publishes nothing. On Monday
+  an agent reviews everything merged since the last beta, asks the owner, and
+  on a yes starts `auto-beta.yaml` with the commit it reviewed. That beta is the
+  candidate for the next stable. Merging goes on meanwhile and ships the week
+  after. PRs without a release label (docs, tests, chores) ship along, but are
+  no reason for a beta by themselves.
+- **A hotfix beta** goes out the same way on any day, when the candidate has a
+  bug that would hold back the stable.
+- **A beta that is ready stays ready.** `just release` offers the newest beta
+  that has been out for 5 days, even when newer ones exist, so a new beta never
+  delays the stable. When a stable is made from an older beta, publish the next
+  beta right after: until then beta users are offered the stable, which has
+  older code than they run.
+- **Trying something sooner.** Every PR and every merge gets an installable
+  test build that publishes nothing, see
+  [the README](../README.md#try-a-change-before-its-released).
 - **One beta train.** The next version is the latest stable bumped by the
   largest label among all PRs merged since it, and never lower than a beta
   already in flight: a patch merged while `v1.13.0-beta.2` exists becomes
-  `v1.13.0-beta.3`. Because the bump looks at every PR since the stable, an
-  auto-beta run cancelled by a burst of merges loses nothing; the next run's
-  beta contains that PR and honours its label.
+  `v1.13.0-beta.3`.
 - **Stable is a promotion.** It tags the exact commit of a published beta, so
   what ships is what was tested. `just release` only offers betas that have a
   GitHub pre-release; a bare beta tag was never gated.
@@ -45,15 +53,15 @@ release.yaml:  resolve → approve (release-stable) → CI gate → build → ap
 
 | Action | Who | Enforced by |
 |--------|-----|-------------|
-| Merge PRs, start betas (via labels), retry pipelines | Collaborators, once a code owner who didn't write the PR approves it | Write access, branch ruleset, `.github/CODEOWNERS` |
-| Publish official releases (beta or stable) via `release.yaml` to PyPI and HACS | Owner | `pypi` environment, owner is the required reviewer |
+| Merge PRs, retry pipelines | Collaborators, once a code owner who didn't write the PR approves it | Write access, branch ruleset, `.github/CODEOWNERS` |
+| Publish a beta | Agents and collaborators, after the owner says yes | Agreement, not a gate: Write access can start `auto-beta.yaml`. Only reviewed commits on `main` can ship. |
 | Approve changes to CI, tooling, dependencies and agent rules | Owner | `.github/CODEOWNERS` |
 | Create stable tags `vX.Y.Z` (annotated, signed) | Owner | Tag ruleset (beta tags are excluded; `auto-beta.yaml` creates lightweight beta tags on signed commits) |
-| Publish a stable release via `release.yaml` to PyPI and HACS | Owner | `release-stable` environment, owner is the required reviewer |
-| Publish to PyPI at all | Only `release.yaml` on `main` | PyPI trusted publishing + `pypi` environment limited to `main` |
+| Publish a stable release via `release.yaml` to PyPI and HACS | Owner | `release-stable` and `pypi` environments, owner is the required reviewer |
+| Publish to PyPI at all | Only `release.yaml` on `main` | PyPI trusted publishing + `pypi` and `pypi-beta` environments limited to `main` |
 
-Note on GitHub Releases API permissions: the `pypi` environment gates PyPI and
-official workflow-published HACS releases, not direct GitHub API calls. Because
+Note on GitHub Releases API permissions: the environments gate PyPI and
+workflow-published HACS releases, not direct GitHub API calls. Because
 collaborators hold `Write` access, GitHub still permits `Write` collaborators
 to publish a GitHub Release directly on an existing unreleased tag (such as
 `v1.15.0-beta.20` and other historical bare tags) or an unprotected non-`v*`
@@ -67,8 +75,8 @@ The release workflow also refuses:
 - tags that are not `vX.Y.Z` or `vX.Y.Z-beta.N`,
 - tags that don't point into `main`'s history,
 - tags whose tree has no `uv.lock` (built before this pipeline, see Retrying),
-- stable tags while `release-stable` has no required reviewer, and any tag
-  while `pypi` has none. GitHub creates a missing environment with no
+- stable tags while `release-stable` or `pypi` has no required reviewer, and
+  beta tags while `pypi-beta` is missing or not limited to a branch. GitHub creates a missing environment with no
   protection, so the workflow fails closed instead of trusting it,
 - a tag whose GitHub release was not created by `github-actions[bot]`, or whose
   `nanit.zip` it did not upload. This is checked before anyone is asked to
@@ -130,8 +138,9 @@ The guarantees above depend on these settings. Only admins can change them.
 | Tag ruleset for stable tags | Restrict creation of `refs/tags/v*`, excluding `refs/tags/v*-beta.*`; admin bypass | Only the owner can cut a stable tag. Beta tags stay open for auto-beta. |
 | Immutable releases | On | A published release's zip and tag can't be swapped afterwards, by a person or a workflow token. `v1.14.2` is immutable, everything else published before `v1.15.0-beta.21` is not. |
 | Environment `release-stable` | Required reviewer: owner | Owner approves every stable publish (`just release` does it for you). |
-| Environment `pypi` | Deployment branches: `main` only; required reviewer: owner | Only `main`'s `release.yaml` can publish to PyPI and run the official GitHub Release job, and only once the owner approves. `release.yaml` fails closed without the reviewer. |
+| Environment `pypi` | Deployment branches: `main` only; required reviewer: owner | Stables only. Only `main`'s `release.yaml` can publish, and only once the owner approves. `release.yaml` fails closed without the reviewer. |
+| Environment `pypi-beta` | Deployment branches: `main` only; no reviewer | Betas only. The owner's yes comes before the beta is tagged, so nothing waits here. |
 | Code scanning | CodeQL default setup, extended queries | Flags injection, unsafe deserialization and workflow problems on every PR and on `main`. |
 | Actions | "Allow GitHub Actions to create and approve pull requests" off | No workflow can approve its own PR. |
-| PyPI trusted publisher for `aionanit` | Workflow `release.yaml`, environment `pypi` | No long-lived PyPI token exists. |
+| PyPI trusted publishers for `aionanit` | Workflow `release.yaml`, environments `pypi` and `pypi-beta` | No long-lived PyPI token exists. |
 | Collaborators | Write (a personal-account repo has no finer roles) | Merge reviewed PRs, label, start betas and retry. Settings, stable tags, PyPI publishing, official workflow releases and CODEOWNERS owner paths stay with the owner (note GitHub `Write` still permits direct Release API calls on existing unreleased tags, unprotected non-`v*` tags, and the older mutable releases). |

@@ -40,6 +40,22 @@
 
 Use the release zip, not a copy of the repository: the source on `main` carries a placeholder version that release builds replace.
 
+### Try a change before it's released
+
+**Betas** come out about once a week. In HACS, open **Nanit → ⋮ → Redownload** and pick the newest beta under **Need a different version?**.
+
+**Test builds** exist for every merged change and every pull request, minutes after they're pushed. They're for trying a fix right away:
+
+1. Sign in to GitHub and open the [test builds](https://github.com/wealthystudent/ha-nanit/actions/workflows/test-build.yaml). Runs on `main` have what is merged. For a pull request, open its **Checks** tab → **Test Build**.
+2. Open the newest green run and download the file under **Artifacts**. They're kept for 30 days.
+3. [Back up Home Assistant](https://www.home-assistant.io/common-tasks/general/#backups).
+4. Delete `config/custom_components/nanit/` and put the `nanit` folder from the zip in its place. Use the File editor, Samba or SSH app, or your own access to the config folder.
+5. Restart Home Assistant. The version shown for Nanit ends in the commit you installed, such as `0.0.0-main.g1a2b3c4`.
+
+To go back, use **Redownload** in HACS (or the release zip) and restart. If something still looks wrong, restore the backup.
+
+A pull request's build runs code nobody may have reviewed yet, with access to your Home Assistant. Install one only if you trust who wrote it, or once a maintainer has approved it. Tell us how it went in the pull request or [issue](https://github.com/wealthystudent/ha-nanit/issues).
+
 ## Setup
 
 1. Go to **Settings → Devices & Services → Add Integration → Nanit**.

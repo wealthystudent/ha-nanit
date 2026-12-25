@@ -2,14 +2,12 @@
 """Interactive release CLI for ha-nanit.
 
 Single entry point for the release lifecycle:
-  create PR → label → merge (publishes a beta automatically) → release stable
+  create PR → label → merge → weekly beta (auto-beta.yaml) → release stable
 
-Stable releases are owner only: the tag ruleset restricts stable tags and
-the release-stable environment needs the owner's approval. Every official
-workflow release, betas included, also waits for the owner at the pypi
-environment before PyPI or official HACS publishing runs (see docs/RELEASING.md
-for GitHub Write collaborator release API caveats). This CLI gives both
-approvals for you.
+Stable releases are owner only: the tag ruleset restricts stable tags, and the
+release-stable and pypi environments need the owner's approval. This CLI gives
+both approvals for you. See docs/RELEASING.md for what GitHub Write access can
+still do to releases directly.
 
 Usage: python tools/release-cli.py
        just release
@@ -23,6 +21,7 @@ import re
 import shutil
 import sys
 from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
 from typing import Any
 
 import release_notes  # tools/, next to this script
@@ -47,7 +46,8 @@ REPO_NAME = "ha-nanit"
 RELEASE_WORKFLOW = "release.yaml"
 RELEASE_RUN_NAME = "Release {tag}"  # run-name in release.yaml
 STABLE_ENVIRONMENT = "release-stable"
-PUBLISH_ENVIRONMENT = "pypi"  # every release waits here for the owner
+PUBLISH_ENVIRONMENT = "pypi"  # every stable waits here for the owner
+SOAK_DAYS = 5  # how long a beta is out before it is offered as a stable
 GATE_WAIT_SECONDS = 15 * 60  # the pypi gate opens after the CI gate and build
 MAIN_BRANCH = "main"
 
@@ -55,6 +55,10 @@ MAIN_BRANCH = "main"
 
 BETA_RE = re.compile(r"^v(\d+\.\d+\.\d+)-beta\.(\d+)$")
 STABLE_RE = re.compile(r"^v(\d+\.\d+\.\d+)$")
+
+
+def _is_newer(beta: BetaInfo, than: BetaInfo) -> bool:
+    return (_vkey(beta.version), beta.beta_num) > (_vkey(than.version), than.beta_num)
 
 
 def _vkey(version: str) -> list[int]:
@@ -70,6 +74,14 @@ class BetaInfo:
     date: str  # 2026-05-10
     released: bool  # has GitHub pre-release
     unverified: str = ""  # why a published beta can't be promoted, empty when it can
+
+    @property
+    def age(self) -> int:
+        """Whole days since it was published."""
+        try:
+            return (datetime.now(UTC).date() - date.fromisoformat(self.date)).days
+        except ValueError:
+            return 0
 
 
 @dataclass
@@ -100,8 +112,29 @@ class State:
         return [b for b in self.betas if b.released]
 
     @property
+    def candidates(self) -> list[BetaInfo]:
+        """What the owner can release: each version's soaked beta, then its newest."""
+        offered: list[BetaInfo] = []
+        for version, beta in sorted(
+            self.promotable_versions.items(), key=lambda x: _vkey(x[0]), reverse=True
+        ):
+            offered.append(beta)
+            newest = max(
+                (b for b in self.released_betas if b.version == version and not b.unverified),
+                key=lambda b: b.beta_num,
+            )
+            if newest is not beta:
+                offered.append(newest)
+        return offered
+
+    @property
     def promotable_versions(self) -> dict[str, BetaInfo]:
-        """Versions whose newest published beta can be promoted to stable."""
+        """The beta to promote for each version: the newest that has soaked.
+
+        A newer beta never takes an older one that is ready off the menu, or a
+        steady stream of betas would mean no stable ever. Only when none has
+        soaked is the newest one offered, and the menu says how old it is.
+        """
         stable_versions = {s.tag.lstrip("v") for s in self.stables}
         floor = _vkey(self.latest_stable.tag.lstrip("v")) if self.latest_stable else [0, 0, 0]
         versions: dict[str, BetaInfo] = {}
@@ -115,9 +148,11 @@ class State:
             # and promoting it could burn the stable version on a failure.
             if not beta.released or beta.unverified:
                 continue
-            if beta.version not in stable_versions and (
-                beta.version not in versions or beta.beta_num > versions[beta.version].beta_num
-            ):
+            if beta.version in stable_versions:
+                continue
+            best = versions.get(beta.version)
+            rank = (beta.age >= SOAK_DAYS, beta.beta_num)
+            if best is None or rank > (best.age >= SOAK_DAYS, best.beta_num):
                 versions[beta.version] = beta
         return versions
 
@@ -414,16 +449,14 @@ def build_menu(state: State) -> list[MenuItem]:
 
     if state.pr:
         items.append(
-            MenuItem("m", "Merge PR", "squash-merge → labelled PRs publish a beta", "merge_pr")
+            MenuItem("m", "Merge PR", "squash-merge → ships with the next beta", "merge_pr")
         )
 
     if state.promotable_versions and state.is_admin:
         items.append(MenuItem("s", "Release stable", "ship to production", "release_stable"))
 
     if state.is_admin:
-        items.append(
-            MenuItem("a", "Approve release", "publish a beta or stable that waits", "approve")
-        )
+        items.append(MenuItem("a", "Approve release", "publish a stable that waits", "approve"))
 
     items.append(MenuItem("v", "View releases", "release history & status", "view_releases"))
     items.append(MenuItem("r", "Retry pipeline", "re-trigger failed release workflow", "retry"))
@@ -589,9 +622,11 @@ async def action_merge_pr(state: State) -> None:
     console.print(f"\n  Merging PR [bold]#{state.pr['number']}[/]: {state.pr['title']}")
 
     if state.pr_has_release_label:
-        console.print(f"  Label: [green]{state.pr_release_label}[/] → publishes a beta on merge")
+        console.print(f"  Label: [green]{state.pr_release_label}[/] → ships with the next beta")
     else:
-        console.print("  [yellow]No release label — ships with the next beta or stable[/]")
+        console.print(
+            "  [yellow]No release label: ships along, but is no reason for a beta by itself[/]"
+        )
 
     if not Confirm.ask("\n  Squash-merge?"):
         return
@@ -603,43 +638,36 @@ async def action_merge_pr(state: State) -> None:
 
     if ok:
         console.print("  [green]✓[/] PR merged")
-        if state.pr_has_release_label:
-            console.print(
-                "  [dim]auto-beta.yaml tags it shortly; it publishes once the owner approves "
-                "it (a) Approve release).[/]"
-            )
     else:
         console.print("  [red]✗ Failed to merge. Check CI status and approvals.[/]")
 
 
 async def action_release_stable(state: State) -> None:
     """Promote a beta to stable release."""
-    versions = state.promotable_versions
+    candidates = state.candidates
     floor = _vkey(state.latest_stable.tag.lstrip("v")) if state.latest_stable else [0, 0, 0]
     skipped = [b for b in state.released_betas if b.unverified and _vkey(b.version) > floor]
     for beta in skipped[:5]:
         console.print(f"  [dim]Not offered: {beta.tag}, {escape(beta.unverified)}[/]")
     if len(skipped) > 5:
         console.print(f"  [dim]... and {len(skipped) - 5} older betas, see View releases[/]")
-    if not versions:
+    if not candidates:
         console.print("  [yellow]No versions to promote.[/]")
         return
 
-    items = sorted(
-        versions.items(),
-        key=lambda x: [int(p) for p in x[0].split(".")],
-        reverse=True,
-    )
-
     console.print("\n  [bold]Available versions:[/]")
-    for i, (ver, beta) in enumerate(items, 1):
-        console.print(f"    [cyan]{i})[/]  [bold]v{ver}[/]  [dim](from {beta.tag}, {beta.date})[/]")
+    for i, beta in enumerate(candidates, 1):
+        console.print(
+            f"    [cyan]{i})[/]  [bold]v{beta.version}[/]  "
+            f"[dim](from {beta.tag}, {beta.date}, {beta.age} days old)[/]"
+        )
 
     choice = Prompt.ask(
         "\n  [bold]Release which version[/]",
-        choices=[str(i) for i in range(1, len(items) + 1)],
+        choices=[str(i) for i in range(1, len(candidates) + 1)],
     )
-    ver, beta = items[int(choice) - 1]
+    beta = candidates[int(choice) - 1]
+    ver = beta.version
 
     sha = await sh("git", "rev-list", "-n1", beta.tag)
     if not sha:
@@ -648,6 +676,14 @@ async def action_release_stable(state: State) -> None:
 
     console.print(f"\n  [bold]{beta.tag} → v{ver}[/]")
     console.print(f"  Commit: [dim]{sha[:7]}[/]")
+    if beta.age < SOAK_DAYS:
+        console.print(f"  [yellow]Only {beta.age} days old. Betas normally get {SOAK_DAYS}.[/]")
+    newer = [b.tag for b in state.released_betas if _is_newer(b, beta)]
+    if newer:
+        console.print(
+            f"  [yellow]{newer[0]} is newer and stays out of this stable. Publish the next beta "
+            "right after, so beta users don't get offered older code.[/]"
+        )
 
     # Preflight the checks release.yaml would fail on, before the tag exists:
     # a stable tag can't be deleted or moved, so one refused after pushing is
@@ -926,14 +962,14 @@ async def _approve(
 
 
 async def _approve_gates(state: State, tag: str, wanted: set[str] | None = None) -> None:
-    """Approve each gate of the run just dispatched for tag, as it opens.
+    """Approve each gate of the stable run just dispatched for tag, as it opens.
 
-    A stable waits at release-stable before its CI gate, then every release at
-    pypi after the build, so the second gate opens minutes after the first.
+    It waits at release-stable before its CI gate, then at pypi after the
+    build, so the second gate opens minutes after the first.
     """
     title = RELEASE_RUN_NAME.format(tag=tag)
     if wanted is None:
-        wanted = {PUBLISH_ENVIRONMENT} | ({STABLE_ENVIRONMENT} if STABLE_RE.match(tag) else set())
+        wanted = {PUBLISH_ENVIRONMENT, STABLE_ENVIRONMENT}
         if not await _show_contents(tag):
             console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
             return
@@ -971,7 +1007,7 @@ async def _approve_gates(state: State, tag: str, wanted: set[str] | None = None)
 
 
 async def action_approve(state: State) -> None:
-    """Approve a release that waits at a gate (betas wait at pypi)."""
+    """Approve a stable that waits at a gate."""
     with console.status("  [bold]Looking for waiting releases..."):
         runs = [r for r in await _release_runs() if r["status"] == "waiting"]
         waiting = [(r, await _pending(state, r["databaseId"])) for r in runs]
@@ -1064,7 +1100,8 @@ async def action_retry(state: State) -> None:
     if not Confirm.ask(f"  Re-run {RELEASE_WORKFLOW} for [bold]{tag}[/]?"):
         return
 
-    if await _dispatch(tag) and state.is_admin:
+    # A beta has no gate to approve.
+    if await _dispatch(tag) and state.is_admin and STABLE_RE.match(tag):
         await _approve_gates(state, tag)
 
 

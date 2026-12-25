@@ -6,6 +6,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -102,12 +103,6 @@ async def _no_sleep(_: float) -> None:
     return None
 
 
-async def test_a_beta_is_approved_at_pypi(gh: Any) -> None:
-    fake = gh("v1.2.0-beta.1", ["pypi"])
-    await cli._approve_gates(cli.State(repo="o/r"), "v1.2.0-beta.1")
-    assert fake.approved == [["pypi"]]
-
-
 async def test_a_stable_is_approved_at_both_gates_in_order(gh: Any) -> None:
     fake = gh("v1.2.0", ["release-stable", "pypi"])
     await cli._approve_gates(cli.State(repo="o/r"), "v1.2.0")
@@ -120,8 +115,8 @@ async def test_declining_leaves_the_gate_pending(gh: Any) -> None:
     assert fake.approved == []
 
 
-async def test_approve_lists_a_waiting_beta(gh: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = gh("v1.2.0-beta.3", ["pypi"])
+async def test_approve_lists_a_waiting_release(gh: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = gh("v1.2.0", ["pypi"])
     monkeypatch.setattr(cli.Prompt, "ask", staticmethod(lambda *a, **k: "1"))
     await cli.action_approve(cli.State(repo="o/r"))
     assert fake.approved == [["pypi"]]
@@ -210,7 +205,7 @@ def _bot_release(**changes: Any) -> dict[str, Any]:
 
 def test_release_yaml_resolves_when_its_own_release_exists(tmp_path: Path) -> None:
     release = json.dumps(_bot_release(immutable=False))
-    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi="1", RELEASE=release)
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi_beta="true", RELEASE=release)
     assert code == 0, out
     assert "tag=v1.2.0-beta.4" in out
 
@@ -227,7 +222,7 @@ def test_release_yaml_refuses_a_handmade_release_before_any_approval(
     tmp_path: Path, changes: dict[str, Any]
 ) -> None:
     release = json.dumps(_bot_release(**changes))
-    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi="1", RELEASE=release)
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi_beta="true", RELEASE=release)
     assert code == 1
     assert "was not published by this workflow" in out
     assert "tag=" not in out
@@ -235,7 +230,7 @@ def test_release_yaml_refuses_a_handmade_release_before_any_approval(
 
 def test_release_yaml_stops_when_it_cannot_check_for_a_release(tmp_path: Path) -> None:
     code, out = _resolve_release(
-        tmp_path, "v1.2.0-beta.4", pypi="1", RELEASE_ERROR="Server Error 404 (HTTP 502)"
+        tmp_path, "v1.2.0-beta.4", pypi_beta="true", RELEASE_ERROR="Server Error 404 (HTTP 502)"
     )
     assert code == 1
     assert "Could not check for an existing release" in out
@@ -252,10 +247,28 @@ def test_release_yaml_tests_and_builds_the_resolved_commit() -> None:
 
 @pytest.mark.parametrize("pypi", ["missing", "0", "", "00", "-1"])
 def test_release_yaml_fails_closed_without_a_pypi_reviewer(tmp_path: Path, pypi: str) -> None:
-    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi=pypi)
+    code, out = _resolve_release(tmp_path, "v1.2.0", pypi=pypi, release_stable="1")
     assert code == 1
     assert "The pypi environment needs a required reviewer" in out
     assert "tag=" not in out
+
+
+@pytest.mark.parametrize("limited", ["missing", "false", ""])
+def test_release_yaml_refuses_a_beta_without_its_environment(tmp_path: Path, limited: str) -> None:
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi="1", pypi_beta=limited)
+    assert code == 1
+    assert "The pypi-beta environment must exist" in out
+    assert "tag=" not in out
+
+
+def test_release_yaml_publishes_only_betas_without_a_reviewer(tmp_path: Path) -> None:
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi_beta="true")
+    assert code == 0, out
+    assert "is_stable=false" in out
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())["jobs"]
+    assert jobs["publish-pypi"]["environment"]["name"] == (
+        "${{ needs.resolve.outputs.is_stable == 'true' && 'pypi' || 'pypi-beta' }}"
+    )
 
 
 def test_release_yaml_fails_closed_without_a_release_stable_reviewer(tmp_path: Path) -> None:
@@ -716,6 +729,133 @@ async def test_verify_official_beta_and_gather_state_provenance(
     assert rogue.released
     assert "someone" in rogue.unverified
     assert st.unreleased_betas == []
+
+
+def _beta(num: int, days_old: int, version: str = "1.2.0", unverified: str = "") -> Any:
+    out = datetime.now(UTC).date() - timedelta(days=days_old)
+    tag = f"v{version}-beta.{num}"
+    return cli.BetaInfo(tag, version, num, out.isoformat(), released=True, unverified=unverified)
+
+
+@pytest.mark.parametrize(
+    ("ages", "offered"),
+    [
+        ({1: 12, 2: 6, 3: 1}, ["beta.2", "beta.3"]),  # a newer beta doesn't replace a ready one
+        ({1: 6, 2: 5}, ["beta.2"]),
+        ({1: 3, 2: 1}, ["beta.2"]),  # none ready: only the newest
+    ],
+)
+def test_a_beta_that_has_soaked_stays_a_candidate(ages: dict[int, int], offered: list[str]) -> None:
+    state = cli.State(betas=[_beta(num, age) for num, age in ages.items()])
+    assert [b.tag.split("-")[1] for b in state.candidates] == offered
+
+
+def test_an_unverified_beta_is_never_a_candidate() -> None:
+    state = cli.State(betas=[_beta(1, 8), _beta(2, 7, unverified="made by hand")])
+    assert [b.tag for b in state.candidates] == ["v1.2.0-beta.1"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": str(repo)},
+    ).stdout.strip()
+
+
+# Every PR's label, by number. PR 1 is in the stable, 2 to 4 came after it.
+BETA_LABELS = {1: "release:minor", 2: "release:minor", 3: "", 4: "release:patch"}
+
+
+@pytest.fixture
+def beta_repo(tmp_path: Path) -> dict[str, str]:
+    """A main with a stable, a beta and two later merges; returns each PR's commit."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    commits = {}
+    for number in BETA_LABELS:
+        _git(repo, "commit", "-q", "--allow-empty", "-m", f"fix: change (#{number})")
+        commits[str(number)] = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "tag", "v1.4.0", commits["1"])
+    _git(repo, "tag", "v1.5.0-beta.9", commits["2"])
+    _git(repo, "update-ref", "refs/remotes/origin/main", "main")
+    _git(repo, "checkout", "-q", "-b", "side", commits["2"])
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "fix: not merged (#9)")
+    commits["side"] = _git(repo, "rev-parse", "HEAD")
+    return {"repo": str(repo), **commits}
+
+
+def _next_beta(tmp_path: Path, beta_repo: dict[str, str], commit: str) -> tuple[int, str]:
+    """Run auto-beta.yaml's version step on the repo with a stubbed gh."""
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "auto-beta.yaml").read_text())
+    steps = workflow["jobs"]["beta-release"]["steps"]
+    script = next(s["run"] for s in steps if s.get("id") == "version")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cases = "".join(f"{n}) echo '[\"{label}\"]' ;;\n" for n, label in BETA_LABELS.items())
+    (bin_dir / "gh").write_text(f'#!/bin/bash\ncase "$3" in\n{cases}*) exit 1 ;;\nesac\n')
+    (bin_dir / "gh").chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    result = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=beta_repo["repo"],
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_REPOSITORY": "o/r",
+            "COMMIT": commit,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode, result.stdout + result.stderr + output.read_text()
+
+
+def test_the_next_beta_is_the_reviewed_commit(tmp_path: Path, beta_repo: dict[str, str]) -> None:
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"])
+    assert code == 0, out
+    # Only a patch since the last beta, but the train already holds a feature.
+    assert "tag=v1.5.0-beta.10\n" in out
+    assert f"sha={beta_repo['4']}\n" in out
+
+
+def test_a_stable_from_an_older_beta_starts_the_next_train(
+    tmp_path: Path, beta_repo: dict[str, str]
+) -> None:
+    _git(Path(beta_repo["repo"]), "tag", "v1.5.0", beta_repo["2"])
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"])
+    assert code == 0, out
+    assert "tag=v1.5.1-beta.1\n" in out
+
+
+@pytest.mark.parametrize(
+    ("commit", "why"),
+    [
+        ("1", "is older than v1.5.0-beta.9"),
+        ("2", "nothing to ship"),
+        ("3", "nothing to ship"),
+        ("side", "is not on main"),
+        ("main", "is not a full commit SHA"),
+    ],
+)
+def test_no_beta_without_something_new_from_main(
+    tmp_path: Path, beta_repo: dict[str, str], commit: str, why: str
+) -> None:
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo.get(commit, commit))
+    assert code == 1
+    assert why in out
+    assert "tag=" not in out
+
+
+def test_a_merge_does_not_start_a_beta() -> None:
+    text = (ROOT / ".github" / "workflows" / "auto-beta.yaml").read_text()
+    # YAML 1.1 reads the key `on` as true.
+    assert set(yaml.safe_load(text)[True]) == {"workflow_dispatch"}
 
 
 async def test_an_unreadable_run_list_leaves_a_beta_unverified(

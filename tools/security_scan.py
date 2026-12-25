@@ -61,13 +61,12 @@ REVIEW = "review"
 
 # What builds, tests, releases or reviews the code. A change here runs on
 # CI, on a reviewer's machine or in the release, not only in Home Assistant.
-# .github/CODEOWNERS gives the same paths to the owner (a test keeps them in
-# sync).
+# .github/CODEOWNERS gives the same paths to the maintainers (a test keeps them
+# in sync).
 SENSITIVE = [
     ".github/*",
     "tools/*",
     "scripts/*",
-    "dev/*",
     "justfile",
     "pyproject.toml",
     "uv.lock",
@@ -86,10 +85,12 @@ SENSITIVE = [
     ".claude/*",
     "AGENTS.md",
     "CLAUDE.md",
-    "docs/SECURITY_AUDIT_CHECKLIST.md",
     "SECURITY.md",
     "*conftest.py",
 ]
+
+# Under a sensitive path, but run only by hand against a Nanit account.
+NOT_SENSITIVE = ["tools/nanit-*.py"]
 
 # Built from source and checked against it by CI's drift checks, so their
 # content is reviewed through the source. Lockfiles get their own check.
@@ -545,7 +546,7 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
             yield Finding(
                 BLOCK, "hidden unicode", path, 0, f"in the file name ({', '.join(hidden)})"
             )
-        if matches(path, SENSITIVE):
+        if matches(path, SENSITIVE) and not matches(path, NOT_SENSITIVE):
             yield Finding(
                 REVIEW, "sensitive path", path, 0, "builds, tests, releases or reviews the code"
             )

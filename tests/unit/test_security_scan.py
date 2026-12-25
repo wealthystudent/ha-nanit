@@ -450,14 +450,25 @@ def test_the_scanner_never_flags_itself() -> None:
     assert not scan.homoglyphs(text)
 
 
-def test_codeowners_gives_every_sensitive_path_to_the_owner() -> None:
-    owner_only: list[str] = []
+def test_codeowners_gives_every_sensitive_path_to_the_maintainers() -> None:
+    owners: dict[str, list[str]] = {}
     for line in (ROOT / ".github" / "CODEOWNERS").read_text().splitlines():
         parts = line.split()
-        if parts and not parts[0].startswith("#") and parts[1:] == ["@wealthystudent"]:
-            owner_only.append(parts[0].lstrip("/").rstrip("/").replace("**/", "*"))
-    expected = [p.removesuffix("/*") for p in scan.SENSITIVE]
-    assert sorted(owner_only) == sorted(expected)
+        if parts and not parts[0].startswith("#"):
+            owners[parts[0].lstrip("/").rstrip("/").replace("**/", "*")] = parts[1:]
+    # Listed without an owner: takes a path back out of the ones above it.
+    assert sorted(p for p, who in owners.items() if not who) == sorted(scan.NOT_SENSITIVE)
+    owned = {p: who for p, who in owners.items() if who}
+    assert sorted(owned) == sorted(p.removesuffix("/*") for p in scan.SENSITIVE)
+    # A path with one owner blocks that owner's own PRs. Only the agent rules are.
+    assert {p for p, who in owned.items() if len(who) == 1} == {"AGENTS.md", "CLAUDE.md"}
+
+
+def test_a_probe_script_is_not_a_sensitive_path(repo: Repo) -> None:
+    repo.write("tools/nanit-probe.py", "VALUE = 1\n")
+    repo.write("tools/verify.py", "VALUE = 1\n")
+    flagged = [f.path for f in repo.findings() if f.rule == "sensitive path"]
+    assert flagged == ["tools/verify.py"]
 
 
 def test_a_bare_cr_cannot_hide_half_a_modified_line(repo: Repo) -> None:

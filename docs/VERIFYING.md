@@ -142,5 +142,5 @@ verify branch` before you push instead.
   `just dev` run the PR's code as you, with your GitHub token and Home
   Assistant in reach. Run them only after the diff is read, and never start
   an agent inside a PR checkout whose `.claude/` or hooks you haven't read.
-- `main` needs an approval from a code owner who didn't write the PR, and
-  the paths `.github/CODEOWNERS` gives the owner need the owner.
+- `main` needs an approval from someone who didn't write the PR, and the
+  paths in `.github/CODEOWNERS` need it from an owner of the path.

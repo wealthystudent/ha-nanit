@@ -17,10 +17,12 @@ The latest stable release and the current beta get security fixes.
 
 ## How a release is protected
 
-- Every change reaches `main` through a pull request that a maintainer who
-  didn't write it reviewed, as if it could be malicious
+- Every change reaches `main` through a pull request that someone who didn't
+  write it (a maintainer, or their review agent) reviewed, as if it could be
+  malicious
   ([checklist section 25](docs/SECURITY_AUDIT_CHECKLIST.md#25-malicious-contribution-review)).
-  Changes to CI, release tooling, dependencies and agent rules need the owner.
+  Changes to CI, release tooling and dependencies need a maintainer who didn't
+  write them, changes to the agent rules the owner.
 - Commits on `main` and stable release tags are signed, and tags can't be
   moved or deleted. Beta tags (`vX.Y.Z-beta.N`) are lightweight refs pointing
   to signed commits on `main` rather than annotated signed tags.

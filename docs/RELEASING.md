@@ -86,10 +86,11 @@ to release it with `just release`. An agent never does that step.
 
 | Action | Who | Enforced by |
 |--------|-----|-------------|
-| Merge PRs, retry pipelines | Collaborators, once a code owner who didn't write the PR approves it | Write access, branch ruleset, `.github/CODEOWNERS` |
+| Merge PRs, retry pipelines | Collaborators, once someone who didn't write the PR approves it | Write access, branch ruleset |
 | Start a beta | Agents and collaborators | Write access. Only commits on `main` can ship, one beta at a time |
 | Publish a beta to PyPI and HACS | Either maintainer | `pypi-beta` environment, both are required reviewers and one approval is enough |
-| Approve changes to CI, tooling, dependencies and agent rules | Owner | `.github/CODEOWNERS` |
+| Approve changes to CI, tooling and dependencies | The maintainer who didn't write them | `.github/CODEOWNERS` |
+| Approve changes to the agent rules (`AGENTS.md`) | Owner | `.github/CODEOWNERS` |
 | Create stable tags `vX.Y.Z` (annotated, signed) | Owner | Tag ruleset (beta tags are excluded; `auto-beta.yaml` creates lightweight beta tags on signed commits) |
 | Publish a stable release via `release.yaml` to PyPI and HACS | Owner | `release-stable` and `pypi` environments, owner is the required reviewer |
 | Publish to PyPI at all | Only `release.yaml` on `main` | PyPI trusted publishing + `pypi` and `pypi-beta` environments limited to `main` |

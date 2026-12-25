@@ -76,8 +76,8 @@ for the probing tools (`just events`, `just probe`, `just network`,
    - **How I tested this**: your live test under `### Live test`, then the `just verify` receipt, unchanged.
    - **AI use**: `none`, or the tool and how you used it.
 7. If the change should ship, it needs a label: `release:patch` (fixes), `release:minor` (features) or `release:major` (breaking). Maintainers add it themselves; from a fork, suggest one in the description and a maintainer adds it. It ships with the next weekly beta ([docs/RELEASING.md](docs/RELEASING.md)). Until then people can install it from its [test build](README.md#try-a-change-before-its-released).
-8. CI must pass: `CI OK` (lint, types, tests, drift checks, hassfest), `PR Metadata` (title, description and signed commits) and `Security Scan` (what the change adds, for the reviewer). Fix in the same branch, push, and run `just verify` again before you ask for review.
-9. A maintainer who didn't write the change reviews and squash-merges it. Changes to CI, tooling, dependencies and agent rules need the owner (see `.github/CODEOWNERS`). Name every added or bumped dependency in the description with a reason. The branch is deleted automatically.
+8. CI must pass: `CI OK` (lint, types, tests, drift checks, hassfest) and `PR Metadata` (title, description and signed commits). `Security Scan` lists what the change adds, for the reviewer. Fix in the same branch, push, and run `just verify` again before you ask for review.
+9. Someone who didn't write the change reviews and approves it, and it merges once CI is green. Changes to CI, tooling and dependencies need one of the maintainers, changes to the agent rules the owner (see `.github/CODEOWNERS`). Name every added or bumped dependency in the description with a reason. The branch is deleted automatically.
 
 `just release` → Create PR does steps 6 and 7 interactively.
 

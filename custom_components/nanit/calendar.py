@@ -23,7 +23,7 @@ import logging
 import math
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 
 from homeassistant.components.calendar import CalendarEntity, CalendarEvent
 from homeassistant.components.sensor import SensorDeviceClass
@@ -42,7 +42,7 @@ from aionanit.exceptions import NanitError
 from aionanit.models import CareLog, CareLogDetail
 
 from . import NanitConfigEntry
-from .baby_code import baby_code, baby_display_name
+from .baby_code import baby_display_name, care_log_calendar_id
 from .care_log_sleep import (
     SLEEP_EDGE_MARGIN,
     SLEEP_KINDS,
@@ -53,7 +53,7 @@ from .care_log_sleep import (
     canonical_naps,
     nap_record,
 )
-from .const import DOMAIN, is_show_care_log_notes
+from .const import CARE_LOG_EARLIEST, DOMAIN, is_show_care_log_notes
 from .coordinator import (
     CARE_LOG_BOTTLE,
     CARE_LOG_DIAPER,
@@ -81,12 +81,11 @@ _MICROSECOND = timedelta(microseconds=1)
 CARE_LOG_REACH_BACK = timedelta(hours=24)
 
 # Where care logs can exist, so an absurd range costs a few dozen requests
-# rather than one per 90 days without end: nothing before 2014 (Nanit's
-# care logs are younger) and nothing more than a year ahead. The ceiling
+# rather than one per 90 days without end: nothing before 2014
+# (CARE_LOG_EARLIEST) and nothing more than a year ahead. The ceiling
 # counts from the start of today in UTC, so it, and with it a range's cache
 # key, stays put all day. A range wholly outside is answered empty without
 # asking Nanit.
-CARE_LOG_EARLIEST = datetime(2014, 1, 1, tzinfo=UTC)
 CARE_LOG_AHEAD = timedelta(days=366)
 
 # The longest single request, and how many requests may run at once. A
@@ -198,6 +197,8 @@ class _Cached:
 
 
 type _CacheKey = tuple[int, int, bool]
+# A range, and how many entries had been added when its fetch started.
+type _FetchKey = tuple[_CacheKey, int]
 
 
 class _Texts:
@@ -661,7 +662,7 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
         # two calendars, each with its own credentials, option and cache.
         # The baby is named by its code, so the raw uid never reaches the
         # entity registry.
-        self._attr_unique_id = f"{entry_id}_{baby_code(baby.uid)}_care_log_calendar"
+        self._attr_unique_id = care_log_calendar_id(entry_id, baby.uid)
         self._camera_uid = camera_uid
         if camera_uid:
             self._attr_translation_key = "care_log"
@@ -672,12 +673,14 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
                 "baby_name": baby_display_name(baby.name, baby.uid)
             }
         self._cache: dict[_CacheKey, _Cached] = {}
-        self._in_flight: dict[_CacheKey, asyncio.Task[tuple[_Row, ...]]] = {}
+        self._in_flight: dict[_FetchKey, asyncio.Task[tuple[_Row, ...]]] = {}
         # How many callers wait for each fetch in flight.
-        self._waiting: dict[_CacheKey, int] = {}
+        self._waiting: dict[_FetchKey, int] = {}
         self._requests = asyncio.Semaphore(CARE_LOG_MAX_IN_FLIGHT)
         # The reader's refusal count when the answers kept were fetched.
         self._kept_refusals = coordinator.refusals
+        # And its count of entries added from Home Assistant.
+        self._kept_writes = coordinator.writes
         self._removed = False
         self._cancel_expiry: CALLBACK_TYPE | None = None
 
@@ -809,10 +812,17 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             self._waiting.clear()
             self._stop_expiry()
             self._kept_refusals = self.coordinator.refusals
+        if self._kept_writes != self.coordinator.writes:
+            # An entry was added since: ask Nanit again. A fetch started
+            # before it goes on for those who wait for it, and is not shared.
+            self._cache.clear()
+            self._stop_expiry()
+            self._kept_writes = self.coordinator.writes
         cached = self._cache.get(key)
         if cached is not None and self._age(cached) < _CACHE_TTL_SECONDS:
             return cached.rows
-        task = self._in_flight.get(key)
+        fetch = (key, self._kept_writes)
+        task = self._in_flight.get(fetch)
         if task is None:
             if len(self._in_flight) >= CARE_LOG_MAX_RANGES_IN_FLIGHT:
                 raise _unavailable()
@@ -821,9 +831,9 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
                 self._async_fetch_and_keep(key, latest),
                 f"{DOMAIN} care log calendar fetch",
             )
-            self._in_flight[key] = task
-            task.add_done_callback(lambda done: self._fetch_done(key, done))
-        self._waiting[key] = self._waiting.get(key, 0) + 1
+            self._in_flight[fetch] = task
+            task.add_done_callback(lambda done: self._fetch_done(fetch, done))
+        self._waiting[fetch] = self._waiting.get(fetch, 0) + 1
         failed = False
         rows: tuple[_Row, ...] = ()
         try:
@@ -842,13 +852,13 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             # The fetch was stopped because the calendar was removed.
             failed = True
         finally:
-            self._stop_waiting(key, task)
+            self._stop_waiting(fetch, task)
         if failed:
             # Raised here, outside the handler, so nothing of the failure is chained.
             raise _unavailable()
         return rows
 
-    def _stop_waiting(self, key: _CacheKey, task: asyncio.Task[tuple[_Row, ...]]) -> None:
+    def _stop_waiting(self, key: _FetchKey, task: asyncio.Task[tuple[_Row, ...]]) -> None:
         """Count a caller out, and stop the fetch when nobody waits for it any more."""
         if self._in_flight.get(key) is not task:
             return
@@ -863,7 +873,7 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
             del self._in_flight[key]
             task.cancel()
 
-    def _fetch_done(self, key: _CacheKey, task: asyncio.Task[tuple[_Row, ...]]) -> None:
+    def _fetch_done(self, key: _FetchKey, task: asyncio.Task[tuple[_Row, ...]]) -> None:
         if self._in_flight.get(key) is task:
             del self._in_flight[key]
             self._waiting.pop(key, None)
@@ -875,13 +885,19 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
         """Fetch a range and keep it in memory, unless the calendar is gone.
 
         A fetch during which Nanit refused this baby's care logs (to this or
-        another request) fails: what it got is neither kept nor returned.
+        another request) fails: what it got is neither kept nor returned. One
+        during which an entry was added is returned, but not kept.
         """
         refusals = self.coordinator.refusals
+        writes = self.coordinator.writes
         rows = await self._async_fetch(*key, latest)
         if self.coordinator.refusals != refusals:
             raise _unavailable()
-        if not self._removed and len(rows) <= CARE_LOG_CACHE_MAX_ROWS:
+        if (
+            not self._removed
+            and self.coordinator.writes == writes
+            and len(rows) <= CARE_LOG_CACHE_MAX_ROWS
+        ):
             self._cache[key] = _Cached(rows, self.hass.loop.time())
             # Oldest first, until both the ranges and their rows fit.
             while (

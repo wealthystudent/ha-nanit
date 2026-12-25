@@ -165,5 +165,19 @@
         "default": "mdi:calendar-heart"
       }
     }
+  },
+  "services": {
+    "add_diaper_change": {
+      "service": "mdi:human-baby-changing-table"
+    },
+    "add_bottle_feed": {
+      "service": "mdi:baby-bottle-outline"
+    },
+    "add_nursing": {
+      "service": "mdi:mother-nurse"
+    },
+    "add_pumping": {
+      "service": "mdi:cup-water"
+    }
   }
 }

@@ -187,6 +187,39 @@ class TestForceRefresh:
         assert mock_rest.async_refresh_token.call_count == 2
 
 
+class TestReject:
+    async def test_the_next_caller_renews_a_rejected_token(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        token_manager.reject("initial_access")
+        mock_rest.async_refresh_token.assert_not_called()
+
+        assert await token_manager.async_get_access_token() == "new_access"
+        assert await token_manager.async_get_access_token() == "new_access"
+        mock_rest.async_refresh_token.assert_called_once()
+
+    async def test_a_token_replaced_meanwhile_is_kept(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        token_manager.reject("stale_access")
+
+        assert await token_manager.async_get_access_token() == "initial_access"
+        mock_rest.async_refresh_token.assert_not_called()
+
+    async def test_a_renewal_under_way_is_not_repeated(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        async def slow_refresh(*args: object) -> dict[str, str]:
+            token_manager.reject("initial_access")
+            return {"access_token": "new_access", "refresh_token": "new_refresh"}
+
+        mock_rest.async_refresh_token.side_effect = slow_refresh
+        await token_manager.async_force_refresh(failed_token="initial_access")
+
+        assert await token_manager.async_get_access_token() == "new_access"
+        assert mock_rest.async_refresh_token.call_count == 1
+
+
 class TestUpdateTokens:
     async def test_update_tokens_sets_new_values(self, token_manager: TokenManager) -> None:
         await token_manager.update_tokens("manual_access", "manual_refresh", 1800.0)

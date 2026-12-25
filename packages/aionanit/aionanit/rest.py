@@ -36,6 +36,10 @@ from .models import (
     CareLogFetch,
     CloudEvent,
     NetworkInfo,
+    NewBottleFeed,
+    NewCareLog,
+    NewDiaperChange,
+    NewNursing,
     SpeakerCandidate,
 )
 
@@ -501,6 +505,65 @@ def _calendar_details(body: bytes, baby_uid: str, start: int, end: int) -> CareL
     return CareLogDetailFetch(
         entries=tuple(entries), start=start, end=end, dropped=len(rows) - len(entries)
     )
+
+
+# The answer to a new entry holds that entry, well under 1 KB.
+MAX_ADDED_ENTRY_BYTES = 64 * 1024
+
+# What an entry's id looks like. Checked in the answer to a new entry, the
+# one place an id is taken from without the calendar's other rows around it.
+_ENTRY_UID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _number(value: float) -> int | float:
+    """Return a whole number as an int, so that it is sent as 120 and not 120.0."""
+    return int(value) if value == int(value) else value
+
+
+def _new_entry_fields(entry: NewCareLog) -> tuple[str, dict[str, int | float | str]]:
+    """Return an entry's kind and the fields only that kind has, as Nanit names them."""
+    if isinstance(entry, NewDiaperChange):
+        return "diaper_change", {"change_type": entry.change_type}
+    if isinstance(entry, NewBottleFeed):
+        return "bottle_feed", {"feed_amount": _number(entry.amount_ml)}
+    if isinstance(entry, NewNursing):
+        return "nursing", {
+            "left_duration": entry.left_duration_s,
+            "right_duration": entry.right_duration_s,
+        }
+    return "pumping", {
+        "left_amount": _number(entry.left_amount_ml),
+        "right_amount": _number(entry.right_amount_ml),
+        "duration": entry.duration_s,
+    }
+
+
+async def _async_added_entry(
+    resp: aiohttp.ClientResponse, baby_uid: str, log_type: str
+) -> CareLog | None:
+    """Return the entry in the answer to an accepted request, or None when it can't be used.
+
+    Never raises: the entry is accepted by now, whatever becomes of the
+    answer. Numbers and short tokens only, like the calendar: the note and
+    who logged it are dropped.
+    """
+    try:
+        body = await _async_read_at_most(resp, MAX_ADDED_ENTRY_BYTES)
+        decoded = None if body is None else json.loads(body)
+    except (TimeoutError, aiohttp.ClientError, ValueError, RecursionError):
+        return None
+    row = decoded.get("diary_log") if isinstance(decoded, dict) else None
+    if not isinstance(row, dict):
+        return None
+    saved = _parse_care_log(row, baby_uid)
+    if (
+        saved is None
+        or saved.log_type != log_type
+        or row.get("baby_uid", baby_uid) != baby_uid
+        or not _ENTRY_UID_RE.fullmatch(saved.uid)
+    ):
+        return None
+    return saved
 
 
 # An /events row is about 5 KB, nearly all of it signed media URLs. The
@@ -991,6 +1054,57 @@ class NanitRestClient:
             # no-op once the body was read to its end.
             resp.release()
         return body
+
+    async def async_add_care_log(
+        self, access_token: str, baby_uid: str, entry: NewCareLog
+    ) -> CareLog | None:
+        """Add one entry to a baby's Care Logs, with a single request.
+
+        Returns at all only when Nanit accepted the entry: the entry as Nanit
+        saved it, or None when its answer holds none that can be used.
+
+        Raises:
+            NanitAuthError: The token was rejected, nothing was saved.
+            NanitRequestRefused: Nanit refused or throttled the request (403,
+                429) or found the entry invalid (422), nothing was saved.
+            NanitConnectionError: Anything else. Nanit may have saved the
+                entry, so sending it again could add it twice.
+
+        Errors are fixed text, as in ``_async_get_json_body``. A redirect is
+        not followed.
+        """
+        log_type, fields = _new_entry_fields(entry)
+        failure: str | None = None
+        try:
+            resp = await self._session.post(
+                f"{self._base_url}/babies/{baby_uid}/diary/logs",
+                json={"type": log_type, "comment": entry.comment, "time": entry.time, **fields},
+                headers={**NANIT_API_HEADERS, "Authorization": access_token},
+                timeout=_DEFAULT_TIMEOUT,
+                allow_redirects=False,
+            )
+        except (TimeoutError, aiohttp.ClientError, ValueError) as err:
+            # ValueError: Home Assistant's session reads the address of a
+            # redirect, followed or not.
+            failure = type(err).__name__
+        if failure is not None:
+            raise NanitConnectionError(f"Care log entry failed: {failure}")
+
+        try:
+            # Not resp.ok, which a redirect passes too.
+            if 200 <= resp.status < 300:
+                return await _async_added_entry(resp, baby_uid, log_type)
+            if resp.status == 401:
+                raise NanitAuthError("Access token invalid")
+            if resp.status == 429:
+                raise NanitRateLimited(
+                    "Care log entry", _retry_after(resp.headers.get("Retry-After"))
+                )
+            if resp.status in (403, 422):
+                raise NanitRequestRefused("Care log entry", resp.status)
+            raise NanitConnectionError(f"Care log entry failed with HTTP {resp.status}")
+        finally:
+            resp.release()
 
     async def async_get_activity_events(
         self,

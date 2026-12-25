@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum, IntEnum
+from typing import Literal
 
 
 class TransportKind(Enum):
@@ -326,6 +327,55 @@ class CareLogDetailFetch:
 
     def __repr__(self) -> str:
         return f"CareLogDetailFetch(<{len(self.entries)} entries>, dropped={self.dropped})"
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class _NewEntry:
+    """What every entry to add to the Care Logs has: its time, and a note.
+
+    ``time`` is whole Unix seconds. The note is personal and goes to Nanit as
+    it is, so an entry's printed form shows only its kind.
+    """
+
+    time: int
+    comment: str = ""
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(...)"
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class NewDiaperChange(_NewEntry):
+    """A diaper change to add."""
+
+    change_type: Literal["pee", "poo", "mixed", "dry"]
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class NewBottleFeed(_NewEntry):
+    """A bottle to add."""
+
+    amount_ml: float
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class NewNursing(_NewEntry):
+    """A nursing session to add, with the length of each side in whole seconds."""
+
+    left_duration_s: int
+    right_duration_s: int
+
+
+@dataclass(frozen=True, repr=False, kw_only=True)
+class NewPumping(_NewEntry):
+    """A pumping session to add, with each side's amount and its length in whole seconds."""
+
+    left_amount_ml: float
+    right_amount_ml: float
+    duration_s: int
+
+
+type NewCareLog = NewDiaperChange | NewBottleFeed | NewNursing | NewPumping
 
 
 @dataclass(frozen=True)

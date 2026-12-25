@@ -113,6 +113,20 @@ class TokenManager:
         for callback in self._callbacks:
             callback(self._access_token, self._refresh_token)
 
+    def reject(self, token: str) -> None:
+        """Have the next caller renew ``token``, which the API just refused.
+
+        For a request that must not be sent twice, and so can't renew and
+        try again. Nothing changes when the token was replaced meanwhile.
+        """
+        if self._access_token == token:
+            self._expires_at = time.monotonic()
+
+    async def async_wait_renewed(self) -> None:
+        """Wait for a renewal under way, if any, and for its callbacks."""
+        async with self._lock:
+            pass
+
     async def _async_refresh(self) -> None:
         try:
             tokens = await self._rest.async_refresh_token(self._access_token, self._refresh_token)

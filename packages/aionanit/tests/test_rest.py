@@ -43,6 +43,11 @@ from aionanit.models import (
     CareLogEntry,
     CareLogFetch,
     CloudEvent,
+    NewBottleFeed,
+    NewCareLog,
+    NewDiaperChange,
+    NewNursing,
+    NewPumping,
     SpeakerCandidate,
 )
 from aionanit.rest import DEFAULT_BASE_URL, FEED_MAX_ROWS, NanitRestClient
@@ -55,6 +60,7 @@ BABIES_URL = f"{DEFAULT_BASE_URL}/babies"
 EVENTS_URL = f"{DEFAULT_BASE_URL}/babies/baby123/messages?limit=20"
 ACTIVITY_URL = f"{DEFAULT_BASE_URL}/babies/baby123/events?limit=25"
 CALENDAR_URL = f"{DEFAULT_BASE_URL}/babies/baby123/calendar?start=1700000000&end=1700086400"
+DIARY_URL = f"{DEFAULT_BASE_URL}/babies/baby123/diary/logs"
 CANDIDATES_URL = f"{DEFAULT_BASE_URL}/babies/baby123/candidates/speakers"
 ACCOUNT_SPEAKERS_URL = f"{DEFAULT_BASE_URL}/speakers"
 DEVICE_TOKEN_URL = f"{DEFAULT_BASE_URL}/speakers/spk001/udtokens"
@@ -1095,19 +1101,34 @@ class TestGetActivityFeed:
 
 
 def _record_responses(
-    session: FakeSession, monkeypatch: pytest.MonkeyPatch
+    session: FakeSession, monkeypatch: pytest.MonkeyPatch, method: str = "get"
 ) -> list[ClientResponse]:
     """Keep every response the session hands the client, to check it was released."""
     responses: list[ClientResponse] = []
-    real_get = session.get
+    real_request = getattr(session, method)
 
-    async def get(url: str, **kwargs: Any) -> ClientResponse:
-        resp = await real_get(url, **kwargs)
+    async def request(url: str, **kwargs: Any) -> ClientResponse:
+        resp = await real_request(url, **kwargs)
         responses.append(resp)
         return resp
 
-    monkeypatch.setattr(session, "get", get)
+    monkeypatch.setattr(session, method, request)
     return responses
+
+
+def _record_posts(
+    session: FakeSession, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, dict[str, Any]]]:
+    """Keep the address and arguments of every POST."""
+    posts: list[tuple[str, dict[str, Any]]] = []
+    real_post = session.post
+
+    async def post(url: str, **kwargs: Any) -> ClientResponse:
+        posts.append((url, kwargs))
+        return await real_post(url, **kwargs)
+
+    monkeypatch.setattr(session, "post", post)
+    return posts
 
 
 class TestGetCalendar:
@@ -2449,6 +2470,311 @@ class TestGetCalendarDetails:
 
         assert [type(log) for log in (*logs, *result.logs)] == [CareLog, CareLog]
         assert "MARKER" not in repr((logs, result))
+
+
+class TestAddCareLog:
+    """Answers are shaped like the live one to a new entry, with made-up values."""
+
+    _DIAPER = NewDiaperChange(time=1700000000, change_type="pee")
+
+    @staticmethod
+    def _saved(**changes: object) -> dict[str, object]:
+        """Return Nanit's answer to ``_DIAPER``, with some fields changed."""
+        entry: dict[str, object] = {
+            "uid": "log_1-A",
+            "baby_uid": "baby123",
+            "type": "diaper_change",
+            "time": 1700000000,
+            "change_type": "pee",
+            "comment": "",
+            "created_at": "2023-11-14T22:13:25.123Z",
+            "user": {"name": "Sam Example", "relation": "dad"},
+        }
+        return {"diary_log": {**entry, **changes}}
+
+    async def _add(self, client: NanitRestClient, entry: NewCareLog = _DIAPER) -> CareLog | None:
+        return await client.async_add_care_log("token123", "baby123", entry)
+
+    @pytest.mark.parametrize(
+        ("entry", "body"),
+        [
+            (
+                NewDiaperChange(time=1700000000, change_type="mixed"),
+                {"type": "diaper_change", "comment": "", "change_type": "mixed"},
+            ),
+            (
+                NewDiaperChange(time=1700000000, change_type="dry", comment="all good"),
+                {"type": "diaper_change", "comment": "all good", "change_type": "dry"},
+            ),
+            (
+                NewBottleFeed(time=1700000000, amount_ml=118.29),
+                {"type": "bottle_feed", "comment": "", "feed_amount": 118.29},
+            ),
+            (
+                NewNursing(time=1700000000, left_duration_s=480, right_duration_s=0),
+                {"type": "nursing", "comment": "", "left_duration": 480, "right_duration": 0},
+            ),
+            (
+                NewPumping(
+                    time=1700000000, left_amount_ml=60.5, right_amount_ml=0.0, duration_s=900
+                ),
+                {
+                    "type": "pumping",
+                    "comment": "",
+                    "left_amount": 60.5,
+                    "right_amount": 0,
+                    "duration": 900,
+                },
+            ),
+        ],
+        ids=["diaper", "note", "bottle", "nursing", "pumping"],
+    )
+    async def test_sends_one_flat_body(
+        self,
+        client: NanitRestClient,
+        session: FakeSession,
+        monkeypatch: pytest.MonkeyPatch,
+        entry: NewCareLog,
+        body: dict[str, object],
+    ) -> None:
+        sent = _record_posts(session, monkeypatch)
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, payload={})
+            await self._add(client, entry)
+
+        ((url, kwargs),) = sent
+        assert url == DIARY_URL
+        assert kwargs["json"] == {**body, "time": 1700000000}
+        assert kwargs["headers"]["Authorization"] == "token123"
+        assert kwargs["headers"]["nanit-api-version"] == "1"
+
+    async def test_a_whole_amount_is_sent_as_a_whole_number(
+        self, client: NanitRestClient, session: FakeSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """As the app sends it: 120, not 120.0."""
+        sent = _record_posts(session, monkeypatch)
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, payload={})
+            await self._add(client, NewBottleFeed(time=1700000000, amount_ml=120.0))
+
+        ((_url, kwargs),) = sent
+        assert json.dumps(kwargs["json"]["feed_amount"]) == "120"
+
+    @pytest.mark.parametrize("status", [200, 201, 202])
+    async def test_returns_the_entry_nanit_saved(
+        self, client: NanitRestClient, status: int
+    ) -> None:
+        with mock_api() as m:
+            m.post(DIARY_URL, status=status, payload=self._saved())
+            saved = await self._add(client)
+
+        assert saved == CareLog(
+            uid="log_1-A",
+            log_type="diaper_change",
+            timestamp=1700000000.0,
+            baby_uid="baby123",
+            change_type="pee",
+            logged_at=datetime(2023, 11, 14, 22, 13, 25, 123000, tzinfo=UTC).timestamp(),
+        )
+
+    async def test_an_answer_without_the_baby_is_used(self, client: NanitRestClient) -> None:
+        answer = self._saved()
+        entry = answer["diary_log"]
+        assert isinstance(entry, dict)
+        del entry["baby_uid"]
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, payload=answer)
+            saved = await self._add(client)
+
+        assert saved is not None
+        assert saved.baby_uid == "baby123"
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"baby_uid": "baby456"},
+            {"baby_uid": 7},
+            {"type": "bottle_feed"},
+            {"type": None},
+            {"uid": None},
+            {"uid": ""},
+            {"uid": "a/../b"},
+            {"uid": "x" * 65},
+            {"time": "2023-11-14"},
+        ],
+    )
+    async def test_an_entry_that_is_not_the_one_sent_is_not_returned(
+        self, client: NanitRestClient, changes: dict[str, object]
+    ) -> None:
+        """Accepted all the same: None, never an error."""
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, payload=self._saved(**changes))
+            assert await self._add(client) is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"",
+            b"<html>ok</html>",
+            b"\xff\xfe\xff",
+            b"null",
+            b"[]",
+            b"{}",
+            b'{"diary_log": null}',
+            b'{"diary_log": []}',
+            b"[" * 60_000,
+            b'{"diary_log": ' + b"1" * 6_000 + b"}",
+        ],
+        ids=[
+            "empty",
+            "html",
+            "not_text",
+            "null",
+            "list",
+            "no_entry",
+            "null_entry",
+            "entry_not_an_object",
+            "nested_too_deep",
+            "huge_number",
+        ],
+    )
+    async def test_an_unreadable_answer_is_still_a_yes(
+        self, client: NanitRestClient, body: bytes
+    ) -> None:
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, body=body)
+            assert await self._add(client) is None
+
+    async def test_an_answer_over_the_size_limit_is_still_a_yes(
+        self, client: NanitRestClient, session: FakeSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        responses = _record_responses(session, monkeypatch, "post")
+        answer = self._saved(comment="x" * rest_module.MAX_ADDED_ENTRY_BYTES)
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, payload=answer)
+            assert await self._add(client) is None
+
+        (resp,) = responses
+        assert resp.closed
+        assert resp.connection is None
+
+    @pytest.mark.parametrize("error", [TimeoutError(), ClientConnectionError("cut")])
+    async def test_an_answer_cut_short_is_still_a_yes(
+        self, client: NanitRestClient, monkeypatch: pytest.MonkeyPatch, error: Exception
+    ) -> None:
+        async def cut(resp: ClientResponse, limit: int) -> bytes | None:
+            raise error
+
+        monkeypatch.setattr(rest_module, "_async_read_at_most", cut)
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, payload=self._saved())
+            assert await self._add(client) is None
+
+    async def test_unauthorized(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.post(DIARY_URL, status=401)
+
+            with pytest.raises(NanitAuthError):
+                await self._add(client)
+
+    @pytest.mark.parametrize("status", [403, 422])
+    async def test_a_refusal_keeps_only_its_status(
+        self, client: NanitRestClient, status: int
+    ) -> None:
+        """A 422 is a refusal here: Nanit checked the entry and didn't save it."""
+        with mock_api() as m:
+            m.post(DIARY_URL, status=status, body="baby123: spit up")
+
+            with pytest.raises(NanitRequestRefused) as err:
+                await self._add(client)
+
+        assert err.value.status == status
+        assert not isinstance(err.value, NanitRateLimited)
+        assert str(err.value) == f"Care log entry failed with HTTP {status}"
+
+    async def test_throttled(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.post(DIARY_URL, status=429, headers={"Retry-After": "120"})
+
+            with pytest.raises(NanitRateLimited) as err:
+                await self._add(client)
+
+        assert err.value.retry_after == 120
+
+    @pytest.mark.parametrize("status", [400, 404, 409, 500, 502, 503])
+    async def test_any_other_answer_is_not_a_refusal(
+        self, client: NanitRestClient, status: int
+    ) -> None:
+        """Nanit may have saved the entry, so it must not read as "not saved"."""
+        with mock_api() as m:
+            m.post(DIARY_URL, status=status)
+
+            with pytest.raises(NanitConnectionError) as err:
+                await self._add(client)
+
+        assert not isinstance(err.value, NanitRequestRefused)
+        assert str(err.value) == f"Care log entry failed with HTTP {status}"
+
+    @pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+    async def test_a_redirect_is_not_followed(self, client: NanitRestClient, status: int) -> None:
+        """Following one could send the entry a second time."""
+        with mock_api() as m:
+            # Followed, this would ask the test server for an address it doesn't have.
+            m.post(DIARY_URL, status=status, headers={"Location": "/elsewhere"})
+
+            with pytest.raises(NanitConnectionError) as err:
+                await self._add(client)
+
+        assert not isinstance(err.value, NanitRequestRefused)
+        assert str(err.value) == f"Care log entry failed with HTTP {status}"
+
+    @pytest.mark.parametrize(
+        "error", [TimeoutError(), ClientConnectionError("baby123"), ValueError("baby123")]
+    )
+    async def test_no_usable_answer_is_a_connection_error(
+        self, client: NanitRestClient, error: Exception
+    ) -> None:
+        """The caller's session can raise a ValueError: Home Assistant's reads a redirect's URL."""
+        with mock_api() as m:
+            m.post(DIARY_URL, exception=error)
+
+            with pytest.raises(NanitConnectionError) as err:
+                await self._add(client)
+
+        assert not isinstance(err.value, NanitRequestRefused)
+        assert str(err.value) == f"Care log entry failed: {type(error).__name__}"
+
+    @pytest.mark.parametrize("status", [401, 403, 422, 429, 500, 302])
+    async def test_every_error_releases_the_response_and_holds_nothing_personal(
+        self,
+        client: NanitRestClient,
+        session: FakeSession,
+        monkeypatch: pytest.MonkeyPatch,
+        status: int,
+    ) -> None:
+        """The whole traceback Home Assistant could log, not just the outer text."""
+        responses = _record_responses(session, monkeypatch, "post")
+        # Names, not literals, so the traceback's own source lines don't hold them.
+        baby_uid, note = "baby123", "spit up"
+        entry = NewBottleFeed(time=1700000000, amount_ml=118.29, comment=note)
+        with mock_api() as m:
+            m.post(DIARY_URL, status=status, body=note * 1_000_000)
+
+            with pytest.raises((NanitAuthError, NanitConnectionError)) as err:
+                await client.async_add_care_log("token123", baby_uid, entry)
+
+        (resp,) = responses
+        assert resp.closed
+        assert resp.connection is None
+        assert err.value.__cause__ is None
+        assert err.value.__context__ is None
+        shown = "".join(traceback.format_exception(err.value))
+        for private in (baby_uid, note, "118.29", "1700000000"):
+            assert private not in shown
+
+    def test_a_new_entry_prints_only_its_kind(self) -> None:
+        entry = NewBottleFeed(time=1700000000, amount_ml=118.29, comment="spit up")
+        assert repr(entry) == str(entry) == "NewBottleFeed(...)"
 
 
 class TestGetDeviceToken:

@@ -146,6 +146,10 @@ CONF_SHOW_CARE_LOG_NOTES = "show_care_log_notes"
 # starts importing by itself.
 CONF_CARE_LOG_STATISTICS = "care_log_statistics_enabled"
 
+# Whether camera sleep is saved in Home Assistant, so the calendar still shows
+# it once Nanit stops marking it eligible. Off unless switched on.
+CONF_SAVE_CAMERA_SLEEP = "save_camera_sleep"
+
 # Browsers get the camera's own WebRTC stream instead of go2rtc's (off by default).
 CONF_NATIVE_WEBRTC = "native_webrtc"
 
@@ -174,6 +178,14 @@ def is_care_log_statistics_enabled(entry: ConfigEntry) -> bool:
     Off unless switched on in the options, and only by a stored True.
     """
     return entry.options.get(CONF_CARE_LOG_STATISTICS, False) is True
+
+
+def is_save_camera_sleep(entry: ConfigEntry) -> bool:
+    """Return whether camera sleep is saved in Home Assistant.
+
+    Off unless switched on in the options.
+    """
+    return entry.options.get(CONF_SAVE_CAMERA_SLEEP, False) is True
 
 
 def is_native_webrtc(entry: ConfigEntry) -> bool:

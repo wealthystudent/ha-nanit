@@ -119,10 +119,12 @@
         "description": "Applies to every baby on this account. Saving reloads the integration.",
         "data": {
           "care_log_statistics_enabled": "Save diaper, feeding and pumping totals for long-term charts",
+          "save_camera_sleep": "Keep camera sleep in Home Assistant",
           "show_care_log_notes": "Show notes and who logged each entry"
         },
         "data_description": {
           "care_log_statistics_enabled": "Keeps hourly totals as long-term statistics, which you can chart with the Statistics graph card. Anyone who can read statistics can see them. Turning this off stops saving new totals and keeps the ones already saved.",
+          "save_camera_sleep": "Saves when each sleep the camera detects started and ended, so the calendar still shows it after Nanit stops sharing it. It is stored on this Home Assistant and in its backups. Turning this off stops saving and hides what was saved. Removing the integration deletes it.",
           "show_care_log_notes": "Adds each entry's note and who logged it to the calendar. Anyone who can read the calendar can see them, including automations and voice assistants. They aren't stored, so turning this on or off applies to every entry, old ones included."
         }
       },

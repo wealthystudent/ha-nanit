@@ -59,6 +59,7 @@ from aionanit.models import (
 from .aionanit_sl.models import SoundLightEvent, SoundLightEventKind, SoundLightFullState
 from .aionanit_sl.sound_light import NanitSoundLight
 from .baby_code import baby_code
+from .care_log_saved_sleep import SavedSleepFile
 from .care_log_sleep import (
     NO_SLEEP,
     SleepRead,
@@ -858,6 +859,10 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
     read the device list again if its last read is more than
     ACTIVITY_PLAN_RECHECK seconds old, unless this baby's requests are held.
     So a renewed plan can be noticed when nothing else reads the list.
+
+    With ``saved_sleep_file`` each successful poll also updates the camera
+    sleep saved in Home Assistant (``care_log_saved_sleep``). The sensors
+    don't use it.
     """
 
     config_entry: NanitConfigEntry
@@ -868,6 +873,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         entry: NanitConfigEntry,
         hub: NanitHub,
         baby: Baby,
+        saved_sleep_file: SavedSleepFile | None = None,
     ) -> None:
         """Initialize the care log coordinator."""
         super().__init__(
@@ -881,6 +887,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         )
         self._hub = hub
         self.baby = baby
+        self._saved_sleep_file = saved_sleep_file
         # When the last successful fetch started.
         self._last_fetch: datetime | None = None
         # Whether that fetch was made while the baby's plan had no sleep
@@ -904,6 +911,13 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         self._refused_last: float | None = None
         # Whether the reader's own poll is under way.
         self._polling = False
+
+    @property
+    def saved_sleep(self) -> tuple[SleepRecord, ...]:
+        """Return the baby's camera sleep saved in Home Assistant, none when that is off."""
+        if self._saved_sleep_file is None:
+            return ()
+        return self._saved_sleep_file.sleeps(self.baby.uid)
 
     @property
     def requests_held(self) -> bool:
@@ -1086,7 +1100,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             end=fetch.end,
             dropped=fetch.dropped,
         )
-        return build_care_log_data(
+        data = build_care_log_data(
             fetch.logs,
             window_start=start,
             day_start=day_start,
@@ -1095,6 +1109,16 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             now=now,
             carry_camera=carry_camera,
         )
+        if self._saved_sleep_file is not None:
+            self._saved_sleep_file.async_poll(
+                uid,
+                logs=fetch.logs,
+                records=data.sleep_records,
+                request_start=fetch.start,
+                now=now.timestamp(),
+                dropped=fetch.dropped,
+            )
+        return data
 
 
 _SL_STORE_VERSION = 1

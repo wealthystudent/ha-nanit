@@ -33,7 +33,7 @@ Open http://localhost:8123, then:
 3. Enter your Nanit **email** and **password**, then the code Nanit sends you
 
 **Verify:**
-- [ ] **Settings → Devices & Services → Nanit → Configure → Care logs** shows **Save diaper, feeding and pumping totals for long-term charts** and **Show notes and who logged each entry**, both unticked
+- [ ] **Settings → Devices & Services → Nanit → Configure → Care logs** shows **Save diaper, feeding and pumping totals for long-term charts**, **Keep camera sleep in Home Assistant** and **Show notes and who logged each entry**, all unticked
 
 Then tick **Save diaper, feeding and pumping totals for long-term charts** and submit. The integration reloads.
 
@@ -68,6 +68,12 @@ Open **Calendar** and tick the baby's **Care log** calendar.
 - [ ] With **Show notes and who logged each entry** ticked in the options, the bottle also shows its note and "Logged by" the person's name and relation
 - [ ] Last night's sleep, if Nanit marks it eligible, shows as "Sleep" with its length, such as "Sleep, 10 h 45 min", from when the camera saw the baby fall asleep to when it woke, described as "Detected by the camera" (or "Started by the camera, ended by hand" if someone ended it in the app)
 - [ ] For an eligible night the camera ended that crosses midnight: yesterday's day view, today's day view and the week view each show it once, with the same start and end
+
+Then tick **Keep camera sleep in Home Assistant** in the options and submit.
+
+- [ ] The calendar shows the same camera sleeps as before, each once
+- [ ] Days later, once Nanit no longer marks those sleeps eligible (on the smallest Insights plan after about 2 days), the calendar still shows them, each once, next to the newer ones
+- [ ] With the choice unticked they are gone from the calendar, and ticked again they are back
 
 ---
 

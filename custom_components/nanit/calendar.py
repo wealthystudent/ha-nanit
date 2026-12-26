@@ -1,7 +1,7 @@
 """Care log calendar for Nanit: every care entry of a baby, read on demand.
 
-One read-only calendar per config entry and baby. Nothing is stored: each
-range is fetched from Nanit when the calendar is asked for it, and the
+One read-only calendar per config entry and baby. The calendar stores
+nothing: each range is fetched from Nanit when it is asked for, and the
 answer is kept in memory for a few minutes. The calendar never reports a
 current event, so nothing from an entry reaches its state or Home
 Assistant's history. Nanit's answer always holds each entry's note and who
@@ -11,8 +11,9 @@ who logged each entry" option is on.
 Sleep is shown too, as care_log_sleep allows: a nap logged by hand as it
 was logged, and a camera session marked eligible only as some request
 returned it whole. Camera sleep shows only while Nanit marks it eligible,
-which needs an Insights plan. Each kind has its own list, so sleep never
-takes part in choosing one copy of a care entry.
+which needs an Insights plan, except what the reader saved while Nanit did
+(see _saved_sessions). Each kind has its own list, so sleep never takes part
+in choosing one copy of a care entry.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import asyncio
 import dataclasses
 import logging
 import math
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -51,6 +53,7 @@ from .care_log_sleep import (
     SleepSource,
     camera_record,
     canonical_naps,
+    merged_intervals,
     nap_record,
 )
 from .const import DOMAIN, is_show_care_log_notes
@@ -642,6 +645,33 @@ def _each_session_once(rows: Iterable[_Row]) -> list[_Row]:
     return list(once.values())
 
 
+def _saved_sessions(
+    saved: Iterable[SleepRecord], rows: Iterable[_Row], range_start: datetime, range_end: datetime
+) -> list[_Row]:
+    """Return the camera sessions saved in Home Assistant that a range shows beside its rows.
+
+    Those in the range that no session among ``rows``, all a fetch returned
+    to show, overlaps: Nanit's own copy goes first. Touching is not
+    overlapping. A saved session has no note.
+    """
+    # In order and apart from each other, so each saved one needs one look.
+    shown = merged_intervals(
+        row.sleep for row in rows if row.sleep is not None and row.sleep.from_camera
+    )
+    ends = [interval.end for interval in shown]
+    low, high = range_start.timestamp(), range_end.timestamp()
+    found: list[_Row] = []
+    for sleep in saved:
+        if sleep.start >= high or sleep.end <= low:
+            continue
+        after = bisect_right(ends, sleep.start)
+        if after < len(shown) and shown[after].start < sleep.end:
+            continue
+        log = CareLog(uid="", log_type=sleep.source, timestamp=sleep.start, baby_uid="")
+        found.append(_Row(log, None, sleep))
+    return found
+
+
 class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarEntity):
     """A read-only calendar of one baby's care log, fetched on demand."""
 
@@ -743,6 +773,7 @@ class NanitCareLogCalendar(CoordinatorEntity[NanitCareLogCoordinator], CalendarE
         rows = await self._async_rows(
             (fetch_start, max(fetch_start, fetch_end), show_notes), latest
         )
+        rows = (*rows, *_saved_sessions(self.coordinator.saved_sleep, rows, start_date, end_date))
         texts = await _async_texts(hass)
 
         formatter = _Formatter(hass, texts)

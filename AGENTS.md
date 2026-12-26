@@ -116,7 +116,7 @@ Full details in [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/VERIFYING.md](docs/
 2. Do the live test it lists for the areas the change touches. Agents can't run Docker or reach hardware in most sandboxes: then write `not tested live` and why, so a maintainer tests it. Never describe a test you didn't run, and never edit the receipt.
 3. Open the PR with every section of `.github/pull_request_template.md` filled in:
    - `## Changelog`: user-facing text that becomes the release notes, or `none`.
-   - `## How I tested this`: `Live test:` with what you ran and saw, then the `just verify` receipt, unchanged.
+   - `## How I tested this`: `### Live test` with what you ran and saw, then the `just verify` receipt, unchanged.
    - `## AI use`: the tool, and `assisted` or `generated and reviewed`.
 4. After each push, run `just verify` again and replace the receipt, so it names the PR's head commit. `just verify branch` checks the PR description in seconds.
 5. Release labels (`release:patch|minor|major`) set the size of the next weekly beta. Pick the one that matches the change; leave unlabelled if nothing user-facing changed.
@@ -125,7 +125,7 @@ Full details in [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/VERIFYING.md](docs/
 
 Full details: [docs/RELEASING.md](docs/RELEASING.md).
 
-- **Betas go out about once a week**: merging publishes nothing. An agent reviews what's new, asks the owner, and on a yes starts `auto-beta.yaml` for the reviewed commit ([steps](docs/RELEASING.md#the-weekly-beta-step-by-step)).
+- **Betas go out about once a week**: merging publishes nothing. An agent reviews what's new and starts `auto-beta.yaml` for the reviewed commit. It publishes once either maintainer approves it on GitHub ([steps](docs/RELEASING.md#the-weekly-beta-step-by-step)).
 - **Stable is owner only**: `just release` → Release stable promotes a beta's commit with a signed `vX.Y.Z` tag. A tag ruleset and the `release-stable` environment enforce this.
 - **Versions come from the tag.** `manifest.json` and `packages/aionanit/pyproject.toml` hold a `0.0.0` placeholder on `main`; `release.yaml` injects the real version at build time, and the integration pins `aionanit==<version>`. Never bump version files by hand.
 - **Release notes** are assembled from each merged PR's `## Changelog` section. There is no changelog file to edit.
@@ -176,14 +176,14 @@ Full checklist: [`docs/SECURITY_AUDIT_CHECKLIST.md`](docs/SECURITY_AUDIT_CHECKLI
 - Commit directly to `main` — always use a PR.
 - Disable or reconfigure the host's commit signing, or bypass pre-commit hooks with `--no-verify`. (PR commits need to be signed for the PR to merge. See [Signed commits](CONTRIBUTING.md#signed-commits).)
 - Merge with `--admin`, or force-push to a branch you did not create. On your own branch, only `--force-with-lease`.
-- **Release anything**: never run `just release`, create or edit tags and GitHub releases, or dispatch workflows. One exception: starting `auto-beta.yaml` for a beta the owner just said yes to in the chat, as [docs/RELEASING.md](docs/RELEASING.md#the-weekly-beta-step-by-step) describes.
+- **Release anything**: never run `just release`, create or edit tags and GitHub releases, or dispatch workflows. One exception: starting `auto-beta.yaml` for a commit you just did the security review of, as [docs/RELEASING.md](docs/RELEASING.md#the-weekly-beta-step-by-step) describes. Never approve a release at a GitHub environment, beta or stable.
 - **Edit `AGENTS.md`** without explicit manual review and approval from the repository owner. All changes to this file must be presented as a diff for human review before being applied.
 - **Add AI co-author attribution** — never include any AI agent as a co-author or in commit trailers.
 
 ### Enforcement
 
 - **Every tool**: the git hooks from `just setup` reject unsigned pushes and AI co-author trailers, and `PR Metadata` in CI checks the title, the description and every commit's signature.
-- **Claude Code**: `.claude/settings.json` is checked in and applies to anyone running Claude Code in this repo. `CLAUDE.md` imports this file. The settings turn off Claude's commit and PR credit, deny the common forms of the actions above (releases, tag creation, workflow dispatch and reruns, `--admin` merges, `--no-verify`) and ask before merges and `AGENTS.md` edits. `.claude/hooks/guard-git.py` blocks a bare `--force` push, pushes to `main` and changes to signing, and allows `--force-with-lease`. They match command text, so they are accident guards, not a security boundary: an unusual spelling slips past, and the rules above still apply as written. A hook formats edited Python files with the locked ruff. Personal overrides go in `.claude/settings.local.json` (gitignored).
+- **Claude Code**: `.claude/settings.json` is checked in and applies to anyone running Claude Code in this repo. `CLAUDE.md` imports this file. The settings turn off Claude's commit and PR credit, deny the common forms of the actions above (releases, tag creation, starting `release.yaml`, reruns, `--admin` merges, `--no-verify`) and ask before merges, `AGENTS.md` edits and starting any other workflow. `.claude/hooks/guard-git.py` blocks a bare `--force` push, pushes to `main` and changes to signing, and allows `--force-with-lease`. They match command text, so they are accident guards, not a security boundary: an unusual spelling slips past, and the rules above still apply as written. A hook formats edited Python files with the locked ruff. Personal overrides go in `.claude/settings.local.json` (gitignored).
 - **Other agents**: follow the rules as written.
 
 ---

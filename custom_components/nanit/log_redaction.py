@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from urllib.parse import unquote
 
 from homeassistant.core import HomeAssistant, callback
 
@@ -54,10 +55,33 @@ _LOCAL_FLV_SECRET = re.compile(
 _LOCAL_PUSH_KEY = re.compile(
     r"(rtmps?://(?!media-secured\.nanit\.com)[^/\s]+/nanit/)[A-Za-z0-9_\-]+", re.IGNORECASE
 )
+# A URL's query, also when the URL is percent-encoded (%3F, %253F, ...). Only
+# whitespace ends it, since a path or query may hold a quote. A match starts only
+# at a word's start, so a long URL is scanned once.
+_URL_QUERY = re.compile(r"(?<!\S)(\S*?(?:\?|%(?:25)*3[fF]))\S+")
+_AUDIO_PATH = "/api/nanit/audio/"
 _REDACTED = "***"
 _FORMATTER = logging.Formatter()
 
 _DATA_KEY = f"{DOMAIN}_stream_token_filter"
+
+
+def _mask_audio_query(match: re.Match[str]) -> str:
+    # The whole word: an audio URL can sit, encoded, inside another URL's query.
+    word = decoded = match.group(0)
+    for _ in range(4):
+        decoded = unquote(decoded)
+    if _AUDIO_PATH not in decoded:
+        return word
+    # Keep the quotes or brackets that the log line put after the URL.
+    return f"{match.group(1)}{_REDACTED}{word[len(word.rstrip('"' + "',})")) :]}"
+
+
+def redact_audio_url(text: str) -> str:
+    """Mask the query of any Nanit audio URL in ``text``: a signature or access token."""
+    if "?" not in text and "%" not in text:
+        return text
+    return _URL_QUERY.sub(_mask_audio_query, text)
 
 
 def redact_stream_token(text: str) -> str:
@@ -89,9 +113,36 @@ class StreamTokenFilter(logging.Filter):
         return True
 
 
+class AudioUrlFilter(logging.Filter):
+    """Rewrite log records so an audio URL never carries its signature or token."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """Mask the message, and the request fields of aiohttp's access log."""
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001
+            # A malformed record is the logging call's problem, not ours to break.
+            return True
+        redacted = redact_audio_url(message)
+        if redacted != message:
+            record.msg = redacted
+            record.args = None
+        line = getattr(record, "first_request_line", None)
+        if isinstance(line, str):
+            record.first_request_line = redact_audio_url(line)
+        headers = getattr(record, "request_header", None)
+        if isinstance(headers, dict):
+            record.request_header = {
+                name: redact_audio_url(value) if isinstance(value, str) else value
+                for name, value in headers.items()
+            }
+        return True
+
+
 # One shared instance: loggers are process-wide and addFilter() ignores a filter
 # that is already attached, so installing twice can never stack copies.
 _FILTER = StreamTokenFilter()
+_AUDIO_FILTER = AudioUrlFilter()
 
 
 @callback
@@ -112,6 +163,20 @@ def async_remove_stream_token_filter(hass: HomeAssistant, entry_id: str) -> None
     hass.data.pop(_DATA_KEY, None)
     for name in STREAM_LOGGERS:
         logging.getLogger(name).removeFilter(_FILTER)
+
+
+@callback
+def async_mask_audio_urls() -> None:
+    """Mask audio URLs in everything Home Assistant logs (#178).
+
+    On the root logger's handlers, so it covers any logger: a refused request, a
+    player's debug log, or an automation whose speaker failed, which logs under a
+    name of its own. Not tied to an entry: the audio view stays until Home
+    Assistant stops, and a player may retry its URL while the entry reloads.
+    A URL that shows up only inside a traceback is not masked.
+    """
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(_AUDIO_FILTER)
 
 
 def camera_stream_logger(entity_id: str) -> str:

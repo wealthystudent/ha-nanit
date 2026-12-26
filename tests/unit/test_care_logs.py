@@ -38,6 +38,7 @@ from custom_components.nanit import sensor as sensor_module
 from custom_components.nanit.baby_code import baby_code
 from custom_components.nanit.care_log_sleep import NO_SLEEP
 from custom_components.nanit.const import (
+    ACTIVITY_PLAN_RECHECK,
     CARE_LOG_POLL_INTERVAL,
     CARE_LOG_SEED_DAYS,
     CONF_READ_ONLY,
@@ -557,12 +558,16 @@ def _no_retry_wait() -> Iterator[None]:
 
 
 def _coordinator(
-    hass: HomeAssistant, fetch: AsyncMock, *, dropped: int = 0
+    hass: HomeAssistant, fetch: AsyncMock, *, dropped: int = 0, plan_days: int | None = None
 ) -> NanitCareLogCoordinator:
     """Return a coordinator whose calendar fetch answers with what ``fetch`` returns.
 
     ``fetch`` is awaited with the baby's uid and the two bounds and returns
     the entries; this wraps them as the library's whole fetch result.
+    ``plan_days`` is the plan limit its hub holds: None, as when no device
+    list has given one. Asked to read the device list again if its last
+    read is old, this hub answers with the limit it holds, as the real one
+    does when the list was read a moment ago.
     """
     entry = MockConfigEntry(
         domain=DOMAIN, data=mock_entry_data_v2(), version=2, unique_id=MOCK_EMAIL
@@ -575,6 +580,13 @@ def _coordinator(
 
     hub = MagicMock()
     hub.client.async_get_calendar_result = AsyncMock(side_effect=fetch_result)
+    hub.sleep_window_days = MagicMock(return_value=plan_days)
+
+    async def plan_read(baby_uid: str, _max_age: float) -> int | None:
+        looked: int | None = hub.sleep_window_days(baby_uid)
+        return looked
+
+    hub.async_sleep_window_days = AsyncMock(side_effect=plan_read)
     return NanitCareLogCoordinator(
         hass, entry, hub, Baby(uid="baby_1", name="Nursery", camera_uid="cam_1")
     )
@@ -615,6 +627,29 @@ def _requested_start(fetch: AsyncMock) -> int:
     assert fetch.await_args is not None
     start: int = fetch.await_args.args[1]
     return start
+
+
+def _a_day_back() -> int:
+    """Where a poll's usual range starts, at the tests' times of day: 24 hours back."""
+    return int((dt_util.utcnow() - timedelta(hours=24)).timestamp())
+
+
+def _seven_days_back() -> int:
+    """Where a 7-day read starts."""
+    return int((dt_util.utcnow() - timedelta(days=CARE_LOG_SEED_DAYS)).timestamp())
+
+
+def _camera_night() -> CareLog:
+    """A camera session from 7 PM on November 18 to 6 AM on November 19, 2026, marked eligible."""
+    local = dt_util.get_default_time_zone()
+    return CareLog(
+        uid="c1",
+        log_type="auto_sleep",
+        timestamp=datetime(2026, 11, 18, 19, 0, tzinfo=local).timestamp(),
+        end_timestamp=datetime(2026, 11, 19, 6, 0, tzinfo=local).timestamp(),
+        baby_uid=MOCK_BABY_1.uid,
+        status="eligible",
+    )
 
 
 async def test_poll_after_an_outage_looks_back_seed_days_again(
@@ -890,6 +925,441 @@ async def test_a_night_logged_by_hand_still_counts_since_midnight_in_the_evening
 
     assert _requested_start(fetch) > night.timestamp
     assert _sleep_readings(coordinator) == morning
+
+
+async def test_the_reader_goes_by_the_plan_the_device_list_last_showed(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, freezer: FrozenDateTimeFactory
+) -> None:
+    """On a real hub: what the device list last said of the plan decides what is carried.
+
+    A camera session that ended before the reader's range is carried while
+    the plan has sleep tracking. Once the device list shows none, it is not,
+    and the three "last" values come from the nap logged by hand before it,
+    which is kept through the lapse. When the list shows sleep tracking
+    again the next poll looks back 7 days, as the first did, even with that
+    nap kept, so the session counts again once Nanit marks it eligible.
+    While the list last showed sleep tracking, others read it: the reader
+    doesn't ask for it then, even when the hub has no read to go on.
+    """
+    local = dt_util.get_default_time_zone()
+    nap = CareLog(
+        uid="n1",
+        log_type="sleep",
+        timestamp=datetime(2026, 11, 18, 13, 0, tzinfo=local).timestamp(),
+        end_timestamp=datetime(2026, 11, 18, 14, 30, tzinfo=local).timestamp(),
+        baby_uid=MOCK_BABY_1.uid,
+    )
+    night = _camera_night()
+    held = [night]
+
+    async def calendar(_baby_uid: str, start: int, end: int) -> CareLogFetch:
+        logs = tuple(log for log in (nap, *held) if start <= log.timestamp <= end)
+        return CareLogFetch(logs=logs, start=start, end=end, dropped=0)
+
+    calendar_reads = AsyncMock(side_effect=calendar)
+    mock_nanit_client.async_get_calendar_result = calendar_reads
+    device_list_reads = mock_nanit_client.async_get_babies_result
+    entry = _hub_entry(hass)
+    hub = NanitHub(hass, MagicMock(), entry)
+    reader = NanitCareLogCoordinator(hass, entry, hub, MOCK_BABY_1)
+
+    async def device_list_shows(days: int) -> None:
+        mock_nanit_client.async_get_babies.return_value = [
+            dataclasses.replace(MOCK_BABY_1, sleep_window_days=days)
+        ]
+        await hub.async_get_babies_tolerant()
+
+    async def poll_at(hour: int, minute: int) -> dict[str, Any]:
+        freezer.move_to(datetime(2026, 11, 20, hour, minute, tzinfo=local))
+        await reader.async_refresh()
+        assert reader.last_update_success
+        return _sleep_readings(reader)
+
+    # The plan shows two days of sleep, and the first poll reads the nap and
+    # the session after it.
+    freezer.move_to(datetime(2026, 11, 19, 7, 0, tzinfo=local))
+    await device_list_shows(2)
+    await reader.async_refresh()
+    remembered = {**_sleep_readings(reader), "sleep_today": 0.0}
+    assert remembered["last_sleep_end"] == datetime(2026, 11, 19, 6, 0, tzinfo=local)
+
+    # The next morning the reader's range begins after the session ended,
+    # so Nanit isn't asked about it: it is carried.
+    assert await poll_at(6, 30) == remembered
+    assert _requested_start(calendar_reads) == _a_day_back()
+
+    # The plan ends: Nanit marks no session eligible, and a device-list read
+    # someone else makes shows no sleep tracking. The session goes, and the
+    # nap, which is kept, is the last sleep.
+    held[0] = dataclasses.replace(night, status="not_eligible")
+    await device_list_shows(0)
+    assert await poll_at(6, 35) == {
+        "last_sleep_start": datetime(2026, 11, 18, 13, 0, tzinfo=local),
+        "last_sleep_end": datetime(2026, 11, 18, 14, 30, tzinfo=local),
+        "last_sleep_length": 90.0,
+        "sleep_today": 0.0,
+        "sleep_sessions_today": 0,
+    }
+    assert [record.uid for record in reader.data.sleep_records] == ["n1"]
+    assert _requested_start(calendar_reads) == _a_day_back()
+
+    # The plan comes back, and Nanit marks the session eligible again. The
+    # next poll looks back 7 days, though the nap was kept, and finds it.
+    # From here the hub is left with no read to go on, so a reader that
+    # asked it for a fresh one while the list shows sleep tracking would
+    # get it.
+    held[0] = night
+    await device_list_shows(2)
+    hub._babies_fetched_at = None
+    assert await poll_at(6, 40) == remembered
+    assert _requested_start(calendar_reads) == _seven_days_back()
+
+    # Then the usual range again, with the session carried as before.
+    assert await poll_at(6, 45) == remembered
+    assert _requested_start(calendar_reads) == _a_day_back()
+
+    # Three reads of the device list, all made above: none by the reader.
+    assert device_list_reads.await_count == 3
+    assert calendar_reads.await_count == 5
+    await hub.async_close()
+
+
+async def _reader_started_in_a_lapse(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, held: list[CareLog]
+) -> tuple[NanitHub, NanitCareLogCoordinator]:
+    """A real hub whose one device-list read showed no sleep tracking, and its reader.
+
+    As after a start during a lapse with nothing else reading the list. The
+    calendar answers with what ``held`` holds inside the requested range.
+    """
+
+    async def calendar(_baby_uid: str, start: int, end: int) -> CareLogFetch:
+        logs = tuple(log for log in held if start <= log.timestamp <= end)
+        return CareLogFetch(logs=logs, start=start, end=end, dropped=0)
+
+    mock_nanit_client.async_get_calendar_result = AsyncMock(side_effect=calendar)
+    mock_nanit_client.async_get_babies.return_value = [
+        dataclasses.replace(MOCK_BABY_1, sleep_window_days=0)
+    ]
+    entry = _hub_entry(hass)
+    hub = NanitHub(hass, MagicMock(), entry)
+    await hub.async_get_babies_tolerant()
+    return hub, NanitCareLogCoordinator(hass, entry, hub, MOCK_BABY_1)
+
+
+_NO_SLEEP_READINGS = {
+    "last_sleep_start": None,
+    "last_sleep_end": None,
+    "last_sleep_length": None,
+    "sleep_today": 0.0,
+    "sleep_sessions_today": 0,
+}
+
+
+async def test_the_reader_notices_a_renewed_plan_when_nothing_else_reads_the_device_list(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, freezer: FrozenDateTimeFactory
+) -> None:
+    """While the device list last showed no sleep tracking, the reader has it read again hourly.
+
+    The list showed none at the start, and nothing else reads it. Once the
+    hub's read is more than an hour old the reader's poll has it read again,
+    and that same poll looks back 7 days. While the read is newer, and once
+    the list shows sleep tracking, the reader sends no device-list request.
+    """
+    local = dt_util.get_default_time_zone()
+    night = _camera_night()
+    # During the lapse Nanit marks no session eligible.
+    held = [dataclasses.replace(night, status="not_eligible")]
+    freezer.move_to(datetime(2026, 11, 20, 6, 30, tzinfo=local))
+    hub, reader = await _reader_started_in_a_lapse(hass, mock_nanit_client, held)
+    calendar_reads = mock_nanit_client.async_get_calendar_result
+    device_list_reads = mock_nanit_client.async_get_babies_result
+
+    async def poll_at(
+        hour: int, minute: int, *, list_read_ago: float | None = None
+    ) -> dict[str, Any]:
+        """Poll at that time, with the hub's device-list read that many seconds old."""
+        freezer.move_to(datetime(2026, 11, 20, hour, minute, tzinfo=local))
+        if list_read_ago is not None:
+            hub._babies_fetched_at = hass.loop.time() - list_read_ago
+        await reader.async_refresh()
+        assert reader.last_update_success
+        return _sleep_readings(reader)
+
+    assert await poll_at(6, 30) == _NO_SLEEP_READINGS
+
+    # The plan is renewed: Nanit's list shows two days of sleep, and the
+    # session is eligible again. The hub's read is just under an hour old,
+    # so the reader's poll sends no device-list request and learns nothing.
+    mock_nanit_client.async_get_babies.return_value = [
+        dataclasses.replace(MOCK_BABY_1, sleep_window_days=2)
+    ]
+    held[0] = night
+    just_under = ACTIVITY_PLAN_RECHECK - 60
+    assert await poll_at(6, 35, list_read_ago=just_under) == _NO_SLEEP_READINGS
+    assert device_list_reads.await_count == 1
+    assert _requested_start(calendar_reads) == _a_day_back()
+
+    # Once it is over an hour old, the next poll has the list read once, and
+    # looks back 7 days in that same poll.
+    just_over = ACTIVITY_PLAN_RECHECK + 1
+    readings = await poll_at(6, 40, list_read_ago=just_over)
+    assert device_list_reads.await_count == 2
+    assert _requested_start(calendar_reads) == _seven_days_back()
+    assert readings["last_sleep_end"] == datetime(2026, 11, 19, 6, 0, tzinfo=local)
+
+    # Then the usual range, the session carried, and no device-list request
+    # from the reader, even with the hub's read old again.
+    assert await poll_at(6, 45, list_read_ago=just_over) == readings
+    assert _requested_start(calendar_reads) == _a_day_back()
+    assert device_list_reads.await_count == 2
+    assert calendar_reads.await_count == 4
+    await hub.async_close()
+
+
+async def test_a_sign_in_rejected_while_the_plan_is_read_is_raised_as_auth_failed(
+    hass: HomeAssistant, mock_nanit_client: MagicMock
+) -> None:
+    """The reader's device-list read is rejected: the poll raises ConfigEntryAuthFailed.
+
+    That is Home Assistant's cue to ask for a new sign-in. The calendar is
+    not asked.
+    """
+    hub, reader = await _reader_started_in_a_lapse(hass, mock_nanit_client, [])
+    calendar_reads = mock_nanit_client.async_get_calendar_result
+    device_list_reads = mock_nanit_client.async_get_babies_result
+    hub._babies_fetched_at = hass.loop.time() - (ACTIVITY_PLAN_RECHECK + 1)
+    mock_nanit_client.async_get_babies.side_effect = NanitAuthError("Access token invalid")
+
+    with pytest.raises(ConfigEntryAuthFailed):
+        await reader._async_update_data()
+
+    assert device_list_reads.await_count == 2
+    assert calendar_reads.await_count == 0
+    await hub.async_close()
+
+
+async def test_a_device_list_that_cannot_be_read_leaves_the_poll_as_in_a_lapse(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, freezer: FrozenDateTimeFactory
+) -> None:
+    """The reader's device-list read fails: one try, the poll goes on, the next doesn't retry."""
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    hub, reader = await _reader_started_in_a_lapse(hass, mock_nanit_client, [])
+    calendar_reads = mock_nanit_client.async_get_calendar_result
+    device_list_reads = mock_nanit_client.async_get_babies_result
+    await reader.async_refresh()
+    assert reader.last_update_success
+
+    freezer.tick(timedelta(seconds=CARE_LOG_POLL_INTERVAL))
+    hub._babies_fetched_at = hass.loop.time() - (ACTIVITY_PLAN_RECHECK + 1)
+    mock_nanit_client.async_get_babies.side_effect = NanitConnectionError("babies: HTTP 503")
+    await reader.async_refresh()
+
+    # One device-list request, not retried, and the poll succeeded with the
+    # usual range: the plan is still taken to have no sleep tracking.
+    assert device_list_reads.await_count == 2
+    assert reader.last_update_success
+    assert _requested_start(calendar_reads) == _a_day_back()
+
+    # The failed read counts as a read: the next poll doesn't try again.
+    freezer.tick(timedelta(seconds=CARE_LOG_POLL_INTERVAL))
+    await reader.async_refresh()
+    assert reader.last_update_success
+    assert device_list_reads.await_count == 2
+    assert calendar_reads.await_count == 3
+    await hub.async_close()
+
+
+async def test_the_device_list_is_not_read_while_care_log_requests_are_held(
+    hass: HomeAssistant, mock_nanit_client: MagicMock, freezer: FrozenDateTimeFactory
+) -> None:
+    """After a refusal the calendar isn't asked, so the device list isn't either."""
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    hub, reader = await _reader_started_in_a_lapse(hass, mock_nanit_client, [])
+    calendar_reads = mock_nanit_client.async_get_calendar_result
+    device_list_reads = mock_nanit_client.async_get_babies_result
+    calendar_reads.side_effect = NanitRequestRefused("Calendar fetch", 403)
+    await reader.async_refresh()
+    assert reader.requests_held
+    assert calendar_reads.await_count == 1
+
+    # The hub has no read to go on: a reader that asked it would get a
+    # device-list request sent.
+    hub._babies_fetched_at = None
+    freezer.tick(timedelta(seconds=CARE_LOG_POLL_INTERVAL))
+    await reader.async_refresh()
+
+    assert reader.last_update_success is False
+    assert device_list_reads.await_count == 1
+    assert calendar_reads.await_count == 1
+    await hub.async_close()
+
+
+async def test_a_refusal_that_arrives_while_the_plan_is_read_fails_that_poll(
+    hass: HomeAssistant,
+) -> None:
+    """Another Care Log request is refused during the plan read: the poll asks nothing more.
+
+    The poll's own calendar request is answered from the hold, so the poll
+    reports the refusal and waits as after one of its own.
+    """
+    fetch = AsyncMock(return_value=[])
+    coordinator = _coordinator(hass, fetch, plan_days=0)
+
+    async def refused() -> None:
+        raise NanitRequestRefused("Calendar fetch", 403)
+
+    async def plan_read(_baby_uid: str, _max_age: float) -> int:
+        # What a calendar piece asked for meanwhile would do.
+        with pytest.raises(NanitRequestRefused):
+            await coordinator.async_request(refused)
+        return 0
+
+    plan_reads = AsyncMock(side_effect=plan_read)
+    coordinator._hub.async_sleep_window_days = plan_reads
+
+    await coordinator.async_refresh()
+
+    assert plan_reads.await_count == 1
+    assert coordinator.last_update_success is False
+    assert isinstance(coordinator.last_exception, UpdateFailed)
+    assert coordinator.last_exception.translation_placeholders == {
+        "error": "Calendar fetch failed with HTTP 403"
+    }
+    assert fetch.await_count == 0
+    assert coordinator.update_interval is not None
+    assert timedelta(minutes=59) < coordinator.update_interval <= timedelta(hours=1)
+
+
+async def test_the_plan_is_read_before_the_calendar_request_and_not_after_it(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A plan that changes while the calendar request is under way counts from the next poll.
+
+    The poll goes by what the plan showed before its request: it carries no
+    camera sleep, and the next poll makes the 7-day look-back.
+    """
+    local = dt_util.get_default_time_zone()
+    session = _camera_night()
+    days = 2
+    # From the start of a poll's calendar request until the poll returns, no
+    # look at the plan may follow.
+    closed = False
+    late_looks = 0
+
+    async def fetch(_baby_uid: str, start: int, end: int) -> list[CareLog]:
+        nonlocal days, closed
+        if days == 0:
+            # The device list shows sleep tracking again while this request
+            # is on its way.
+            days = 2
+        closed = True
+        return [session] if start <= session.timestamp <= end else []
+
+    calendar = AsyncMock(side_effect=fetch)
+    coordinator = _coordinator(hass, calendar, plan_days=2)
+
+    def look(_baby_uid: str) -> int:
+        nonlocal late_looks
+        if closed:
+            late_looks += 1
+        return days
+
+    coordinator._hub.sleep_window_days.side_effect = look
+
+    async def poll_at(day: int, hour: int, minute: int) -> dict[str, Any]:
+        nonlocal closed
+        freezer.move_to(datetime(2026, 11, day, hour, minute, tzinfo=local))
+        await coordinator.async_refresh()
+        closed = False
+        assert coordinator.last_update_success
+        return _sleep_readings(coordinator)
+
+    # The first poll reads the session, and the next morning it is carried.
+    remembered = {**(await poll_at(19, 7, 0)), "sleep_today": 0.0}
+    assert remembered["last_sleep_end"] == datetime(2026, 11, 19, 6, 0, tzinfo=local)
+    assert await poll_at(20, 6, 30) == remembered
+
+    # The plan shows no sleep tracking when the next poll begins, and shows
+    # it again before the poll's request is answered: a lapse poll.
+    days = 0
+    assert await poll_at(20, 6, 35) == _NO_SLEEP_READINGS
+    assert coordinator.data.sleep_records == ()
+    assert _requested_start(calendar) == _a_day_back()
+
+    # The poll after it sees sleep tracking, and looks back 7 days.
+    assert await poll_at(20, 6, 40) == remembered
+    assert _requested_start(calendar) == _seven_days_back()
+    # In none of the four polls was the plan read once the request had begun.
+    assert late_looks == 0
+
+
+async def test_the_look_back_after_a_plan_returns_waits_for_a_poll_that_succeeds(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """One 7-day look-back when sleep tracking returns, and none while the plan has none."""
+    freezer.move_to("2026-11-20T18:00:00+00:00")
+    fetch = AsyncMock(return_value=[])
+    coordinator = _coordinator(hass, fetch, plan_days=0)
+    plan = coordinator._hub.sleep_window_days
+
+    def looked_back() -> timedelta:
+        return dt_util.utcnow() - dt_util.utc_from_timestamp(_requested_start(fetch))
+
+    async def poll() -> timedelta:
+        freezer.tick(timedelta(minutes=5))
+        await coordinator.async_refresh()
+        return looked_back()
+
+    await coordinator.async_refresh()
+    assert looked_back() == timedelta(days=CARE_LOG_SEED_DAYS)  # the first poll
+    # No sleep tracking: the usual range, poll after poll.
+    assert await poll() == timedelta(hours=24)
+    assert await poll() == timedelta(hours=24)
+
+    # Sleep tracking is back, but Nanit can't be reached.
+    plan.return_value = 2
+    fetch.side_effect = NanitConnectionError("Calendar fetch failed with HTTP 503")
+    assert await poll() == timedelta(days=CARE_LOG_SEED_DAYS)
+    assert coordinator.last_update_success is False
+
+    # The next poll that succeeds still looks back 7 days, and only that one.
+    fetch.side_effect = None
+    assert await poll() == timedelta(days=CARE_LOG_SEED_DAYS)
+    assert coordinator.last_update_success is True
+    assert await poll() == timedelta(hours=24)
+
+
+@pytest.mark.parametrize("days", [None, 2], ids=["unknown", "with_sleep_tracking"])
+async def test_unless_the_plan_has_no_sleep_tracking_older_camera_sleep_is_kept(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, days: int | None
+) -> None:
+    """A plan limit no device list has given yet, or one above 0, changes nothing."""
+    local = dt_util.get_default_time_zone()
+    session = CareLog(
+        uid="c1",
+        log_type="auto_sleep",
+        timestamp=datetime(2026, 11, 18, 19, 0, tzinfo=local).timestamp(),
+        end_timestamp=datetime(2026, 11, 19, 6, 0, tzinfo=local).timestamp(),
+        baby_uid="baby_1",
+        status="eligible",
+    )
+    freezer.move_to(datetime(2026, 11, 19, 7, 0, tzinfo=local))
+    fetch = _calendar([session])
+    coordinator = _coordinator(hass, fetch, plan_days=days)
+    await coordinator.async_refresh()
+    morning = _sleep_readings(coordinator)
+    assert morning["last_sleep_end"] == datetime(2026, 11, 19, 6, 0, tzinfo=local)
+
+    # The next morning the read's range begins after the session ended.
+    freezer.move_to(datetime(2026, 11, 20, 6, 30, tzinfo=local))
+    await coordinator.async_refresh()
+
+    assert _requested_start(fetch) > (session.end_timestamp or 0)
+    assert len(coordinator.data.sleep_records) == 1
+    assert _sleep_readings(coordinator) == {**morning, "sleep_today": 0.0}
+    # The hub is asked to read the device list again only while the limit is 0.
+    coordinator._hub.async_sleep_window_days.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

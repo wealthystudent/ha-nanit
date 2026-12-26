@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
@@ -28,7 +30,8 @@ PARALLEL_UPDATES = 0
 
 _LOGGER = logging.getLogger(__name__)
 
-# After a command, ignore contradicting push updates for this many seconds.
+# After the last command has run, ignore contradicting push updates for this many
+# seconds, unless the camera already reported it.
 # The Nanit camera may echo the *old* state before processing the command;
 # empirical data shows the stale-then-confirmed cycle completes within ~12 s.
 _COMMAND_GRACE_PERIOD: float = 15.0
@@ -41,6 +44,8 @@ class NanitSwitchEntityDescription(SwitchEntityDescription):
     value_fn: Callable[[CameraState], bool | None]
     turn_on_fn: Callable[[NanitCamera], Coroutine[Any, Any, Any]]
     turn_off_fn: Callable[[NanitCamera], Coroutine[Any, Any, Any]]
+    # Turn off through the camera entity's turn_off when it is added (#286).
+    sleeps_camera: bool = False
 
 
 SWITCHES: tuple[NanitSwitchEntityDescription, ...] = (
@@ -53,6 +58,7 @@ SWITCHES: tuple[NanitSwitchEntityDescription, ...] = (
         value_fn=camera_power_on,
         turn_on_fn=lambda cam: cam.async_set_settings(sleep_mode=False),
         turn_off_fn=lambda cam: cam.async_set_settings(sleep_mode=True),
+        sleeps_camera=True,
     ),
 )
 
@@ -66,7 +72,15 @@ async def async_setup_entry(
     entities: list[SwitchEntity] = []
     for cam_data in entry.runtime_data.cameras.values():
         for description in SWITCHES:
-            entities.append(NanitSwitch(cam_data.push_coordinator, cam_data.camera, description))
+            entities.append(
+                NanitSwitch(
+                    cam_data.push_coordinator,
+                    cam_data.camera,
+                    description,
+                    camera_sleepers=entry.runtime_data.camera_sleepers,
+                    power_locks=entry.runtime_data.power_locks,
+                )
+            )
 
     # Sound & Light Machine switches
     for speaker_data in entry.runtime_data.speakers.values():
@@ -87,15 +101,33 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
         coordinator: NanitPushCoordinator,
         camera: NanitCamera,
         description: NanitSwitchEntityDescription,
+        *,
+        camera_sleepers: dict[str, Callable[[], Coroutine[Any, Any, None]]] | None = None,
+        power_locks: dict[str, asyncio.Lock] | None = None,
     ) -> None:
         """Initialize."""
         super().__init__(coordinator)
         self.entity_description = description
         self._camera = camera
+        # The camera entities' turn_off by uid. Turning the camera off through
+        # it cancels a stream start in flight and holds back stream requests
+        # until the camera reports itself asleep (#286).
+        self._camera_sleepers = camera_sleepers
+        # The camera entity holds the same lock, so power commands from either
+        # run one at a time (#292). Only the power switch takes it.
+        self._power_lock: asyncio.Lock | None = None
+        if description.sleeps_camera:
+            self._power_lock = (
+                asyncio.Lock()
+                if power_locks is None
+                else power_locks.setdefault(camera.uid, asyncio.Lock())
+            )
         self._attr_is_on: bool | None = None
         # Track the last command so stale push events are suppressed.
         self._command_state: bool | None = None
         self._command_ts: float = 0.0
+        # Commands queued or in flight.
+        self._pending_commands = 0
         self._attr_unique_id = f"{camera.uid}_{description.key}"
         if coordinator.data is not None:
             self._attr_is_on = self.entity_description.value_fn(coordinator.data)
@@ -127,13 +159,17 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
     def _handle_coordinator_update(self) -> None:
         """Handle updated data from the coordinator.
 
-        After a command, push events that contradict the expected state are
-        suppressed for ``_COMMAND_GRACE_PERIOD`` seconds to prevent the
-        camera's stale echo from bouncing the HA state.  Once the push
+        While a command is queued or in flight the newest one is shown,
+        whatever the camera reports, and ``_settle`` catches up after it.
+
+        If the camera hasn't reported it by then, push events that
+        contradict the expected state are suppressed for
+        ``_COMMAND_GRACE_PERIOD`` seconds to prevent the camera's stale
+        echo from bouncing the HA state.  Once the push
         state matches the command (confirming it was applied) or the grace
         period expires, normal push handling resumes.
         """
-        if self.coordinator.data is not None:
+        if self.coordinator.data is not None and not self._pending_commands:
             new_value = self.entity_description.value_fn(self.coordinator.data)
             if new_value is not None:
                 if self._command_state is not None:
@@ -161,37 +197,69 @@ class NanitSwitch(NanitEntity, RestoreEntity, SwitchEntity):
             # If new_value is None, keep the previous _attr_is_on (last-known).
         self.async_write_ha_state()
 
+    def _camera_sleeper(self) -> Callable[[], Coroutine[Any, Any, None]] | None:
+        """Return the camera entity's turn_off to sleep through, if it is added."""
+        if not self.entity_description.sleeps_camera or self._camera_sleepers is None:
+            return None
+        return self._camera_sleepers.get(self._camera.uid)
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn on the switch."""
-        previous = self._attr_is_on
-        self._attr_is_on = True
-        self._command_state = True
-        self._command_ts = time.monotonic()
-        self.async_write_ha_state()
-        try:
-            await self.entity_description.turn_on_fn(self._camera)
-        except Exception:
-            _LOGGER.warning("Failed to turn on %s, reverting state", self.entity_description.key)
-            self._attr_is_on = previous
-            self._command_state = None
-            self.async_write_ha_state()
-            raise
+        await self._async_command(True, self._async_send(self.entity_description.turn_on_fn))
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn off the switch."""
+        # The camera entity's turn_off takes the power lock itself.
+        sleep = self._camera_sleeper()
+        await self._async_command(
+            False,
+            sleep() if sleep else self._async_send(self.entity_description.turn_off_fn),
+        )
+
+    async def _async_send(self, send: Callable[[NanitCamera], Awaitable[Any]]) -> None:
+        """Send a command, after any power command ahead of it."""
+        async with self._power_lock or contextlib.nullcontext():
+            await send(self._camera)
+
+    async def _async_command(self, state: bool, command: Coroutine[Any, Any, None]) -> None:
+        """Run a command, showing the newest one until none is left to run."""
         previous = self._attr_is_on
-        self._attr_is_on = False
-        self._command_state = False
-        self._command_ts = time.monotonic()
-        self.async_write_ha_state()
+        self._attr_is_on = state
+        self._command_state = state
+        self._pending_commands += 1
+        done: bool | None = None
         try:
-            await self.entity_description.turn_off_fn(self._camera)
+            self.async_write_ha_state()
+            await command
+            done = state
         except Exception:
-            _LOGGER.warning("Failed to turn off %s, reverting state", self.entity_description.key)
-            self._attr_is_on = previous
+            _LOGGER.warning(
+                "Failed to turn %s %s", "on" if state else "off", self.entity_description.key
+            )
+            raise
+        finally:
+            self._pending_commands -= 1
+            if not self._pending_commands:
+                self._settle(done, previous)
+
+    def _settle(self, done: bool | None, previous: bool | None) -> None:
+        """Go back to what the camera reports, now that no command is left to run.
+
+        ``done`` is the state the last command to end set, None if it failed or
+        was cancelled.
+        """
+        data = self.coordinator.data
+        reported = self.entity_description.value_fn(data) if data is not None else None
+        if done != self._command_state:
+            # The command shown isn't known to have gone through.
+            self._attr_is_on = previous if reported is None else reported
             self._command_state = None
             self.async_write_ha_state()
-            raise
+        elif reported == self._command_state:
+            self._command_state = None
+        else:
+            # Not reported yet, so hold back stale pushes for a while.
+            self._command_ts = time.monotonic()
 
 
 # --- Sound & Light Machine switches ---

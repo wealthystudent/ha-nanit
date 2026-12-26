@@ -1302,12 +1302,16 @@ async def test_overlapping_turn_offs_keep_readers_away_until_both_end(
     first = hass.async_create_task(entity.async_turn_off())
     async with asyncio.timeout(10):
         await waiting.wait()
-        with pytest.raises(RuntimeError):
-            await entity.async_turn_off()
+        # The second waits for the first's power lock (#292), and readers stay
+        # away while either is pending.
+        second = hass.async_create_task(entity.async_turn_off())
+        await asyncio.sleep(0)
         assert entity._sleep_requested is True
         assert local.channel.accepting is False
         gate.set()
         await first
+        with pytest.raises(RuntimeError):
+            await second
     assert entity._sleep_requested is False
 
 
@@ -5741,3 +5745,497 @@ async def test_missed_trial_does_not_double_a_running_fallback(
     urls = [c.kwargs.get("rtmps_url") for c in camera.async_start_streaming.await_args_list]
     assert "rtmps://cloud/url" not in urls
     running.cancel()
+
+
+# ----------------------------------------------------------------------
+# The power switch and a sleep during the trial wait (#286)
+# ----------------------------------------------------------------------
+
+
+def _power_switch(entity: NanitCameraEntity, camera: Any, sleepers: dict[str, Any]) -> Any:
+    from custom_components.nanit.switch import SWITCHES, NanitSwitch
+
+    description = next(d for d in SWITCHES if d.key == "camera_power")
+    switch = NanitSwitch(entity.coordinator, camera, description, camera_sleepers=sleepers)
+    switch.async_write_ha_state = MagicMock()
+    return switch
+
+
+async def _add(entity: NanitCameraEntity) -> None:
+    with patch.object(Camera, "async_added_to_hass", AsyncMock()):
+        await entity.async_added_to_hass()
+
+
+async def _remove(entity: NanitCameraEntity) -> None:
+    with patch.object(Camera, "async_will_remove_from_hass", AsyncMock()):
+        await entity.async_will_remove_from_hass()
+
+
+async def test_power_switch_sleeps_the_camera_through_its_entity(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """The switch takes the camera entity's turn_off, so a start in flight is cancelled."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    sleepers: dict[str, Any] = {}
+    entity._camera_sleepers = sleepers
+    await _add(entity)
+    camera.async_set_settings = AsyncMock()
+    entered = asyncio.Event()
+    publish_url = local.async_publish_url
+
+    async def address() -> tuple[str, str]:
+        entered.set()
+        await asyncio.sleep(3600)
+        return await publish_url()
+
+    switch = _power_switch(entity, camera, sleepers)
+    with patch.object(local, "async_publish_url", side_effect=address):
+        reader = hass.async_create_task(local.channel.ensure_publishing())
+        await entered.wait()
+        await switch.async_turn_off()
+        async with asyncio.timeout(5):
+            assert await reader is False
+    camera.async_start_streaming.assert_not_awaited()
+    camera.async_stop_streaming.assert_awaited_once()
+    camera.async_set_settings.assert_awaited_once_with(sleep_mode=True)
+    assert switch.is_on is False
+
+
+async def test_power_switch_wakes_the_camera_directly(hass: HomeAssistant) -> None:
+    """Waking needs no gate, and must not reset a stream someone is watching."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    sleepers: dict[str, Any] = {}
+    entity._camera_sleepers = sleepers
+    await _add(entity)
+    camera.async_set_settings = AsyncMock()
+    switch = _power_switch(entity, camera, sleepers)
+    with patch.object(entity, "_invalidate_stream") as reset:
+        await switch.async_turn_on()
+    reset.assert_not_called()
+    camera.async_set_settings.assert_awaited_once_with(sleep_mode=False)
+
+
+async def test_failed_sleep_through_the_entity_reverts_the_switch(hass: HomeAssistant) -> None:
+    """The switch shows its old state again and the entity lets readers back in."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    sleepers: dict[str, Any] = {}
+    entity._camera_sleepers = sleepers
+    await _add(entity)
+    local.channel.accepting = True
+    camera.async_set_settings = AsyncMock(side_effect=RuntimeError("offline"))
+    switch = _power_switch(entity, camera, sleepers)
+    switch._attr_is_on = True
+    with pytest.raises(RuntimeError):
+        await switch.async_turn_off()
+    assert switch.is_on is True
+    assert entity._sleep_requested is False
+    assert local.channel.accepting is True
+
+
+async def test_power_switch_without_the_camera_entity_sets_sleep_directly(
+    hass: HomeAssistant,
+) -> None:
+    """With the camera entity disabled or removed, the switch still works."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    sleepers: dict[str, Any] = {}
+    entity._camera_sleepers = sleepers
+    await _add(entity)
+    await _remove(entity)
+    assert sleepers == {}
+    camera.async_set_settings = AsyncMock()
+    switch = _power_switch(entity, camera, sleepers)
+    await switch.async_turn_off()
+    camera.async_set_settings.assert_awaited_once_with(sleep_mode=True)
+    camera.async_stop_streaming.assert_not_awaited()
+
+
+@pytest.mark.parametrize("camera_first", [True, False])
+async def test_both_platforms_share_the_entry_map(hass: HomeAssistant, camera_first: bool) -> None:
+    """A typo in either setup would leave the switch setting sleep directly."""
+    from custom_components.nanit import switch as switch_module
+    from custom_components.nanit.switch import NanitSwitch
+
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    cam_data = SimpleNamespace(
+        push_coordinator=entity.coordinator, camera=camera, stream_still=None
+    )
+    runtime = SimpleNamespace(
+        cameras={"cam_1": cam_data},
+        speakers={},
+        local_stream=None,
+        camera_sleepers={},
+        power_locks={},
+    )
+    entry = MagicMock(options={}, data={}, runtime_data=runtime)
+    cameras: list[Any] = []
+    switches: list[Any] = []
+    platforms = [(camera_module, cameras), (switch_module, switches)]
+    for module, entities in platforms if camera_first else reversed(platforms):
+        await module.async_setup_entry(MagicMock(), entry, entities.extend)
+    power = next(s for s in switches if isinstance(s, NanitSwitch))
+    assert cameras[0]._camera_sleepers is runtime.camera_sleepers
+    assert power._camera_sleepers is runtime.camera_sleepers
+    # Both take the camera's one power lock from the entry (#292).
+    assert power._power_lock is cameras[0]._power_lock is runtime.power_locks["cam_1"]
+    # A disabled camera entity is set up but never added, so it isn't used.
+    assert runtime.camera_sleepers == {}
+    cameras[0].hass = hass
+    await _add(cameras[0])
+    assert runtime.camera_sleepers == {"cam_1": cameras[0].async_turn_off}
+
+
+async def test_sleep_during_the_trial_wait_gives_no_source(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """Readers stay away and no URL is handed out once the camera sleeps (#286)."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    local.channel.accepting = False
+
+    async def sleeps(_timeout: float) -> None:
+        entity.coordinator.data = _camera_state(sleep_mode=True)
+
+    with patch.object(entity, "_async_wait_for_local_trial", side_effect=sleeps):
+        assert await entity.stream_source() is None
+    assert local.channel.accepting is False
+    camera.async_get_stream_rtmps_url.assert_not_awaited()
+    camera.async_start_streaming.assert_not_awaited()
+
+
+async def test_local_source_keeps_readers_away_from_a_sleeping_camera(
+    hass: HomeAssistant, source_ip: Any
+) -> None:
+    """The FLV URL alone lets no reader in while the camera sleeps (#286)."""
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, _camera = _entity(hass, local, on=False)
+    local.channel.accepting = False
+    assert entity._local_stream_source() == FLV_URL
+    assert local.channel.accepting is False
+
+
+# ----------------------------------------------------------------------
+# Power commands run one at a time (#292)
+# ----------------------------------------------------------------------
+
+
+async def _shared_power(
+    hass: HomeAssistant,
+) -> tuple[NanitCameraEntity, Any, Any, list[bool], asyncio.Event]:
+    """Return an entity and power switch sharing a power lock, and a held stop."""
+    from custom_components.nanit.switch import SWITCHES, NanitSwitch
+
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    entity, camera = _entity(hass, local)
+    sleepers: dict[str, Any] = {}
+    locks: dict[str, asyncio.Lock] = {camera.uid: entity._power_lock}
+    entity._camera_sleepers = sleepers
+    await _add(entity)
+    sent: list[bool] = []
+
+    async def set_settings(*, sleep_mode: bool) -> None:
+        sent.append(sleep_mode)
+
+    camera.async_set_settings = AsyncMock(side_effect=set_settings)
+    release = asyncio.Event()
+
+    async def stop_streaming() -> None:
+        await release.wait()
+
+    camera.async_stop_streaming = AsyncMock(side_effect=stop_streaming)
+    description = next(d for d in SWITCHES if d.key == "camera_power")
+    switch = NanitSwitch(
+        entity.coordinator, camera, description, camera_sleepers=sleepers, power_locks=locks
+    )
+    switch.async_write_ha_state = MagicMock()
+    return entity, camera, switch, sent, release
+
+
+@pytest.mark.parametrize("through", ["switch", "entity"])
+async def test_turn_on_during_a_slow_turn_off_goes_out_after_it(
+    hass: HomeAssistant, through: str
+) -> None:
+    """A quick off then on leaves the camera awake, from the switch or the entity."""
+    entity, _camera, switch, sent, release = await _shared_power(hass)
+    target = switch if through == "switch" else entity
+    turn_off = hass.async_create_task(target.async_turn_off())
+    await asyncio.sleep(0)
+    turn_on = hass.async_create_task(target.async_turn_on())
+    await asyncio.sleep(0)
+    assert sent == []
+    release.set()
+    async with asyncio.timeout(5):
+        await turn_off
+        await turn_on
+    assert sent == [True, False]
+
+
+async def test_switch_wake_waits_for_the_entity_sleep(hass: HomeAssistant) -> None:
+    """The switch's direct wake waits for a sleep the camera entity started."""
+    entity, _camera, switch, sent, release = await _shared_power(hass)
+    turn_off = hass.async_create_task(entity.async_turn_off())
+    await asyncio.sleep(0)
+    turn_on = hass.async_create_task(switch.async_turn_on())
+    await asyncio.sleep(0)
+    assert sent == []
+    release.set()
+    async with asyncio.timeout(5):
+        await turn_off
+        await turn_on
+    assert sent == [True, False]
+
+
+async def test_switch_without_the_entity_orders_its_own_commands(hass: HomeAssistant) -> None:
+    """With no camera entity, the switch's direct sleep and wake still go out in order."""
+    from custom_components.nanit.switch import SWITCHES, NanitSwitch
+
+    local = _local_entry(hass, _entry(hass)).camera("cam_1")
+    _entity_unused, camera = _entity(hass, local)
+    release = asyncio.Event()
+    sent: list[bool] = []
+
+    async def set_settings(*, sleep_mode: bool) -> None:
+        if sleep_mode:
+            await release.wait()
+        sent.append(sleep_mode)
+
+    camera.async_set_settings = AsyncMock(side_effect=set_settings)
+    description = next(d for d in SWITCHES if d.key == "camera_power")
+    switch = NanitSwitch(
+        _entity_unused.coordinator, camera, description, camera_sleepers={}, power_locks={}
+    )
+    switch.async_write_ha_state = MagicMock()
+    turn_off = hass.async_create_task(switch.async_turn_off())
+    await asyncio.sleep(0)
+    turn_on = hass.async_create_task(switch.async_turn_on())
+    await asyncio.sleep(0)
+    release.set()
+    async with asyncio.timeout(5):
+        await turn_off
+        await turn_on
+    assert sent == [True, False]
+
+
+async def test_turn_off_queued_behind_a_wake_holds_readers_back(hass: HomeAssistant) -> None:
+    """Readers stay away from the moment a sleep is asked for, even while it waits."""
+    entity, camera, _switch, sent, release = await _shared_power(hass)
+    gate = asyncio.Event()
+
+    async def set_settings(*, sleep_mode: bool) -> None:
+        if not sleep_mode:
+            await gate.wait()
+        sent.append(sleep_mode)
+
+    camera.async_set_settings = AsyncMock(side_effect=set_settings)
+    release.set()
+    turn_on = hass.async_create_task(entity.async_turn_on())
+    await asyncio.sleep(0)
+    turn_off = hass.async_create_task(entity.async_turn_off())
+    await asyncio.sleep(0)
+    assert entity._sleep_requested is True
+    assert entity._local is not None
+    assert entity._local.channel.accepting is False
+    gate.set()
+    async with asyncio.timeout(5):
+        await turn_on
+        await turn_off
+    assert sent == [False, True]
+    assert entity._sleep_requested is False
+
+
+async def _reporting_power(
+    hass: HomeAssistant,
+) -> tuple[NanitCameraEntity, Any, list[bool], list[bool | None], asyncio.Queue[Exception | None]]:
+    """Return an entity and switch whose camera reports each command as aionanit does.
+
+    Each command waits for an item from the queue, then fails with it or reports
+    the new state before returning. The switch's written states are recorded.
+    """
+    entity, camera, switch, sent, release = await _shared_power(hass)
+    release.set()
+    answers: asyncio.Queue[Exception | None] = asyncio.Queue()
+
+    async def set_settings(*, sleep_mode: bool) -> None:
+        sent.append(sleep_mode)
+        if (error := await answers.get()) is not None:
+            raise error
+        _report(switch, sleep_mode=sleep_mode)
+
+    camera.async_set_settings = AsyncMock(side_effect=set_settings)
+    shown: list[bool | None] = []
+
+    def write_state() -> None:
+        if not shown or shown[-1] != switch.is_on:
+            shown.append(switch.is_on)
+
+    switch.async_write_ha_state = MagicMock(side_effect=write_state)
+    return entity, switch, sent, shown, answers
+
+
+def _report(switch: Any, *, sleep_mode: bool) -> None:
+    switch.coordinator.data = _camera_state(sleep_mode=sleep_mode)
+    switch._handle_coordinator_update()
+
+
+async def _start(hass: HomeAssistant, *commands: Any) -> list[asyncio.Task[None]]:
+    tasks = []
+    for command in commands:
+        tasks.append(hass.async_create_task(command()))
+        await asyncio.sleep(0)
+    return tasks
+
+
+async def test_queued_wake_shows_on_until_it_has_run(hass: HomeAssistant) -> None:
+    """The sleep ahead of a wake reporting in doesn't show the switch as off."""
+    _entity_unused, switch, sent, shown, answers = await _reporting_power(hass)
+    switch._command_ts = time.monotonic()  # an earlier command's grace
+    turn_off, turn_on = await _start(hass, switch.async_turn_off, switch.async_turn_on)
+    _report(switch, sleep_mode=False)  # any push while the camera is still awake
+    answers.put_nowait(None)
+    async with asyncio.timeout(5):
+        await turn_off
+        _report(switch, sleep_mode=True)  # and one while the wake is in flight
+        answers.put_nowait(None)
+        await turn_on
+    assert sent == [True, False]
+    assert shown == [False, True]
+    # The wake is confirmed, so a later sleep from the app shows at once.
+    _report(switch, sleep_mode=True)
+    assert switch.is_on is False
+
+
+async def test_off_on_off_shows_off_through_the_last_sleep(hass: HomeAssistant) -> None:
+    """The wake in the middle reporting in doesn't show the switch as on."""
+    _entity_unused, switch, sent, shown, answers = await _reporting_power(hass)
+    tasks = await _start(hass, switch.async_turn_off, switch.async_turn_on, switch.async_turn_off)
+    for _ in tasks:
+        answers.put_nowait(None)
+    async with asyncio.timeout(5):
+        await asyncio.gather(*tasks)
+    assert sent == [True, False, True]
+    assert shown == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    ("answers_in_order", "states"),
+    [
+        pytest.param([RuntimeError("sleep"), None], [True, False, True], id="sleep_fails"),
+        pytest.param([None, RuntimeError("wake")], [True, False, True, False], id="wake_fails"),
+        pytest.param(
+            [RuntimeError("sleep"), RuntimeError("wake")], [True, False, True], id="both_fail"
+        ),
+    ],
+)
+async def test_failed_power_commands_end_on_what_the_camera_reports(
+    hass: HomeAssistant, answers_in_order: list[Exception | None], states: list[bool]
+) -> None:
+    """A failure doesn't replace a newer command, and the last one shows the camera's state."""
+    _entity_unused, switch, sent, shown, answers = await _reporting_power(hass)
+    _report(switch, sleep_mode=False)
+    turn_off, turn_on = await _start(hass, switch.async_turn_off, switch.async_turn_on)
+    async with asyncio.timeout(5):
+        for task, answer in zip((turn_off, turn_on), answers_in_order, strict=True):
+            answers.put_nowait(answer)
+            with contextlib.suppress(RuntimeError):
+                await task
+            if task is turn_off:
+                assert switch.is_on is True
+    assert sent == [True, False]
+    assert shown == states
+
+
+async def test_failed_wake_keeps_showing_the_newer_sleep(hass: HomeAssistant) -> None:
+    """On, off with a failed wake stays off while the sleep runs."""
+    _entity_unused, switch, _sent, shown, answers = await _reporting_power(hass)
+    _report(switch, sleep_mode=False)
+    turn_on, turn_off = await _start(hass, switch.async_turn_on, switch.async_turn_off)
+    async with asyncio.timeout(5):
+        answers.put_nowait(RuntimeError("wake"))
+        with pytest.raises(RuntimeError):
+            await turn_on
+        assert switch.is_on is False
+        answers.put_nowait(None)
+        await turn_off
+    assert shown == [True, False]
+
+
+async def test_cancelled_wake_stops_showing_once_the_sleep_ends(hass: HomeAssistant) -> None:
+    """A queued wake that is cancelled was never sent, so the camera's state shows."""
+    _entity_unused, switch, sent, shown, answers = await _reporting_power(hass)
+    turn_off, turn_on = await _start(hass, switch.async_turn_off, switch.async_turn_on)
+    turn_on.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn_on
+    answers.put_nowait(None)
+    async with asyncio.timeout(5):
+        await turn_off
+    assert sent == [True]
+    assert shown == [False, True, False]
+
+
+async def test_cancelled_last_command_shows_the_camera_state(hass: HomeAssistant) -> None:
+    """A command cancelled in flight doesn't hold back what the camera reports."""
+    _entity_unused, switch, _sent, shown, _answers = await _reporting_power(hass)
+    _report(switch, sleep_mode=False)
+    (turn_off,) = await _start(hass, switch.async_turn_off)
+    turn_off.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await turn_off
+    assert shown == [True, False, True]
+
+
+@pytest.mark.parametrize("data", [None, _camera_state(sleep_mode=None)], ids=["none", "unknown"])
+async def test_failed_command_without_a_report_goes_back(hass: HomeAssistant, data: Any) -> None:
+    """With nothing reported, a failure shows what was shown before."""
+    _entity_unused, switch, _sent, shown, answers = await _reporting_power(hass)
+    _report(switch, sleep_mode=False)
+    switch.coordinator.data = data
+    answers.put_nowait(RuntimeError("sleep"))
+    async with asyncio.timeout(5):
+        with pytest.raises(RuntimeError):
+            await switch.async_turn_off()
+    assert shown == [True, False, True]
+
+
+async def test_switch_still_writes_while_a_command_is_pending(hass: HomeAssistant) -> None:
+    """Availability changes get through while a command holds back reports."""
+    _entity_unused, switch, _sent, _shown, answers = await _reporting_power(hass)
+    (turn_off,) = await _start(hass, switch.async_turn_off)
+    writes = switch.async_write_ha_state.call_count
+    _report(switch, sleep_mode=False)
+    assert switch.async_write_ha_state.call_count == writes + 1
+    assert switch.is_on is False
+    answers.put_nowait(None)
+    async with asyncio.timeout(5):
+        await turn_off
+
+
+@pytest.mark.parametrize("state", [True, False], ids=["wake", "sleep"])
+@pytest.mark.parametrize("stale", [True, False], ids=["stale", "unknown"])
+async def test_push_grace_starts_when_the_last_command_has_run(
+    hass: HomeAssistant, state: bool, stale: bool
+) -> None:
+    """A command the camera hasn't reported holds back stale pushes from its end on."""
+    from custom_components.nanit import switch as switch_module
+
+    _entity_unused, camera, switch, _sent, release = await _shared_power(hass)
+    release.set()
+    clock = SimpleNamespace(now=1000.0)
+
+    async def slow_command(*, sleep_mode: bool) -> None:
+        clock.now += switch_module._COMMAND_GRACE_PERIOD + 5
+
+    camera.async_set_settings = AsyncMock(side_effect=slow_command)
+    with patch.object(switch_module, "time", SimpleNamespace(monotonic=lambda: clock.now)):
+        switch.coordinator.data = _camera_state(sleep_mode=state if stale else None)
+        async with asyncio.timeout(5):
+            await (switch.async_turn_on() if state else switch.async_turn_off())
+        _report(switch, sleep_mode=state)
+        assert switch.is_on is state
+        clock.now += switch_module._COMMAND_GRACE_PERIOD
+        _report(switch, sleep_mode=state)
+        assert switch.is_on is not state

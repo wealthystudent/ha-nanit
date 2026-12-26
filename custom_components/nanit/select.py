@@ -1,23 +1,37 @@
-"""Select platform for Nanit — Sound & Light Machine sound."""
+"""Select platform for Nanit cameras and Sound & Light Machines."""
 
 from __future__ import annotations
 
 import logging
 
 from homeassistant.components.select import SelectEntity
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import NanitConfigEntry
 from .aionanit_sl.exceptions import NanitTransportError
 from .const import DEFAULT_SOUND_MACHINE_SOUNDS, DOMAIN
-from .coordinator import NanitSoundLightCoordinator
-from .entity import NanitSoundLightEntity
+from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
+from .entity import NanitEntity, NanitSoundLightEntity
 
 PARALLEL_UPDATES = 0
 
 _LOGGER = logging.getLogger(__name__)
+
+_DURATIONS = {
+    "30_minutes": 1800,
+    "1_hour": 3600,
+    "2_hours": 7200,
+    "4_hours": 14400,
+    "8_hours": 28800,
+    "12_hours": 43200,
+    "24_hours": 86400,
+    "continuous": -1,  # Nanit app timer "None". Zero plays the track once.
+}
+_DEFAULT_DURATION = "24_hours"
 
 
 async def async_setup_entry(
@@ -27,9 +41,45 @@ async def async_setup_entry(
 ) -> None:
     """Set up Nanit select entities for all devices on the account."""
     entities: list[SelectEntity] = []
+    for camera_data in entry.runtime_data.cameras.values():
+        entities.append(NanitDurationSelect(camera_data.push_coordinator))
     for speaker_data in entry.runtime_data.speakers.values():
         entities.append(NanitSoundSelect(speaker_data.coordinator))
     async_add_entities(entities)
+
+
+class NanitDurationSelect(NanitEntity, RestoreEntity, SelectEntity):
+    """Choose the duration for the next camera sound machine start."""
+
+    _attr_translation_key = "sound_machine_duration"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_current_option = _DEFAULT_DURATION
+
+    def __init__(self, coordinator: NanitPushCoordinator) -> None:
+        """Attach the preference to one camera."""
+        super().__init__(coordinator)
+        self._attr_options = list(_DURATIONS)
+        self._attr_unique_id = f"{coordinator.camera.uid}_sound_machine_duration"
+
+    @property
+    def available(self) -> bool:
+        """Keep the preference available across camera disconnections."""
+        return True
+
+    async def async_added_to_hass(self) -> None:
+        """Restore the last valid selection without issuing a playback command."""
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        self._set_duration(last.state if last and last.state in _DURATIONS else _DEFAULT_DURATION)
+
+    def _set_duration(self, option: str) -> None:
+        self.coordinator.playback_duration = _DURATIONS[option]
+        self._attr_current_option = option
+
+    async def async_select_option(self, option: str) -> None:
+        """Apply the selection on the next Play or track selection."""
+        self._set_duration(option)
+        self.async_write_ha_state()
 
 
 class NanitSoundSelect(NanitSoundLightEntity, SelectEntity):

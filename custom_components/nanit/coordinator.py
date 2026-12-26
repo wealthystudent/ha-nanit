@@ -165,6 +165,8 @@ class NanitPushCoordinator(DataUpdateCoordinator[CameraState]):
             name=f"{DOMAIN}_{camera.uid}",
         )
         self.camera = camera
+        # Local preference shared by the duration select and this camera's player.
+        self.playback_duration: int | None = None
         self.baby = baby
         self.connected: bool = False
         self._unsubscribe: Callable[[], None] | None = None
@@ -742,6 +744,7 @@ def build_care_log_data(
     previous: CareLogData | None,
     request_coverage: CareLogRequestCoverage | None = None,
     now: datetime | None = None,
+    carry_camera: bool = True,
 ) -> CareLogData:
     """Summarise one calendar fetch covering ``window_start`` up to now.
 
@@ -751,10 +754,13 @@ def build_care_log_data(
     longer returns was deleted in the app, so it no longer counts.
 
     Sleep needs the bounds the fetch sent and when it was made: without
-    ``request_coverage`` and ``now`` there is none.
+    ``request_coverage`` and ``now`` there is none. ``carry_camera`` is
+    False while the baby's plan is known to have no sleep tracking: camera
+    sleep kept from earlier fetches is then not carried
+    (``care_log_sleep.read_sleep``). It changes nothing else.
     """
     logs = tuple(logs)
-    sleep = _read_sleep(logs, request_coverage, now, day_start, previous)
+    sleep = _read_sleep(logs, request_coverage, now, day_start, previous, carry_camera)
     if request_coverage is not None:
         # Every row is checked against the range asked for before one copy
         # per uid is chosen (see ``CareLogData``).
@@ -812,6 +818,7 @@ def _read_sleep(
     now: datetime | None,
     day_start: datetime,
     previous: CareLogData | None,
+    carry_camera: bool,
 ) -> SleepRead | None:
     """Pick the sleep out of one fetch's whole answer, with the records the last summary kept."""
     if request_coverage is None or now is None:
@@ -825,6 +832,7 @@ def _read_sleep(
         kept=previous.sleep_records if previous is not None else (),
         day_start=day_start_ts,
         day_end=day_end_ts,
+        carry_camera=carry_camera,
     )
 
 
@@ -839,6 +847,17 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
     successful one is more than 24 hours old, so entries logged during an
     outage are not skipped, and when the last summary asks for it
     (``CareLogData.needs_seed``).
+
+    Camera sleep kept from earlier polls is carried unless the baby's plan,
+    as the hub last read it, has no sleep tracking
+    (``care_log_sleep.read_sleep``). After a poll that succeeded without it,
+    the poll that finds the plan has it again looks back the full
+    CARE_LOG_SEED_DAYS too, to find the camera sleep that was not carried
+    meanwhile, if Nanit marks it eligible again. While the hub's last known
+    limit is 0 (not while the limit is unknown), a poll first has the hub
+    read the device list again if its last read is more than
+    ACTIVITY_PLAN_RECHECK seconds old, unless this baby's requests are held.
+    So a renewed plan can be noticed when nothing else reads the list.
     """
 
     config_entry: NanitConfigEntry
@@ -864,6 +883,9 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         self.baby = baby
         # When the last successful fetch started.
         self._last_fetch: datetime | None = None
+        # Whether that fetch was made while the baby's plan had no sleep
+        # tracking, so that no kept camera sleep was carried through it.
+        self._read_without_sleep_tracking = False
         # The hold every Care Log request of this sign-in for this baby goes
         # through (``async_request``). Until when, on the loop's monotonic
         # clock, no request may be sent; None when one may.
@@ -990,25 +1012,39 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
 
     async def _async_update_data(self) -> CareLogData:
         """Fetch Care Logs from the Nanit API and summarise them."""
-        now = dt_util.utcnow()
-        day_start = dt_util.start_of_local_day()
-        seed = (
-            self.data is None
-            or self.data.needs_seed
-            or self._last_fetch is None
-            or now - self._last_fetch > _CARE_LOG_LOOKBACK
-        )
-        lookback = timedelta(days=CARE_LOG_SEED_DAYS) if seed else _CARE_LOG_LOOKBACK
-        window_start = min(day_start, now - lookback)
-        start = int(window_start.timestamp())
-        end = int((now + _CARE_LOG_END_SLACK).timestamp())
         self._polling = True
         try:
+            # Only a known lapse is checked again: at 0 the hub reads the
+            # device list if its last read is over an hour old, which other
+            # readers usually keep it from being. Not while requests are
+            # held: the calendar isn't asked then either. Above 0, and while
+            # the limit is unknown, this stays a plain look.
+            uid = self.baby.uid
+            plan_days = self._hub.sleep_window_days(uid)
+            if plan_days == 0 and not self.requests_held:
+                plan_days = await self._hub.async_sleep_window_days(uid, ACTIVITY_PLAN_RECHECK)
+            carry_camera = plan_days != 0
+            # Taken after that read, which can take a while.
+            now = dt_util.utcnow()
+            day_start = dt_util.start_of_local_day()
+            seed = (
+                self.data is None
+                or self.data.needs_seed
+                or self._last_fetch is None
+                or now - self._last_fetch > _CARE_LOG_LOOKBACK
+                # The plan has sleep tracking again: the camera sleep that was
+                # not carried meanwhile ended before the usual range.
+                or (carry_camera and self._read_without_sleep_tracking)
+            )
+            lookback = timedelta(days=CARE_LOG_SEED_DAYS) if seed else _CARE_LOG_LOOKBACK
+            window_start = min(day_start, now - lookback)
+            start = int(window_start.timestamp())
+            end = int((now + _CARE_LOG_END_SLACK).timestamp())
             client = self._hub.client
             fetch = await _async_fetch_with_retries(
                 self,
                 lambda: self.async_request(
-                    lambda: client.async_get_calendar_result(self.baby.uid, start, end)
+                    lambda: client.async_get_calendar_result(uid, start, end)
                 ),
             )
         except NanitAuthError as err:
@@ -1044,6 +1080,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
 
         self.update_interval = timedelta(seconds=CARE_LOG_POLL_INTERVAL)
         self._last_fetch = now
+        self._read_without_sleep_tracking = not carry_camera
         coverage = CareLogRequestCoverage(
             start=fetch.start,
             end=fetch.end,
@@ -1056,6 +1093,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
             previous=self.data,
             request_coverage=coverage,
             now=now,
+            carry_camera=carry_camera,
         )
 
 
@@ -1201,12 +1239,12 @@ class NanitSoundLightCoordinator(DataUpdateCoordinator[SoundLightFullState]):
             if not data or not isinstance(data, dict):
                 return None
             kwargs = {}
-            for field in _SL_PERSIST_FIELDS:
-                if field in data and data[field] is not None:
-                    value = data[field]
-                    clamped = _clamp_restored_value(field, value)
+            for field_name in _SL_PERSIST_FIELDS:
+                if field_name in data and data[field_name] is not None:
+                    value = data[field_name]
+                    clamped = _clamp_restored_value(field_name, value)
                     if clamped is not None:
-                        kwargs[field] = clamped
+                        kwargs[field_name] = clamped
             if not kwargs:
                 return None
             if data.get("available_tracks"):
@@ -1222,10 +1260,10 @@ class NanitSoundLightCoordinator(DataUpdateCoordinator[SoundLightFullState]):
         """Persist current S&L state to HA storage."""
         try:
             data = {}
-            for field in _SL_PERSIST_FIELDS:
-                val = getattr(state, field, None)
+            for field_name in _SL_PERSIST_FIELDS:
+                val = getattr(state, field_name, None)
                 if val is not None:
-                    data[field] = val
+                    data[field_name] = val
             # Also save available_tracks
             if state.available_tracks:
                 data["available_tracks"] = list(state.available_tracks)

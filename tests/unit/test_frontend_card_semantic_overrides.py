@@ -189,6 +189,17 @@ def test_webrtc_stall_is_judged_on_decoded_frames() -> None:
     assert "===this._frameVideo&&(this._lastFrameCount=" in bundle
 
 
+def test_the_first_frames_of_a_new_or_restarted_source_are_progress() -> None:
+    """Neither the -1 of a new <video> nor a count that starts over may hide a picture (#254)."""
+    progressed = _read(SRC_DIR / "nanit-card.ts").split("private _videoProgressed(", 1)[1]
+    assert (
+        "const counted = frames < this._lastFrameCount ? 0 : Math.max(this._lastFrameCount, 0);"
+        in progressed
+    )
+    assert "const framesMoved = frames > counted;" in progressed
+    assert "<this._lastFrameCount?0:Math.max(this._lastFrameCount,0)" in _read(BUNDLE)
+
+
 def test_a_swapped_video_starts_its_own_time_baseline() -> None:
     """A new clock (a swapped <video> or a restarted source) starts near 0, below the old position."""
     card = _read(SRC_DIR / "nanit-card.ts")

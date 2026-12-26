@@ -158,6 +158,27 @@ def test_special_filenames_are_still_scanned(repo: Repo, rel_path: str) -> None:
     assert "hidden unicode" in rules(repo.findings(), scan.BLOCK)
 
 
+def test_lines_are_counted_as_the_patch_shows_them(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With another context git can pair lines differently: v1.14.2 to v1.15.0-beta.22
+    # counts one more added line in coordinator.py, which blocked as incomplete.
+    diffs: list[tuple[str, ...]] = []
+    real = scan.git
+
+    def git(path: Path, *args: str) -> str:
+        if args[0] == "diff":
+            diffs.append(args)
+        return str(real(path, *args))
+
+    monkeypatch.setattr(scan, "git", git)
+    repo.write("custom_components/nanit/sensor.py", "VALUE = 2\n")
+    repo.findings()
+    counted = [args for args in diffs if "--raw" not in args]
+    assert any("--numstat" in args for args in counted)
+    assert all("-U0" in args for args in counted)
+
+
 def test_incomplete_diff_blocks() -> None:
     f = scan.FileDiff("custom_components/nanit/sensor.py", "M", expected_added=3, added=[(1, "x")])
     found = list(scan.check_files({f.path: f}, set()))

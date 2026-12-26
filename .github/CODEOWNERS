@@ -33,6 +33,7 @@
 /hacs.json                              @wealthystudent @com6056
 /SECURITY.md                            @wealthystudent @com6056
 /docs/SECURITY_AUDIT_CHECKLIST.md       @wealthystudent @com6056
+/docs/VERIFYING.md                      @wealthystudent @com6056
 **/conftest.py                          @wealthystudent @com6056
 
 # The rules agents work by are the repository owner's.

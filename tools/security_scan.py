@@ -92,6 +92,7 @@ SENSITIVE = [
     "AGENTS.md",
     "CLAUDE.md",
     "docs/SECURITY_AUDIT_CHECKLIST.md",
+    "docs/VERIFYING.md",
     "SECURITY.md",
     "*conftest.py",
 ]

@@ -163,8 +163,13 @@ every PR, but the App's approval has limits:
 agent's review and not as theirs. An approval from @wealthystudent's own account
 is theirs.
 
-GitHub enforces the second, third and last of these. The others are rules the
-agents follow. The App is installed on this repository only, with write access to
-contents, pull requests, issues and actions, and read access to checks. It has no
-access to settings, secrets, environments or workflow files. @wealthystudent can
-suspend it at any time under **Settings → GitHub Apps**.
+GitHub enforces the second and third of these, and enforces the last at the
+release environments (`pypi`, `pypi-beta`, `release-stable`). With write access
+to contents, the App could still create a GitHub release or a new beta tag
+directly, the same as any collaborator with write access (see the
+[collaborators note in RELEASING.md](RELEASING.md#repository-settings-owner)).
+The others are rules the agents follow. The App is installed on this repository
+only, with write access to contents, pull requests, issues and actions, and read
+access to checks. It has no access to settings, secrets, environments or
+workflow files. @wealthystudent can suspend it at any time under **Settings →
+GitHub Apps**.

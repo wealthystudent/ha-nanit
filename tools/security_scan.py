@@ -67,8 +67,12 @@ SENSITIVE = [
     ".github/*",
     "tools/*",
     "scripts/*",
+    "dev/*",
     "justfile",
     "pyproject.toml",
+    "setup.cfg",
+    "mypy.ini",
+    ".mypy.ini",
     "uv.lock",
     ".python-version",
     ".pre-commit-config.yaml",
@@ -76,6 +80,8 @@ SENSITIVE = [
     ".gitmodules",
     "*.npmrc",
     "packages/aionanit/pyproject.toml",
+    "packages/aionanit/setup.py",
+    "packages/aionanit/setup.cfg",
     "frontend/package.json",
     "frontend/package-lock.json",
     "frontend/rollup.config.*",
@@ -85,12 +91,10 @@ SENSITIVE = [
     ".claude/*",
     "AGENTS.md",
     "CLAUDE.md",
+    "docs/SECURITY_AUDIT_CHECKLIST.md",
     "SECURITY.md",
     "*conftest.py",
 ]
-
-# Under a sensitive path, but run only by hand against a Nanit account.
-NOT_SENSITIVE = ["tools/nanit-*.py"]
 
 # Built from source and checked against it by CI's drift checks, so their
 # content is reviewed through the source. Lockfiles get their own check.
@@ -546,7 +550,7 @@ def check_files(files: dict[str, FileDiff], base_hosts: set[str]) -> Iterator[Fi
             yield Finding(
                 BLOCK, "hidden unicode", path, 0, f"in the file name ({', '.join(hidden)})"
             )
-        if matches(path, SENSITIVE) and not matches(path, NOT_SENSITIVE):
+        if matches(path, SENSITIVE):
             yield Finding(
                 REVIEW, "sensitive path", path, 0, "builds, tests, releases or reviews the code"
             )

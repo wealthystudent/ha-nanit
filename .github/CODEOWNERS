@@ -1,6 +1,7 @@
 # Every PR needs an approval from someone who didn't write it. The paths here
 # also need one from an owner of the path, because they run on CI, in a release
-# or on a maintainer's machine, not only in Home Assistant.
+# or on a maintainer's machine, or agents review by them. Some don't exist today:
+# adding one would change what a build or a check runs.
 #
 # Both maintainers own them: GitHub never lets anyone approve their own PR, so a
 # single owner could change these files only by bypassing the rule.
@@ -9,8 +10,12 @@
 /.claude/                               @wealthystudent @com6056
 /tools/                                 @wealthystudent @com6056
 /scripts/                               @wealthystudent @com6056
+/dev/                                   @wealthystudent @com6056
 /justfile                               @wealthystudent @com6056
 /pyproject.toml                         @wealthystudent @com6056
+/setup.cfg                              @wealthystudent @com6056
+/mypy.ini                               @wealthystudent @com6056
+/.mypy.ini                              @wealthystudent @com6056
 /uv.lock                                @wealthystudent @com6056
 /.python-version                        @wealthystudent @com6056
 /.pre-commit-config.yaml                @wealthystudent @com6056
@@ -18,6 +23,8 @@
 /.gitmodules                            @wealthystudent @com6056
 **/.npmrc                               @wealthystudent @com6056
 /packages/aionanit/pyproject.toml       @wealthystudent @com6056
+/packages/aionanit/setup.py             @wealthystudent @com6056
+/packages/aionanit/setup.cfg            @wealthystudent @com6056
 /frontend/package.json                  @wealthystudent @com6056
 /frontend/package-lock.json             @wealthystudent @com6056
 /frontend/rollup.config.*               @wealthystudent @com6056
@@ -25,11 +32,9 @@
 /custom_components/nanit/manifest.json  @wealthystudent @com6056
 /hacs.json                              @wealthystudent @com6056
 /SECURITY.md                            @wealthystudent @com6056
+/docs/SECURITY_AUDIT_CHECKLIST.md       @wealthystudent @com6056
 **/conftest.py                          @wealthystudent @com6056
 
 # The rules agents work by are the repository owner's.
 /AGENTS.md                              @wealthystudent
 /CLAUDE.md                              @wealthystudent
-
-# Scripts that only talk to a Nanit account by hand: nothing runs them for you.
-/tools/nanit-*.py

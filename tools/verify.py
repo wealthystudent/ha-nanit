@@ -271,8 +271,9 @@ def live_text(testing: str) -> str:
     if heading := LIVE_HEADING_RE.search(outside):
         rest = outside[heading.end() :]
         # Ends at the next heading of its level or above: "#212 ..." is text, and
-        # "#### Setup" divides the live test itself.
-        return re.split(r"^#{1,3}\s", rest, maxsplit=1, flags=re.M)[0].strip()
+        # under "### Live test" a "#### Setup" divides the live test itself.
+        level = len(heading.group(0)) - len(heading.group(0).lstrip("#"))
+        return re.split(rf"^#{{1,{level}}}\s", rest, maxsplit=1, flags=re.M)[0].strip()
     match = LIVE_RE.search(outside)
     return match.group(1).strip() if match else ""
 

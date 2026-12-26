@@ -144,3 +144,27 @@ verify branch` before you push instead.
   an agent inside a PR checkout whose `.claude/` or hooks you haven't read.
 - `main` needs an approval from someone who didn't write the PR, and the
   paths in `.github/CODEOWNERS` need it from an owner of the path.
+
+### The review agent
+
+@wealthystudent's agents act on GitHub as the App `ha-nanit-agent`. They review
+every PR, but the App's approval has limits:
+
+- **It approves only PRs written by a maintainer.** Everyone else's PR,
+  Dependabot's included, needs a maintainer's approval. The agent reviews it,
+  asks for changes and says when it looks ready.
+- **It never approves its own PRs.** Those need a maintainer.
+- **It never stands in for a maintainer on the paths in `.github/CODEOWNERS`.**
+- **It approves only when `Security Scan` is green** on that commit, along with
+  the required checks. A red scan waits for a maintainer.
+- **It never approves a release**, beta or stable.
+
+@wealthystudent doesn't confirm each approval, so read one from the App as an
+agent's review and not as theirs. An approval from @wealthystudent's own account
+is theirs.
+
+GitHub enforces the second, third and last of these. The others are rules the
+agents follow. The App is installed on this repository only, with write access to
+contents, pull requests, issues and actions, and read access to checks. It has no
+access to settings, secrets, environments or workflow files. @wealthystudent can
+suspend it at any time under **Settings → GitHub Apps**.

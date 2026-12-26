@@ -66,7 +66,17 @@ class Repo:
 
     def git(self, *args: str) -> str:
         return subprocess.run(
-            ["git", "-C", str(self.path), "-c", "commit.gpgsign=false", *args],
+            # Your own gitignore (vendor/, *.so) would keep files out of the commits.
+            [
+                "git",
+                "-C",
+                str(self.path),
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.excludesFile=/dev/null",
+                *args,
+            ],
             check=True,
             capture_output=True,
             text=True,

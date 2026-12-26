@@ -21,18 +21,23 @@ The latest stable release and the current beta get security fixes.
   didn't write it reviewed, as if it could be malicious
   ([checklist section 25](docs/SECURITY_AUDIT_CHECKLIST.md#25-malicious-contribution-review)).
   Changes to CI, release tooling, dependencies and agent rules need the owner.
-- Commits on `main` and release tags are signed, and a tag can't be moved or
-  deleted.
-- Nothing is published until the owner approves it: `aionanit` goes to PyPI
-  through trusted publishing (no stored token), and the integration zip HACS
-  installs is attached to an immutable GitHub release.
+- Commits on `main` and stable release tags are signed, and tags can't be
+  moved or deleted. Beta tags (`vX.Y.Z-beta.N`) are lightweight refs pointing
+  to signed commits on `main` rather than annotated signed tags.
+- Official workflow publishes wait for owner approval at the `pypi`
+  environment: `aionanit` goes to PyPI through trusted publishing (no stored
+  token), and `release.yaml` publishes the integration zip HACS installs to an
+  immutable GitHub release. GitHub `Write` collaborators still have API
+  permission to create GitHub releases directly on existing unreleased tags or
+  unprotected non-`v*` tags, and to edit assets on older mutable releases.
 
-To check that a release (from the first one after December 2026) is the one
-this repository published:
+`v1.14.2` and every release from `v1.15.0-beta.21` onward are immutable. To
+verify a release's integrity and immutability on GitHub (note this proves
+GitHub release integrity and immutability rather than which workflow built it):
 
 ```bash
-gh release verify v1.2.3 --repo wealthystudent/ha-nanit
-gh release verify-asset v1.2.3 nanit.zip --repo wealthystudent/ha-nanit
+gh release verify v1.14.2 --repo wealthystudent/ha-nanit
+gh release verify-asset v1.14.2 nanit.zip --repo wealthystudent/ha-nanit
 ```
 
 PyPI shows the same provenance for `aionanit` under each file's

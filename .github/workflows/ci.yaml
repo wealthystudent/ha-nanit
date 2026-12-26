@@ -16,10 +16,11 @@ on:
         default: ""
 
 # PR pushes share a group per PR, so a newer push cancels the older run.
-# Main pushes and release gates get a group of their own (commit or tag), so
-# a burst of merges never cancels a queued run on main.
+# Main pushes and release gates get distinct groups (push SHA vs release-<ref>),
+# so a burst of merges never cancels a queued run on main and a release gate
+# never collides with a push run on the same SHA.
 concurrency:
-  group: ci-${{ inputs.ref || (github.event_name == 'pull_request' && github.ref) || github.sha }}
+  group: ci-${{ inputs.ref != '' && format('release-{0}', inputs.ref) || (github.event_name == 'pull_request' && github.ref) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

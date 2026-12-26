@@ -1168,7 +1168,10 @@ def test_local_action_traversal_and_dockerfile_from_pins(tmp_path: Path) -> None
     assert ("container image without digest", "local-docker/Dockerfile:7") in blocks
     assert ("container image without digest", "local-docker/Dockerfile:9") in blocks
     assert ("container image without digest", "local-docker/Dockerfile:10") in blocks
-    assert ("container image without digest", "dockerfile-only/dockerfile:1") in blocks
+    # macOS finds the file as "Dockerfile" too, so its case differs there.
+    assert ("container image without digest", "dockerfile-only/dockerfile:1") in {
+        (rule, where.lower()) for rule, where in blocks
+    }
     # Stage alias `alpine` (lines 8 & 11) and `scratch` (line 12) are not flagged.
     assert not any(
         w.endswith(("Dockerfile:8", "Dockerfile:11", "Dockerfile:12")) for _, w in blocks

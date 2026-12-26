@@ -6,8 +6,8 @@ run-name: Beta from ${{ inputs.commit || 'main' }}
 # users get.
 #
 # Started by hand or by an agent, never by a merge. Betas go out about once a
-# week, after the owner has said yes to a security review of what the beta
-# contains (docs/RELEASING.md). A beta per merge meant no beta ever got old
+# week, after a security review of what the beta contains, and a maintainer
+# approves each one at the pypi-beta environment (docs/RELEASING.md). A beta per merge meant no beta ever got old
 # enough to become a stable.
 #
 # One beta train: the next version is the latest stable bumped by the
@@ -61,6 +61,15 @@ jobs:
             exit 1
           fi
 
+          # One beta at a time. Two that wait or publish together could go out in
+          # the wrong order, and the higher number could hold the older code.
+          under_way=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yaml/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed") | .display_title | select(test("^Release v.*-beta\\."))')
+          if [ -n "$under_way" ]; then
+            echo "::error::Still publishing or waiting for approval: ${under_way//$'\n'/, }. Approve or reject it first"
+            exit 1
+          fi
+
           # The newest published release on main. The beta must contain it, and
           # add at least one PR with a release label. A tag whose release was
           # rejected or failed doesn't count: nobody got what it holds.
@@ -95,19 +104,33 @@ jobs:
             esac
           }
 
-          unshipped=$(bump_in "${last_tag:+${last_tag}..}$COMMIT")
-          if [ -z "$unshipped" ]; then
-            echo "::error::No PR with a release label merged since ${last_tag:-the beginning}: nothing to ship"
-            exit 1
-          fi
-
           latest_stable=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' \
             | { grep -v '-' || true; } \
             | sort -V \
             | tail -1)
+
+          # A stable made from an older beta: beta users have newer code than it,
+          # but the stable has the higher version, so they are offered older code
+          # until the next beta. That one ships even when nothing new merged.
+          overtaken=false
+          if [[ "$last_tag" == *-beta.* ]] && [ -n "$latest_stable" ]; then
+            last_base="${last_tag%-beta.*}"
+            if [ "$(printf '%s\n%s\n' "$last_base" "$latest_stable" | sort -V | tail -1)" = "$latest_stable" ] \
+              && ! git merge-base --is-ancestor "$last_tag" "$latest_stable"; then
+              overtaken=true
+            fi
+          fi
+
+          unshipped=$(bump_in "${last_tag:+${last_tag}..}$COMMIT")
+          if [ -z "$unshipped" ] && [ "$overtaken" = "false" ]; then
+            echo "::error::No PR with a release label merged since ${last_tag:-the beginning}: nothing to ship"
+            exit 1
+          fi
+
           # From every PR since the stable, not just the last beta, so a train
           # that already holds a feature stays a minor.
           bump=$(bump_in "${latest_stable:+${latest_stable}..}$COMMIT")
+          bump="${bump:-patch}"
           echo "Bump since ${latest_stable:-the beginning}: ${bump}"
           latest_stable="${latest_stable:-v0.0.0}"
           latest_stable="${latest_stable#v}"

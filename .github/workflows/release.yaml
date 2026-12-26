@@ -116,14 +116,14 @@ jobs:
             exit 1
           fi
 
-          # A beta publishes from its own environment, without a reviewer: the
-          # owner says yes before auto-beta.yaml runs. It must exist with a
-          # branch limit, since GitHub creates a missing one with none.
+          # A beta publishes from its own environment, where either maintainer
+          # approves it. It must have a reviewer and a branch limit, since
+          # GitHub creates a missing one with neither.
           if [ "$is_stable" = "false" ]; then
             limited=$(gh api "repos/${GITHUB_REPOSITORY}/environments/pypi-beta" \
               --jq '.deployment_branch_policy != null' 2> /dev/null) || limited=false
-            if [ "$limited" != "true" ]; then
-              echo "::error::The pypi-beta environment must exist and be limited to main (docs/RELEASING.md)"
+            if [ "$limited" != "true" ] || ! has_reviewer pypi-beta; then
+              echo "::error::The pypi-beta environment needs a required reviewer and a limit to main (docs/RELEASING.md)"
               exit 1
             fi
           fi
@@ -237,9 +237,9 @@ jobs:
           if-no-files-found: error
 
   publish-pypi:
-    # A stable waits here for the owner's approval (the pypi environment's
-    # required reviewer). `just release` → Approve release shows what the
-    # release contains and approves it. A beta goes straight through.
+    # Waits here for an approval: a stable for the owner's (the pypi
+    # environment), a beta for either maintainer's (pypi-beta). `just release` →
+    # Approve release shows what the release contains and approves it.
     name: Publish aionanit to PyPI
     needs: [resolve, build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}

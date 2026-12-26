@@ -115,6 +115,12 @@ async def test_declining_leaves_the_gate_pending(gh: Any) -> None:
     assert fake.approved == []
 
 
+async def test_a_beta_is_approved_at_its_own_gate_only(gh: Any) -> None:
+    fake = gh("v1.2.0-beta.1", ["pypi-beta"])
+    await cli._approve_gates(cli.State(repo="o/r"), "v1.2.0-beta.1")
+    assert fake.approved == [["pypi-beta"]]
+
+
 async def test_approve_lists_a_waiting_release(gh: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = gh("v1.2.0", ["pypi"])
     monkeypatch.setattr(cli.Prompt, "ask", staticmethod(lambda *a, **k: "1"))
@@ -145,6 +151,7 @@ if [[ "$2" == */releases/tags/* ]]; then
 fi
 env="${2##*/}"
 var="GH_${env//-/_}"
+if [[ "$*" == *deployment_branch_policy* ]]; then var="${var}_limited"; fi
 answer="${!var}"
 if [ "$answer" = "missing" ]; then
   echo '{"message":"Not Found","status":"404"}'
@@ -205,7 +212,9 @@ def _bot_release(**changes: Any) -> dict[str, Any]:
 
 def test_release_yaml_resolves_when_its_own_release_exists(tmp_path: Path) -> None:
     release = json.dumps(_bot_release(immutable=False))
-    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi_beta="true", RELEASE=release)
+    code, out = _resolve_release(
+        tmp_path, "v1.2.0-beta.4", pypi_beta="2", pypi_beta_limited="true", RELEASE=release
+    )
     assert code == 0, out
     assert "tag=v1.2.0-beta.4" in out
 
@@ -222,7 +231,9 @@ def test_release_yaml_refuses_a_handmade_release_before_any_approval(
     tmp_path: Path, changes: dict[str, Any]
 ) -> None:
     release = json.dumps(_bot_release(**changes))
-    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi_beta="true", RELEASE=release)
+    code, out = _resolve_release(
+        tmp_path, "v1.2.0-beta.4", pypi_beta="2", pypi_beta_limited="true", RELEASE=release
+    )
     assert code == 1
     assert "was not published by this workflow" in out
     assert "tag=" not in out
@@ -230,7 +241,11 @@ def test_release_yaml_refuses_a_handmade_release_before_any_approval(
 
 def test_release_yaml_stops_when_it_cannot_check_for_a_release(tmp_path: Path) -> None:
     code, out = _resolve_release(
-        tmp_path, "v1.2.0-beta.4", pypi_beta="true", RELEASE_ERROR="Server Error 404 (HTTP 502)"
+        tmp_path,
+        "v1.2.0-beta.4",
+        pypi_beta="2",
+        pypi_beta_limited="true",
+        RELEASE_ERROR="Server Error 404 (HTTP 502)",
     )
     assert code == 1
     assert "Could not check for an existing release" in out
@@ -253,16 +268,22 @@ def test_release_yaml_fails_closed_without_a_pypi_reviewer(tmp_path: Path, pypi:
     assert "tag=" not in out
 
 
-@pytest.mark.parametrize("limited", ["missing", "false", ""])
-def test_release_yaml_refuses_a_beta_without_its_environment(tmp_path: Path, limited: str) -> None:
-    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi="1", pypi_beta=limited)
+@pytest.mark.parametrize(
+    ("reviewers", "limited"), [("missing", "missing"), ("0", "true"), ("", "true"), ("2", "false")]
+)
+def test_release_yaml_refuses_a_beta_without_its_gate(
+    tmp_path: Path, reviewers: str, limited: str
+) -> None:
+    code, out = _resolve_release(
+        tmp_path, "v1.2.0-beta.4", pypi="1", pypi_beta=reviewers, pypi_beta_limited=limited
+    )
     assert code == 1
-    assert "The pypi-beta environment must exist" in out
+    assert "The pypi-beta environment needs a required reviewer and a limit to main" in out
     assert "tag=" not in out
 
 
-def test_release_yaml_publishes_only_betas_without_a_reviewer(tmp_path: Path) -> None:
-    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi_beta="true")
+def test_release_yaml_publishes_a_beta_from_its_own_environment(tmp_path: Path) -> None:
+    code, out = _resolve_release(tmp_path, "v1.2.0-beta.4", pypi_beta="2", pypi_beta_limited="true")
     assert code == 0, out
     assert "is_stable=false" in out
     jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yaml").read_text())["jobs"]
@@ -793,6 +814,7 @@ def _next_beta(
     beta_repo: dict[str, str],
     commit: str,
     published: str = "v1.4.0 v1.5.0-beta.9",
+    runs: tuple[tuple[str, str], ...] = (),
 ) -> tuple[int, str]:
     """Run auto-beta.yaml's version step on the repo with a stubbed gh."""
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "auto-beta.yaml").read_text())
@@ -802,7 +824,15 @@ def _next_beta(
     bin_dir.mkdir()
     cases = "".join(f"{n}) echo '[\"{label}\"]' ;;\n" for n, label in BETA_LABELS.items())
     cases += f"repos/o/r/releases*) printf '%s\\n' {published} ;;\n"
-    (bin_dir / "gh").write_text(f'#!/bin/bash\ncase "$3" in\n{cases}*) exit 1 ;;\nesac\n')
+    listed = {"workflow_runs": [{"display_title": t, "status": st} for t, st in runs]}
+    (tmp_path / "runs.json").write_text(json.dumps(listed))
+    (bin_dir / "gh").write_text(
+        "#!/bin/bash\n"
+        'if [[ "$2" == repos/o/r/actions/workflows/release.yaml/runs* ]]; then\n'
+        f'  exec jq -r "$4" "{tmp_path}/runs.json"\n'
+        "fi\n"
+        f'case "$3" in\n{cases}*) exit 1 ;;\nesac\n'
+    )
     (bin_dir / "gh").chmod(0o755)
     output = tmp_path / "output"
     output.touch()
@@ -867,6 +897,82 @@ def test_a_tag_that_was_never_published_hides_no_changes(
     code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"])
     assert code == 0, out
     assert "tag=v1.5.0-beta.11\n" in out
+
+
+def test_a_beta_follows_a_stable_made_from_an_older_one(
+    tmp_path: Path, beta_repo: dict[str, str]
+) -> None:
+    # Beta users have beta.10 with PR 4, and are now offered a stable without it.
+    repo = Path(beta_repo["repo"])
+    _git(repo, "tag", "v1.5.0-beta.10", beta_repo["4"])
+    published = "v1.4.0 v1.5.0-beta.9 v1.5.0-beta.10"
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"], published)
+    assert code == 1, "the stable doesn't contain beta.10 yet, but beta.10 is the higher version"
+    assert "nothing to ship" in out
+
+    _git(repo, "tag", "v1.5.0", beta_repo["2"])
+    after = tmp_path / "after"
+    after.mkdir()
+    code, out = _next_beta(after, beta_repo, beta_repo["4"], published + " v1.5.0")
+    assert code == 0, out
+    assert "tag=v1.5.1-beta.1\n" in out
+
+
+def test_no_beta_for_a_stable_made_from_the_newest_one(
+    tmp_path: Path, beta_repo: dict[str, str]
+) -> None:
+    repo = Path(beta_repo["repo"])
+    _git(repo, "tag", "v1.5.0-beta.10", beta_repo["4"])
+    _git(repo, "tag", "-a", "-m", "v1.5.0", "v1.5.0", beta_repo["4"])
+    published = "v1.4.0 v1.5.0-beta.10 v1.5.0"
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"], published)
+    assert code == 1
+    assert "nothing to ship" in out
+
+
+@pytest.mark.parametrize("status", ["queued", "in_progress", "waiting"])
+def test_no_second_beta_while_one_is_under_way(
+    tmp_path: Path, beta_repo: dict[str, str], status: str
+) -> None:
+    runs = (("Release v1.5.0-beta.10", status), ("Release v1.5.0-beta.9", "completed"))
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"], runs=runs)
+    assert code == 1
+    assert "waiting for approval: Release v1.5.0-beta.10." in out
+    assert "tag=" not in out
+
+
+def test_a_finished_beta_or_a_waiting_stable_holds_nothing_back(
+    tmp_path: Path, beta_repo: dict[str, str]
+) -> None:
+    runs = (("Release v1.5.0-beta.9", "completed"), ("Release v1.4.0", "waiting"))
+    code, out = _next_beta(tmp_path, beta_repo, beta_repo["4"], runs=runs)
+    assert code == 0, out
+
+
+def test_the_beta_is_the_commit_that_was_asked_for(tmp_path: Path) -> None:
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "auto-beta.yaml").read_text())
+    steps = {s.get("name"): s for s in workflow["jobs"]["beta-release"]["steps"]}
+    # The reviewed commit goes in, and what the version step checked gets the tag.
+    assert steps["Compute the next beta"]["env"]["COMMIT"] == "${{ inputs.commit || github.sha }}"
+    tag_step = steps["Tag the commit"]
+    assert tag_step["env"]["SHA"] == "${{ steps.version.outputs.sha }}"
+    assert tag_step["env"]["TAG"] == "${{ steps.version.outputs.tag }}"
+    (tmp_path / "gh").write_text(f'#!/bin/bash\necho "$*" > "{tmp_path}/call"\n')
+    (tmp_path / "gh").chmod(0o755)
+    subprocess.run(
+        ["bash", "-e", "-c", tag_step["run"]],
+        env={
+            "PATH": f"{tmp_path}:/usr/bin:/bin",
+            "GITHUB_REPOSITORY": "o/r",
+            "TAG": "v1.5.0-beta.10",
+            "SHA": "a" * 40,
+            "GITHUB_SHA": "b" * 40,
+        },
+        check=True,
+    )
+    assert (tmp_path / "call").read_text().split() == [
+        "api", "repos/o/r/git/refs", "-f", "ref=refs/tags/v1.5.0-beta.10", "-f", f"sha={'a' * 40}",
+    ]  # fmt: skip
 
 
 def test_a_merge_does_not_start_a_beta() -> None:

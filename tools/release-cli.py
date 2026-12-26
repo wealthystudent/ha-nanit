@@ -47,6 +47,7 @@ RELEASE_WORKFLOW = "release.yaml"
 RELEASE_RUN_NAME = "Release {tag}"  # run-name in release.yaml
 STABLE_ENVIRONMENT = "release-stable"
 PUBLISH_ENVIRONMENT = "pypi"  # every stable waits here for the owner
+BETA_ENVIRONMENT = "pypi-beta"  # every beta waits here for either maintainer
 SOAK_DAYS = 5  # how long a beta is out before it is offered as a stable
 GATE_WAIT_SECONDS = 15 * 60  # the pypi gate opens after the CI gate and build
 MAIN_BRANCH = "main"
@@ -456,7 +457,9 @@ def build_menu(state: State) -> list[MenuItem]:
         items.append(MenuItem("s", "Release stable", "ship to production", "release_stable"))
 
     if state.is_admin:
-        items.append(MenuItem("a", "Approve release", "publish a stable that waits", "approve"))
+        items.append(
+            MenuItem("a", "Approve release", "publish a beta or stable that waits", "approve")
+        )
 
     items.append(MenuItem("v", "View releases", "release history & status", "view_releases"))
     items.append(MenuItem("r", "Retry pipeline", "re-trigger failed release workflow", "retry"))
@@ -962,14 +965,16 @@ async def _approve(
 
 
 async def _approve_gates(state: State, tag: str, wanted: set[str] | None = None) -> None:
-    """Approve each gate of the stable run just dispatched for tag, as it opens.
+    """Approve each gate of the run just dispatched for tag, as it opens.
 
-    It waits at release-stable before its CI gate, then at pypi after the
-    build, so the second gate opens minutes after the first.
+    A stable waits at release-stable before its CI gate, then at pypi after the
+    build, so the second gate opens minutes after the first. A beta waits once,
+    at pypi-beta after the build.
     """
     title = RELEASE_RUN_NAME.format(tag=tag)
     if wanted is None:
-        wanted = {PUBLISH_ENVIRONMENT, STABLE_ENVIRONMENT}
+        stable = STABLE_RE.match(tag)
+        wanted = {PUBLISH_ENVIRONMENT, STABLE_ENVIRONMENT} if stable else {BETA_ENVIRONMENT}
         if not await _show_contents(tag):
             console.print(f"  [yellow]{tag} left pending. Approve it from the Actions tab.[/]")
             return
@@ -1007,7 +1012,7 @@ async def _approve_gates(state: State, tag: str, wanted: set[str] | None = None)
 
 
 async def action_approve(state: State) -> None:
-    """Approve a stable that waits at a gate."""
+    """Approve a beta or stable that waits at a gate."""
     with console.status("  [bold]Looking for waiting releases..."):
         runs = [r for r in await _release_runs() if r["status"] == "waiting"]
         waiting = [(r, await _pending(state, r["databaseId"])) for r in runs]
@@ -1100,8 +1105,7 @@ async def action_retry(state: State) -> None:
     if not Confirm.ask(f"  Re-run {RELEASE_WORKFLOW} for [bold]{tag}[/]?"):
         return
 
-    # A beta has no gate to approve.
-    if await _dispatch(tag) and state.is_admin and STABLE_RE.match(tag):
+    if await _dispatch(tag) and state.is_admin:
         await _approve_gates(state, tag)
 
 

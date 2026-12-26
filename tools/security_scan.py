@@ -477,7 +477,9 @@ def parse_file_patch(patch: str, f: FileDiff) -> None:
 def read_diff(repo: Path, base: str, head: str) -> dict[str, FileDiff]:
     common = ["--no-ext-diff", "--no-textconv", "--no-color", "--find-renames"]
     files = parse_raw(git(repo, "diff", *common, "--raw", "--full-index", "-z", base, head))
-    parse_numstat(git(repo, "diff", *common, "--numstat", "-z", base, head), files)
+    # Same context as the patches below: git can pair lines differently with
+    # another, and then the counts differ for the same change.
+    parse_numstat(git(repo, "diff", *common, "-U0", "--numstat", "-z", base, head), files)
     for f in files.values():
         if f.new_mode in {"120000", "160000"}:
             continue

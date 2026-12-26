@@ -270,7 +270,9 @@ def live_text(testing: str) -> str:
     outside = split_fences(testing)[0]
     if heading := LIVE_HEADING_RE.search(outside):
         rest = outside[heading.end() :]
-        return re.split(r"^#", rest, maxsplit=1, flags=re.M)[0].strip()
+        # Ends at the next heading of its level or above: "#212 ..." is text, and
+        # "#### Setup" divides the live test itself.
+        return re.split(r"^#{1,3}\s", rest, maxsplit=1, flags=re.M)[0].strip()
     match = LIVE_RE.search(outside)
     return match.group(1).strip() if match else ""
 
@@ -321,7 +323,7 @@ def pr_body_problems(
 
     if not live_text(testing):
         errors.append(
-            "'Live test:' under '## How I tested this' is empty. Say what you ran against a "
+            "'### Live test' under '## How I tested this' is empty. Say what you ran against a "
             "real Home Assistant and what you saw, or write 'not tested live' and why. "
             "`just verify` lists what this change needs."
         )

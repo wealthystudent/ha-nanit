@@ -115,13 +115,13 @@ def test_template_fails_with_every_missing_part() -> None:
     errors, warnings = verify.pr_body_problems("chore: x", template, [], "someone", [HEAD])
     text = " ".join(errors)
     assert "'## AI use' is missing or empty" in text
-    assert "'Live test:'" in text
+    assert "'### Live test'" in text
     assert any("no `just verify` receipt" in w for w in warnings)
 
 
 def test_live_test_must_say_something() -> None:
     errors, _ = problems(body(live=""))
-    assert any("'Live test:'" in e for e in errors)
+    assert any("'### Live test'" in e for e in errors)
     assert problems(body(live="not tested live: no camera here"))[0] == []
 
 
@@ -145,7 +145,7 @@ def test_filled_in_template_passes() -> None:
         .replace("## AI use\n", "## AI use\n\nnone\n")
         .replace("unchanged. -->\n", "unchanged. -->\n\n" + RECEIPT + "\n")
     )
-    assert any("'Live test:'" in e for e in problems(filled)[0])
+    assert any("'### Live test'" in e for e in problems(filled)[0])
     # Written under the template's comment, as prose or as a list.
     for live in ("Ran it in just dev; the sensor shows 22 °C.", "- just dev\n- sensor shows 22 °C"):
         text = filled.replace("\n-->\n\n<!-- Run", f"\n-->\n\n{live}\n\n<!-- Run", 1)
@@ -155,9 +155,14 @@ def test_filled_in_template_passes() -> None:
 
 def test_empty_live_test_is_not_filled_by_a_later_line() -> None:
     errors, _ = problems(body(live="\n\nScreenshots below."))
-    assert any("'Live test:'" in e for e in errors)
+    assert any("'### Live test'" in e for e in errors)
     errors, _ = problems(body().replace("**Live test:** ", "### Live test\n\n### Notes\n"))
-    assert any("'Live test:'" in e for e in errors)
+    assert any("'### Live test'" in e for e in errors)
+
+
+@pytest.mark.parametrize("live", ["#212 no longer freezes in just dev.", "#### Setup\n\njust dev"])
+def test_live_test_may_start_with_an_issue_or_a_sub_heading(live: str) -> None:
+    assert problems(body().replace("**Live test:** ", f"### Live test\n\n{live}\n\n", 1))[0] == []
 
 
 def test_receipt_from_another_commit_only_warns() -> None:
@@ -193,7 +198,7 @@ def test_result_outside_the_receipt_block_does_not_count() -> None:
 def test_live_label_inside_a_code_block_does_not_count() -> None:
     text = body(live="").replace(RECEIPT, "```\nLive test: fake\n```\n" + RECEIPT)
     errors, _ = problems(text)
-    assert any("'Live test:'" in e for e in errors)
+    assert any("'### Live test'" in e for e in errors)
 
 
 def test_receipt_must_be_in_a_closed_code_block() -> None:
@@ -207,7 +212,7 @@ def test_longer_fences_work() -> None:
     text = body().replace("```text", "````text").replace("result: pass\n```", "result: pass\n````")
     assert problems(text) == ([], [])
     hidden = body(live="").replace(RECEIPT, "````\nLive test: fake\n```\n````\n" + RECEIPT)
-    assert any("'Live test:'" in e for e in problems(hidden)[0])
+    assert any("'### Live test'" in e for e in problems(hidden)[0])
 
 
 def test_local_run_only_warns_about_a_failed_receipt() -> None:

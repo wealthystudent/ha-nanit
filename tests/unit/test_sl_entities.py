@@ -1348,6 +1348,10 @@ def _night_light_entity(
             connection=ConnectionInfo(state=ConnectionState.CONNECTED),
         )
     coordinator = _push_coordinator(state)
+    # No camera_ips option configured, so the night light uses the cloud path
+    # these tests assert on. (A real entry.options is a dict; a bare MagicMock
+    # would look like a configured camera IP and take the local-socket path.)
+    coordinator.config_entry.options = {}
     camera = MagicMock(uid="cam_1")
     camera.async_set_control = AsyncMock()
     camera.async_set_settings = AsyncMock()

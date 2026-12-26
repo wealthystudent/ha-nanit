@@ -24,12 +24,15 @@ from homeassistant.util.color import (
 
 from aionanit import NanitCamera
 from aionanit.models import CameraState, NightLightState
+from aionanit.rest import NANIT_API_HEADERS
 
 from . import NanitConfigEntry
 from .aionanit_sl.exceptions import NanitTransportError
-from .const import DOMAIN
+from .const import CONF_CAMERA_IPS, DOMAIN
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
 from .entity import NanitEntity, NanitSoundLightEntity
+from .local_control import NanitLocalControlError, async_set_night_light
+from .sl_discovery import make_local_host_resolver
 
 PARALLEL_UPDATES = 0
 
@@ -181,10 +184,12 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
         self.async_write_ha_state()
 
         try:
-            if ATTR_BRIGHTNESS in kwargs:
-                device_val = int(brightness_to_value(_BRIGHTNESS_SCALE, kwargs[ATTR_BRIGHTNESS]))
-                await self._camera.async_set_settings(night_light_brightness=device_val)
-            await self._camera.async_set_control(night_light=NightLightState.ON)
+            device_val = (
+                int(brightness_to_value(_BRIGHTNESS_SCALE, kwargs[ATTR_BRIGHTNESS]))
+                if ATTR_BRIGHTNESS in kwargs
+                else None
+            )
+            await self._async_write_night_light(on=True, device_brightness=device_val)
         except Exception:
             _LOGGER.warning("Failed to turn on night light, reverting state")
             self._attr_is_on = previous_on
@@ -203,13 +208,70 @@ class NanitNightLight(NanitEntity, RestoreEntity, LightEntity):
         self.async_write_ha_state()
 
         try:
-            await self._camera.async_set_control(night_light=NightLightState.OFF)
+            await self._async_write_night_light(on=False)
         except Exception:
             _LOGGER.warning("Failed to turn off night light, reverting state")
             self._attr_is_on = previous_on
             self._command_is_on = None
             self.async_write_ha_state()
             raise
+
+    async def _async_write_night_light(
+        self, *, on: bool, device_brightness: int | None = None
+    ) -> None:
+        """Apply a night-light change: try the local socket, then the cloud.
+
+        Nanit's cloud relay silently drops ``PUT_CONTROL`` for shared /
+        ``local_only`` accounts, so cloud control times out for them — but it
+        works for accounts with remote control, so it stays the fallback.
+
+        The camera's LAN IP is found automatically: the camera advertises an
+        ``_http._tcp.local.`` mDNS service carrying its uid (the same way the
+        Sound & Light machine does), which ``sl_discovery`` resolves via HA's
+        zeroconf. A ``camera_ips`` option is honoured first as a manual
+        override for networks where mDNS does not cross to HA. Control is then
+        sent over the camera's local socket using a uc_token minted from the
+        account token; ``async_set_night_light`` retries a transiently busy
+        slot (the camera exposes only a slot or two, shared with the Nanit app
+        and Home display). If the camera can't be reached locally, it falls
+        back to the cloud relay.
+        """
+        entry = self.coordinator.config_entry
+        camera_ip = (entry.options.get(CONF_CAMERA_IPS) or {}).get(self._camera.uid)
+        if not camera_ip:
+            try:
+                camera_ip = await make_local_host_resolver(self.hass)(self._camera.uid)
+            except Exception:  # noqa: BLE001 (discovery is best-effort)
+                camera_ip = None
+
+        token_manager = entry.runtime_data.hub.client.token_manager
+        if camera_ip and token_manager is not None:
+            client = entry.runtime_data.hub.client
+            try:
+                access_token = await token_manager.async_get_access_token()
+                await async_set_night_light(
+                    client.rest_client.session,
+                    client.rest_client.base_url,
+                    access_token,
+                    self._camera.uid,
+                    camera_ip,
+                    on=on,
+                    brightness_device=device_brightness,
+                    api_headers=NANIT_API_HEADERS,
+                )
+                return
+            except NanitLocalControlError as err:
+                _LOGGER.warning(
+                    "Local night-light control failed for %s (%s); falling back to cloud",
+                    self._camera.uid,
+                    err,
+                )
+
+        if device_brightness is not None:
+            await self._camera.async_set_settings(night_light_brightness=device_brightness)
+        await self._camera.async_set_control(
+            night_light=NightLightState.ON if on else NightLightState.OFF
+        )
 
 
 class NanitSoundLightLight(NanitSoundLightEntity, LightEntity):

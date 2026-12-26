@@ -117,7 +117,11 @@ The release workflow also refuses:
 - a tag whose GitHub release was not created by `github-actions[bot]`, or whose
   `nanit.zip` it did not upload. This is checked before anyone is asked to
   approve, and again before the release is edited. A draft made by hand for the
-  tag also stops the last step: delete the draft, then retry.
+  tag also stops the last step: delete the draft, then retry. These release
+  checks are accident guards rather than a hard boundary against write access:
+  anyone with write access can still push a branch with a workflow that
+  publishes a GitHub release as `github-actions[bot]` (PyPI stays gated to
+  `main` by its environments).
 
 ## Release notes
 
@@ -179,4 +183,4 @@ The guarantees above depend on these settings. Only admins can change them.
 | Code scanning | CodeQL default setup, extended queries | Flags injection, unsafe deserialization and workflow problems on every PR and on `main`. |
 | Actions | "Allow GitHub Actions to create and approve pull requests" off | No workflow can approve its own PR. |
 | PyPI trusted publishers for `aionanit` | Workflow `release.yaml`, environments `pypi` and `pypi-beta` | No long-lived PyPI token exists. |
-| Collaborators | Write (a personal-account repo has no finer roles) | Merge reviewed PRs, label, start betas and retry. Settings, stable tags, stable releases and CODEOWNERS owner paths stay with the owner (note GitHub `Write` still permits direct Release API calls on existing unreleased tags, unprotected non-`v*` tags, and the older mutable releases). |
+| Collaborators | Write (a personal-account repo has no finer roles) | Merge reviewed PRs, label, start betas and retry. Settings, stable tags, stable releases and CODEOWNERS owner paths stay with the owner (note GitHub `Write` still permits creating new `v*-beta.*` tags, direct Release API calls on existing unreleased tags, unprotected non-`v*` tags, and the older mutable releases). |

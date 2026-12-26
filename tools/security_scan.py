@@ -61,8 +61,8 @@ REVIEW = "review"
 
 # What builds, tests, releases or reviews the code. A change here runs on
 # CI, on a reviewer's machine or in the release, not only in Home Assistant.
-# .github/CODEOWNERS gives the same paths to the owner (a test keeps them in
-# sync).
+# .github/CODEOWNERS gives the same paths to the maintainers (a test keeps them
+# in sync).
 SENSITIVE = [
     ".github/*",
     "tools/*",
@@ -70,6 +70,9 @@ SENSITIVE = [
     "dev/*",
     "justfile",
     "pyproject.toml",
+    "setup.cfg",
+    "mypy.ini",
+    ".mypy.ini",
     "uv.lock",
     ".python-version",
     ".pre-commit-config.yaml",
@@ -77,6 +80,8 @@ SENSITIVE = [
     ".gitmodules",
     "*.npmrc",
     "packages/aionanit/pyproject.toml",
+    "packages/aionanit/setup.py",
+    "packages/aionanit/setup.cfg",
     "frontend/package.json",
     "frontend/package-lock.json",
     "frontend/rollup.config.*",
@@ -87,6 +92,7 @@ SENSITIVE = [
     "AGENTS.md",
     "CLAUDE.md",
     "docs/SECURITY_AUDIT_CHECKLIST.md",
+    "docs/VERIFYING.md",
     "SECURITY.md",
     "*conftest.py",
 ]

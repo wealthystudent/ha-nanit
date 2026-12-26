@@ -86,10 +86,11 @@ to release it with `just release`. An agent never does that step.
 
 | Action | Who | Enforced by |
 |--------|-----|-------------|
-| Merge PRs, retry pipelines | Collaborators, once a code owner who didn't write the PR approves it | Write access, branch ruleset, `.github/CODEOWNERS` |
+| Merge PRs, retry pipelines | Collaborators, once someone who didn't write the PR approves it | Write access, branch ruleset |
 | Start a beta | Agents and collaborators | Write access. Only commits on `main` can ship, one beta at a time |
 | Publish a beta to PyPI and HACS | Either maintainer | `pypi-beta` environment, both are required reviewers and one approval is enough |
-| Approve changes to CI, tooling, dependencies and agent rules | Owner | `.github/CODEOWNERS` |
+| Approve changes to CI, tooling and dependencies | The maintainer who didn't write them | `.github/CODEOWNERS` |
+| Approve changes to the agent rules (`AGENTS.md`) | Owner | `.github/CODEOWNERS` |
 | Create stable tags `vX.Y.Z` (annotated, signed) | Owner | Tag ruleset (beta tags are excluded; `auto-beta.yaml` creates lightweight beta tags on signed commits) |
 | Publish a stable release via `release.yaml` to PyPI and HACS | Owner | `release-stable` and `pypi` environments, owner is the required reviewer |
 | Publish to PyPI at all | Only `release.yaml` on `main` | PyPI trusted publishing + `pypi` and `pypi-beta` environments limited to `main` |
@@ -116,7 +117,11 @@ The release workflow also refuses:
 - a tag whose GitHub release was not created by `github-actions[bot]`, or whose
   `nanit.zip` it did not upload. This is checked before anyone is asked to
   approve, and again before the release is edited. A draft made by hand for the
-  tag also stops the last step: delete the draft, then retry.
+  tag also stops the last step: delete the draft, then retry. These release
+  checks are accident guards rather than a hard boundary against write access:
+  anyone with write access can still push a branch with a workflow that
+  publishes a GitHub release as `github-actions[bot]` (PyPI stays gated to
+  `main` by its environments).
 
 ## Release notes
 
@@ -168,7 +173,7 @@ The guarantees above depend on these settings. Only admins can change them.
 | Setting | Value | Why |
 |---------|-------|-----|
 | Merge methods | Squash only, title = PR title, body = PR body | Commits on `main` are GitHub-signed squashes. Release notes find PRs by the `(#N)` squash suffix. |
-| Branch ruleset on `main` | Signed commits, PR required with 1 approval and code owner review, approval of the last push, stale approvals dismissed, required checks `CI OK` and `PR Metadata` (`Security Scan` runs on every PR); admin bypass only through a PR | Nothing reaches `main` that someone other than its author didn't review and CI didn't test, and neither maintainer merges alone. `PR Metadata` also names unverified commits, which the ruleset would block without saying why. |
+| Branch ruleset on `main` | Signed commits, PR required with 1 approval and code owner review, approval of the last push, stale approvals dismissed, required checks `CI OK` and `PR Metadata` (`Security Scan` runs on every PR); admin bypass only through a PR | Nothing reaches `main` without a review by someone other than its author and a CI run. That can be the owner's review agent on a maintainer's own PR ([its limits](VERIFYING.md#the-review-agent)). `PR Metadata` also names unverified commits, which the ruleset would block without saying why. |
 | Tag ruleset "only wealthy" (exists) | All tags: no deletion, no update, no force push, signed; admin bypass | A published version can never be moved and rebuilt from different code. Beta tags created by `auto-beta.yaml` are lightweight refs to signed commits; stable tags are signed annotated tags. |
 | Tag ruleset for stable tags | Restrict creation of `refs/tags/v*`, excluding `refs/tags/v*-beta.*`; admin bypass | Only the owner can cut a stable tag. Beta tags stay open for auto-beta. |
 | Immutable releases | On | A published release's zip and tag can't be swapped afterwards, by a person or a workflow token. `v1.14.2` is immutable, everything else published before `v1.15.0-beta.21` is not. |
@@ -178,4 +183,4 @@ The guarantees above depend on these settings. Only admins can change them.
 | Code scanning | CodeQL default setup, extended queries | Flags injection, unsafe deserialization and workflow problems on every PR and on `main`. |
 | Actions | "Allow GitHub Actions to create and approve pull requests" off | No workflow can approve its own PR. |
 | PyPI trusted publishers for `aionanit` | Workflow `release.yaml`, environments `pypi` and `pypi-beta` | No long-lived PyPI token exists. |
-| Collaborators | Write (a personal-account repo has no finer roles) | Merge reviewed PRs, label, start betas and retry. Settings, stable tags, stable releases and CODEOWNERS owner paths stay with the owner (note GitHub `Write` still permits direct Release API calls on existing unreleased tags, unprotected non-`v*` tags, and the older mutable releases). |
+| Collaborators | Write (a personal-account repo has no finer roles) | Merge reviewed PRs, label, start betas and retry. Settings, stable tags, stable releases and CODEOWNERS owner paths stay with the owner (note GitHub `Write` still permits creating new `v*-beta.*` tags, direct Release API calls on existing unreleased tags, unprotected non-`v*` tags, and the older mutable releases). |

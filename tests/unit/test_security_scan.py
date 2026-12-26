@@ -450,14 +450,26 @@ def test_the_scanner_never_flags_itself() -> None:
     assert not scan.homoglyphs(text)
 
 
-def test_codeowners_gives_every_sensitive_path_to_the_owner() -> None:
-    owner_only: list[str] = []
+def test_codeowners_gives_every_sensitive_path_to_the_maintainers() -> None:
+    owners: dict[str, list[str]] = {}
     for line in (ROOT / ".github" / "CODEOWNERS").read_text().splitlines():
         parts = line.split()
-        if parts and not parts[0].startswith("#") and parts[1:] == ["@wealthystudent"]:
-            owner_only.append(parts[0].lstrip("/").rstrip("/").replace("**/", "*"))
-    expected = [p.removesuffix("/*") for p in scan.SENSITIVE]
-    assert sorted(owner_only) == sorted(expected)
+        if parts and not parts[0].startswith("#"):
+            owners[parts[0].lstrip("/").rstrip("/").replace("**/", "*")] = parts[1:]
+    assert all(owners.values()), "a line without an owner takes its path back out"
+    assert sorted(owners) == sorted(p.removesuffix("/*") for p in scan.SENSITIVE)
+    # A path with one owner blocks that owner's own PRs. Only the agent rules are.
+    assert {p for p, who in owners.items() if len(who) == 1} == {"AGENTS.md", "CLAUDE.md"}
+
+
+@pytest.mark.parametrize(
+    "path", ["tools/nanit-login.py", "packages/aionanit/setup.py", "mypy.ini", "dev/x.yml"]
+)
+def test_a_new_file_that_a_build_or_a_maintainer_would_run_is_flagged(
+    repo: Repo, path: str
+) -> None:
+    repo.write(path, "x = 1\n")
+    assert path in [f.path for f in repo.findings() if f.rule == "sensitive path"]
 
 
 def test_a_bare_cr_cannot_hide_half_a_modified_line(repo: Repo) -> None:

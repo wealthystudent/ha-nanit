@@ -107,7 +107,7 @@ them.
 | `Security Scan` | what the PR adds, read as data by the base branch's `tools/security_scan.py`: fails on hidden Unicode, packages from outside PyPI or npm, a locked hash that changed without a version bump, binaries, symlinks and `.pth` files; lists everything else a reviewer must read in its job summary | informational (runs on every PR) |
 | `PR Metadata` | conventional title, `## Changelog`, `## How I tested this` with a filled-in live test and a receipt that passed, `## AI use`, every commit verified by GitHub, no AI co-author trailers | yes |
 
-PRs from bots (Dependabot) skip the testing and AI use sections, and so do
+PRs from Dependabot skip the testing and AI use sections, and so do
 PRs opened before these rules (up to #226). Their commits still have to be
 verified. `PR Metadata` runs the checker from the PR's base branch, so a PR
 that changes `tools/verify.py` is checked by the rules it would replace.
@@ -142,5 +142,34 @@ verify branch` before you push instead.
   `just dev` run the PR's code as you, with your GitHub token and Home
   Assistant in reach. Run them only after the diff is read, and never start
   an agent inside a PR checkout whose `.claude/` or hooks you haven't read.
-- `main` needs an approval from a code owner who didn't write the PR, and
-  the paths `.github/CODEOWNERS` gives the owner need the owner.
+- `main` needs an approval from someone who didn't write the PR, and the
+  paths in `.github/CODEOWNERS` need it from an owner of the path.
+
+### The review agent
+
+@wealthystudent's agents act on GitHub as the App `ha-nanit-agent`. They review
+every PR, but the App's approval has limits:
+
+- **It approves only PRs written by a maintainer.** Everyone else's PR,
+  Dependabot's included, needs a maintainer's approval. The agent reviews it,
+  asks for changes and says when it looks ready.
+- **It never approves its own PRs.** Those need a maintainer.
+- **It never stands in for a maintainer on the paths in `.github/CODEOWNERS`.**
+- **It approves only when `Security Scan` is green** on that commit, along with
+  the required checks. A red scan waits for a maintainer.
+- **It never approves a release**, beta or stable.
+
+@wealthystudent doesn't confirm each approval, so read one from the App as an
+agent's review and not as theirs. An approval from @wealthystudent's own account
+is theirs.
+
+GitHub enforces the second and third of these, and enforces the last at the
+release environments (`pypi`, `pypi-beta`, `release-stable`). With write access
+to contents, the App could still create a GitHub release or a new beta tag
+directly, the same as any collaborator with write access (see the
+[collaborators note in RELEASING.md](RELEASING.md#repository-settings-owner)).
+The others are rules the agents follow. The App is installed on this repository
+only, with write access to contents, pull requests, issues and actions, and read
+access to checks. It has no access to settings, secrets, environments or
+workflow files. @wealthystudent can suspend it at any time under **Settings →
+GitHub Apps**.

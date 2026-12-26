@@ -24,10 +24,11 @@ The latest stable release and the current beta get security fixes.
 - Commits on `main` and stable release tags are signed, and tags can't be
   moved or deleted. Beta tags (`vX.Y.Z-beta.N`) are lightweight refs pointing
   to signed commits on `main` rather than annotated signed tags.
-- Official workflow publishes wait for owner approval at the `pypi`
-  environment: `aionanit` goes to PyPI through trusted publishing (no stored
-  token), and `release.yaml` publishes the integration zip HACS installs to an
-  immutable GitHub release. GitHub `Write` collaborators still have API
+- A stable release waits for the owner's approval at the `release-stable` and
+  `pypi` environments. A beta gets a security review and waits for either
+  maintainer's approval at `pypi-beta`. `aionanit` goes to PyPI through trusted
+  publishing (no stored token), and `release.yaml` publishes the integration zip
+  HACS installs to an immutable GitHub release. GitHub `Write` collaborators still have API
   permission to create GitHub releases directly on existing unreleased tags or
   unprotected non-`v*` tags, and to edit assets on older mutable releases.
 

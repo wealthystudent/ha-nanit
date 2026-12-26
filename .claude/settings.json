@@ -23,6 +23,7 @@
       "Bash(gh issue list *)"
     ],
     "ask": [
+      "Bash(gh workflow run *)",
       "Bash(gh pr merge *)",
       "Edit(/AGENTS.md)"
     ],
@@ -34,7 +35,8 @@
       "Bash(gh release edit *)",
       "Bash(gh release upload *)",
       "Bash(gh release delete *)",
-      "Bash(gh workflow run *)",
+      "Bash(gh workflow run *release.yaml*)",
+      "Bash(gh workflow run *Release*)",
       "Bash(gh run rerun *)",
       "Bash(gh pr merge *--admin*)",
       "Bash(git tag -a *)",

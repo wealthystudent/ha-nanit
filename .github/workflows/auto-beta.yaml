@@ -1,25 +1,26 @@
-name: Auto Beta Release
+name: Beta Release
+run-name: Beta from ${{ inputs.commit || 'main' }}
 
-# Merging a PR labelled release:patch|minor|major publishes a beta: this tags
-# the merge commit and dispatches release.yaml, which gates, publishes to
-# PyPI and creates the GitHub pre-release that HACS beta users get.
+# Cuts a beta from a commit on main: tags it and dispatches release.yaml, which
+# gates, publishes to PyPI and creates the GitHub pre-release that HACS beta
+# users get.
+#
+# Started by hand or by an agent, never by a merge. Betas go out about once a
+# week, after a security review of what the beta contains, and a maintainer
+# approves each one at the pypi-beta environment (docs/RELEASING.md). A beta per merge meant no beta ever got old
+# enough to become a stable.
 #
 # One beta train: the next version is the latest stable bumped by the
 # largest release label among all PRs merged since that stable, and never
 # lower than a beta already in flight. A patch merged while v1.13.0-beta.2
 # exists becomes v1.13.0-beta.3, not v1.12.3-beta.1.
-#
-# Taking the bump from every PR since the stable (not just this one) means a
-# run cancelled by a burst of merges loses nothing: the next run publishes
-# a beta that contains the cancelled PR and honours its label.
-
-# Runs on the push to main that a merge makes, not on the PR event: a PR from a
-# fork gets a read-only token under pull_request, so tagging failed with a 403.
-# A push always has the write token. The merged PR is found from the "(#N)" in
-# the squash commit subject, the same way earlier PRs in the train are.
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: "Full SHA of the reviewed commit on main (empty: main's newest)"
+        required: false
+        type: string
 
 concurrency:
   group: auto-beta
@@ -30,78 +31,112 @@ permissions: {}
 jobs:
   beta-release:
     name: Create Beta Release
+    # Always main's copy of this file, never a branch's.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write # create the tag
       actions: write # dispatch release.yaml
-      pull-requests: read # labels of earlier PRs in the train
+      pull-requests: read # labels of the PRs in the train
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the merged PR for a release label
-        id: pr
+      - name: Compute the next beta
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
+          COMMIT: ${{ inputs.commit || github.sha }}
         run: |
-          release=false
-          n=$(git log -1 --format=%s "${SHA}" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p')
-          if [ -n "${n}" ]; then
-            labels=$(gh pr view "${n}" --repo "${GITHUB_REPOSITORY}" --json labels --jq '[.labels[].name]')
-            if grep -qE '"release:(patch|minor|major)"' <<< "${labels}"; then
-              release=true
+          set -euo pipefail
+          if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::'$COMMIT' is not a full commit SHA"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::$COMMIT is not on main"
+            exit 1
+          fi
+
+          # One beta at a time. Two that wait or publish together could go out in
+          # the wrong order, and the higher number could hold the older code.
+          under_way=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/release.yaml/runs?per_page=100" \
+            --jq '.workflow_runs[] | select(.status != "completed") | .display_title | select(test("^Release v.*-beta\\."))')
+          if [ -n "$under_way" ]; then
+            echo "::error::Still publishing or waiting for approval: ${under_way//$'\n'/, }. Approve or reject it first"
+            exit 1
+          fi
+
+          # The newest published release on main. The beta must contain it, and
+          # add at least one PR with a release label. A tag whose release was
+          # rejected or failed doesn't count: nobody got what it holds.
+          published=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          matches=()
+          for t in $published; do
+            if [[ "$t" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]]; then
+              matches+=(--match "$t")
+            fi
+          done
+          last_tag=""
+          if [ "${#matches[@]}" -gt 0 ]; then
+            last_tag=$(git describe --tags --abbrev=0 "${matches[@]}" origin/main 2> /dev/null || true)
+          fi
+          if [ -n "$last_tag" ] && ! git merge-base --is-ancestor "$last_tag" "$COMMIT"; then
+            echo "::error::$COMMIT is older than $last_tag"
+            exit 1
+          fi
+
+          # The largest release label among the PRs merged in a range. PRs are
+          # found from the "(#N)" that ends each squash commit's subject.
+          bump_in() {
+            local n labels=""
+            for n in $(git log --format=%s "$1" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p'); do
+              labels+=$(gh pr view "$n" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name]') || return 1
+            done
+            case "$labels" in
+              *'"release:major"'*) echo major ;;
+              *'"release:minor"'*) echo minor ;;
+              *'"release:patch"'*) echo patch ;;
+            esac
+          }
+
+          latest_stable=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' \
+            | { grep -v '-' || true; } \
+            | sort -V \
+            | tail -1)
+
+          # A stable made from an older beta: beta users have newer code than it,
+          # but the stable has the higher version, so they are offered older code
+          # until the next beta. That one ships even when nothing new merged.
+          overtaken=false
+          if [[ "$last_tag" == *-beta.* ]] && [ -n "$latest_stable" ]; then
+            last_base="${last_tag%-beta.*}"
+            if [ "$(printf '%s\n%s\n' "$last_base" "$latest_stable" | sort -V | tail -1)" = "$latest_stable" ] \
+              && ! git merge-base --is-ancestor "$last_tag" "$latest_stable"; then
+              overtaken=true
             fi
           fi
-          echo "release=${release}" >> "$GITHUB_OUTPUT"
-          echo "Merged PR: ${n:-none}, release label: ${release}"
 
-      - name: Determine bump from every labelled PR since the last stable
-        id: bump
-        if: steps.pr.outputs.release == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-        run: |
-          latest_stable=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' \
-            | { grep -v '-' || true; } \
-            | sort -V \
-            | tail -1)
-          range="${latest_stable:+${latest_stable}..}${SHA}"
-
-          labels=""
-          for n in $(git log --format=%s "${range}" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p'); do
-            labels+=$(gh pr view "${n}" --repo "${GITHUB_REPOSITORY}" --json labels --jq '[.labels[].name]')
-          done
-
-          if grep -q '"release:major"' <<< "${labels}"; then
-            type="major"
-          elif grep -q '"release:minor"' <<< "${labels}"; then
-            type="minor"
-          else
-            type="patch"
+          unshipped=$(bump_in "${last_tag:+${last_tag}..}$COMMIT")
+          if [ -z "$unshipped" ] && [ "$overtaken" = "false" ]; then
+            echo "::error::No PR with a release label merged since ${last_tag:-the beginning}: nothing to ship"
+            exit 1
           fi
-          echo "type=${type}" >> "$GITHUB_OUTPUT"
-          echo "Bump since ${latest_stable:-the beginning}: ${type}"
 
-      - name: Compute next beta version
-        id: version
-        if: steps.pr.outputs.release == 'true'
-        env:
-          BUMP: ${{ steps.bump.outputs.type }}
-        run: |
-          latest_stable=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' \
-            | { grep -v '-' || true; } \
-            | sort -V \
-            | tail -1)
+          # From every PR since the stable, not just the last beta, so a train
+          # that already holds a feature stays a minor.
+          bump=$(bump_in "${latest_stable:+${latest_stable}..}$COMMIT")
+          bump="${bump:-patch}"
+          echo "Bump since ${latest_stable:-the beginning}: ${bump}"
           latest_stable="${latest_stable:-v0.0.0}"
           latest_stable="${latest_stable#v}"
           IFS='.' read -r major minor patch <<< "${latest_stable}"
 
-          case "${BUMP}" in
+          case "${bump}" in
             patch) patch=$((patch + 1)) ;;
             minor) minor=$((minor + 1)); patch=0 ;;
             major) major=$((major + 1)); minor=0; patch=0 ;;
@@ -127,19 +162,20 @@ jobs:
           done
 
           tag="v${new}-beta.${beta_num}"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "Computed: ${tag}"
+          {
+            echo "tag=${tag}"
+            echo "sha=${COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Computed: ${tag} on ${COMMIT}"
 
-      - name: Tag merge commit
-        if: steps.pr.outputs.release == 'true'
+      - name: Tag the commit
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}
-          SHA: ${{ github.sha }}
+          SHA: ${{ steps.version.outputs.sha }}
         run: gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${SHA}"
 
       - name: Publish beta
-        if: steps.pr.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.version.outputs.tag }}

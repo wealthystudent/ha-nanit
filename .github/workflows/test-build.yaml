@@ -1,0 +1,68 @@
+name: Test Build
+
+# An installable copy of main and of every PR, so people can try a change
+# before the weekly beta (README, "Try a change before it's released").
+# Nothing is published: the build is an artifact of this run. For a PR it
+# holds the PR's own, possibly unreviewed, code.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "custom_components/**"
+      - "packages/aionanit/**"
+      - "tools/test_build.py"
+      - ".github/workflows/test-build.yaml"
+  pull_request:
+    paths:
+      - "custom_components/**"
+      - "packages/aionanit/**"
+      - "tools/test_build.py"
+      - ".github/workflows/test-build.yaml"
+
+concurrency:
+  group: test-build-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  build:
+    name: Test Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # For a PR this is the PR merged into main, which is what main would get.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        id: build
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          from="${PR:+pr${PR}}"
+          from="${from:-main}"
+          python3 -I tools/test_build.py out "${from}.g${SHA:0:7}"
+          echo "name=nanit-test-${from}-${SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: out
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Say how to install it
+        env:
+          URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          {
+            echo "### [Download this test build](${URL})"
+            echo
+            echo "You need to be signed in to GitHub. [How to install it, and how to go back](https://github.com/${GITHUB_REPOSITORY}#try-a-change-before-its-released)."
+          } >> "$GITHUB_STEP_SUMMARY"

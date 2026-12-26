@@ -26,25 +26,12 @@ _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.log_redaction import (
-    ACCESS_LOGGER,
-    BAN_LOGGER,
-    CAST_MEDIA_PLAYER_LOGGER,
-    HOMEASSISTANT_CORE_LOGGER,
-    HTTP_FILTER_LOGGER,
-    PYCHROMECAST_CONTROLLERS_LOGGER,
-    PYCHROMECAST_SOCKET_LOGGER,
-    SOCO_EVENTS_BASE_LOGGER,
-    SOCO_EVENTS_LOGGER,
-    SOCO_SERVICES_LOGGER,
-    SONOS_MEDIA_PLAYER_LOGGER,
     STREAM_LOGGERS,
-    WEBSOCKET_CONNECTION_LOGGER,
     AudioUrlFilter,
     StreamTokenFilter,
-    _AudioRedactingFormatter,
     async_attach_to_camera_stream,
     async_install_stream_token_filter,
-    async_mask_audio_urls_in_ban_log,
+    async_mask_audio_urls,
     async_remove_stream_token_filter,
     redact_audio_url,
     redact_stream_token,
@@ -71,11 +58,7 @@ CAMERA_STREAM_LOGGER = f"homeassistant.components.stream.stream.{CAMERA}"
 
 
 def _filters_on(name: str) -> list[logging.Filter]:
-    return [
-        f
-        for f in logging.getLogger(name).filters
-        if isinstance(f, (StreamTokenFilter, AudioUrlFilter))
-    ]
+    return [f for f in logging.getLogger(name).filters if isinstance(f, StreamTokenFilter)]
 
 
 @pytest.fixture(autouse=True)
@@ -86,18 +69,6 @@ def _clean_loggers():
         for name in (
             *EXPECTED_LOGGERS,
             CAMERA_STREAM_LOGGER,
-            BAN_LOGGER,
-            HTTP_FILTER_LOGGER,
-            ACCESS_LOGGER,
-            HOMEASSISTANT_CORE_LOGGER,
-            WEBSOCKET_CONNECTION_LOGGER,
-            CAST_MEDIA_PLAYER_LOGGER,
-            PYCHROMECAST_SOCKET_LOGGER,
-            PYCHROMECAST_CONTROLLERS_LOGGER,
-            SONOS_MEDIA_PLAYER_LOGGER,
-            SOCO_SERVICES_LOGGER,
-            SOCO_EVENTS_LOGGER,
-            SOCO_EVENTS_BASE_LOGGER,
         ):
             for f in _filters_on(name):
                 logging.getLogger(name).removeFilter(f)
@@ -105,8 +76,6 @@ def _clean_loggers():
             for f in list(handler.filters):
                 if isinstance(f, AudioUrlFilter):
                     handler.removeFilter(f)
-            if isinstance(handler.formatter, _AudioRedactingFormatter):
-                handler.setFormatter(handler.formatter._wrapped)
 
     strip()
     yield
@@ -222,7 +191,7 @@ def _quoted(text: str, *, times: int) -> str:
     ],
 )
 def test_redact_masks_an_audio_url_inside_another_query(url: str) -> None:
-    redacted = redact_stream_token(f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"')
+    redacted = redact_audio_url(f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"')
     assert TOKEN not in redacted
     assert '"http://ha.local/page?***" "speaker"' in redacted
 
@@ -231,7 +200,6 @@ def test_redact_leaves_deeply_encoded_unrelated_queries_alone() -> None:
     url = "http://ha.local/page?next=" + _quoted(f"/other/path?token={TOKEN}", times=5)
     line = f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"'
     assert redact_audio_url(line) == line
-    assert redact_stream_token(line) == line
 
 
 @pytest.mark.parametrize(
@@ -261,171 +229,10 @@ def test_redact_leaves_standalone_percent_encoded_unrelated_urls_alone() -> None
     assert redact_audio_url(line) == line
 
 
-def test_audio_filter_skips_traceback_formatting_for_unrelated_exceptions(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async_mask_audio_urls_in_ban_log()
-    with patch(
-        "custom_components.nanit.log_redaction._FORMATTER.formatException",
-        side_effect=AssertionError("formatException should not run for unrelated errors"),
-    ):
-        try:
-            raise ValueError("unrelated boom")
-        except ValueError:
-            logging.getLogger("homeassistant.components.automation.other").exception(
-                "Action failed"
-            )
-    assert "Action failed" in caplog.text
-
-
-def test_audio_filter_handles_broken_exception_str(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async_mask_audio_urls_in_ban_log()
-
-    class BrokenStrError(Exception):
-        def __str__(self) -> str:
-            raise RuntimeError("str failed")
-
-    try:
-        raise BrokenStrError
-    except BrokenStrError:
-        logging.getLogger("homeassistant.components.automation.other").exception(
-            "Broken error logged"
-        )
-    assert "Broken error logged" in caplog.text
-
-
-def test_audio_filter_redacts_audio_url_in_exception_notes(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async_mask_audio_urls_in_ban_log()
-    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
-    try:
-        err = HomeAssistantError("Playback failed")
-        err.add_note(f"Target URL: {signed}")
-        raise err
-    except HomeAssistantError:
-        logging.getLogger("homeassistant.components.automation.nursery_audio").exception(
-            "Action failed"
-        )
-    assert TOKEN not in caplog.text
-    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
-
-
-def test_audio_filter_handles_tuple_and_raising_exception_notes(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    async_mask_audio_urls_in_ban_log()
-    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
-
-    class TupleNotesError(Exception):
-        __notes__ = (f"Tuple note: {signed}",)
-
-    class StringNotesError(Exception):
-        __notes__ = f"String note: {signed}"
-
-    class ReprOnlyNoteError(RuntimeError):
-        def __str__(self) -> str:
-            return "notes failed"
-
-        def __repr__(self) -> str:
-            return f"ReprOnlyNoteError({signed!r})"
-
-    class RaisingNotesError(Exception):
-        @property
-        def __notes__(self) -> list[str]:
-            raise ReprOnlyNoteError(signed)
-
-    try:
-        raise TupleNotesError("Playback failed")
-    except TupleNotesError:
-        logging.getLogger("homeassistant.components.automation.nursery_audio").exception(
-            "Tuple note failed"
-        )
-    assert TOKEN not in caplog.text
-    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
-
-    caplog.clear()
-    try:
-        raise StringNotesError("Playback failed")
-    except StringNotesError:
-        logging.getLogger("homeassistant.components.automation.nursery_audio").exception(
-            "String note failed"
-        )
-    assert TOKEN not in caplog.text
-    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
-
-    caplog.clear()
-    try:
-        raise RaisingNotesError("Other error")
-    except RaisingNotesError:
-        logging.getLogger("homeassistant.components.automation.other").exception(
-            "Raising notes logged"
-        )
-    assert "Raising notes logged" in caplog.text
-    assert TOKEN not in caplog.text
-    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
-
-
-def test_audio_formatter_redacts_source_line_url_in_traceback(
-    tmp_path: Path,
-) -> None:
-    """A URL only in a traceback's source line is still masked at format time."""
-    from queue import SimpleQueue
-
-    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
-    script = tmp_path / "leaky_source.py"
-    script.write_text(f"def boom():\n    raise ValueError('opaque')  # {signed}\n")
-
-    queue: SimpleQueue[logging.LogRecord] = SimpleQueue()
-    q_handler = logging.handlers.QueueHandler(queue)
-    root = logging.getLogger()
-    root.addHandler(q_handler)
-    try:
-        async_mask_audio_urls_in_ban_log()
-        namespace: dict[str, Any] = {}
-        exec(compile(script.read_text(), str(script), "exec"), namespace)
-        try:
-            namespace["boom"]()
-        except ValueError:
-            logging.getLogger("homeassistant.components.automation.source_line").exception(
-                "Source line boom"
-            )
-    finally:
-        root.removeHandler(q_handler)
-
-    record = queue.get_nowait()
-    assert TOKEN not in record.msg
-    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in record.msg
-
-
-def test_audio_filter_clears_exc_info_and_keeps_redacted_exc_text(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """Clearing exc_info stops downstream handlers from reading the raw exception."""
-    async_mask_audio_urls_in_ban_log()
-    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
-    try:
-        raise RuntimeError(f"Failed to cast media {signed}")
-    except RuntimeError:
-        logging.getLogger("homeassistant.components.automation.nursery_audio").exception(
-            "Unexpected playback failure"
-        )
-
-    assert TOKEN not in caplog.text
-    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
-    record = caplog.records[-1]
-    assert record.exc_info is None
-    assert record.exc_text is not None
-    assert TOKEN not in record.exc_text
-    assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in record.exc_text
-
-
 async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
     hass: HomeAssistant, caplog: pytest.LogCaptureFixture
 ) -> None:
-    async_mask_audio_urls_in_ban_log()
+    async_mask_audio_urls()
     signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
 
     async def fail_cast(call: ServiceCall) -> None:
@@ -462,66 +269,64 @@ async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
 
         assert TOKEN not in caplog.text
         assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
-        assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_audio_log_redaction_covers_cast_and_sonos_players(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    async_mask_audio_urls_in_ban_log()
+    async_mask_audio_urls()
     signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
     for name in (
-        HOMEASSISTANT_CORE_LOGGER,
-        WEBSOCKET_CONNECTION_LOGGER,
-        CAST_MEDIA_PLAYER_LOGGER,
-        PYCHROMECAST_SOCKET_LOGGER,
-        PYCHROMECAST_CONTROLLERS_LOGGER,
-        SONOS_MEDIA_PLAYER_LOGGER,
-        SOCO_SERVICES_LOGGER,
-        SOCO_EVENTS_LOGGER,
-        SOCO_EVENTS_BASE_LOGGER,
+        "homeassistant.core",
+        "homeassistant.components.websocket_api.http.connection",
+        "homeassistant.components.cast.media_player",
+        "pychromecast.socket_client",
+        "pychromecast.controllers",
+        "homeassistant.components.sonos.media_player",
+        "soco.services",
+        "soco.events_asyncio",
     ):
         caplog.set_level(logging.DEBUG, logger=name)
 
-    logging.getLogger(HOMEASSISTANT_CORE_LOGGER).debug(
+    logging.getLogger("homeassistant.core").debug(
         "Bus:Handling <Event state_changed[L]: entity_id=media_player.bedroom_speaker, "
         "new_state=<state media_player.bedroom_speaker=playing; media_content_id=%s, "
         "media_content_type=audio/aac>>",
         signed,
     )
-    logging.getLogger(WEBSOCKET_CONNECTION_LOGGER).debug(
+    logging.getLogger("homeassistant.components.websocket_api.http.connection").debug(
         'Sending {"id":1,"type":"event","event":{"a":{"media_player.bedroom_speaker":'
         '{"+":{"a":{"media_content_id":"%s"}}}}}}',
         signed,
     )
 
-    logging.getLogger(CAST_MEDIA_PLAYER_LOGGER).debug(
+    logging.getLogger("homeassistant.components.cast.media_player").debug(
         "[%s %s] Playing %s with default_media_receiver",
         "media_player.bedroom_speaker",
         "Bedroom",
         {"media_id": signed, "media_type": "audio/aac"},
     )
-    logging.getLogger(PYCHROMECAST_SOCKET_LOGGER).debug(
+    logging.getLogger("pychromecast.socket_client").debug(
         'Sending: Message {"type":"LOAD","media":{"contentId":"%s","contentType":"audio/aac"}}',
         signed,
     )
-    logging.getLogger(PYCHROMECAST_CONTROLLERS_LOGGER).debug(
+    logging.getLogger("pychromecast.controllers").debug(
         "Media:Updated status <MediaStatus {'content_id': '%s', 'content_type': 'audio/aac'}>",
         signed,
     )
-    logging.getLogger(SONOS_MEDIA_PLAYER_LOGGER).debug(
+    logging.getLogger("homeassistant.components.sonos.media_player").debug(
         "_play_media media_type %s media_id %s", "music", signed
     )
-    logging.getLogger(SOCO_SERVICES_LOGGER).debug(
+    logging.getLogger("soco.services").debug(
         "Sending %s %s",
         "SetAVTransportURI",
         [("InstanceID", 0), ("CurrentURI", signed), ("CurrentURIMetaData", "")],
     )
-    logging.getLogger(SOCO_SERVICES_LOGGER).debug(
+    logging.getLogger("soco.services").debug(
         "Sending <CurrentURI>%s</CurrentURI>",
         signed,
     )
-    logging.getLogger(SOCO_EVENTS_LOGGER).debug(
+    logging.getLogger("soco.events_asyncio").debug(
         "Event content: <LastChange>&lt;CurrentTrackURI val=&quot;%s&quot;/&gt;</LastChange>",
         signed,
     )

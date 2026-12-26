@@ -39,21 +39,7 @@ from custom_components.nanit.audio import (
 )
 from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.log_redaction import (
-    ACCESS_LOGGER,
-    BAN_LOGGER,
-    CAST_MEDIA_PLAYER_LOGGER,
-    HOMEASSISTANT_CORE_LOGGER,
-    HTTP_FILTER_LOGGER,
-    PYCHROMECAST_CONTROLLERS_LOGGER,
-    PYCHROMECAST_SOCKET_LOGGER,
-    SOCO_EVENTS_BASE_LOGGER,
-    SOCO_EVENTS_LOGGER,
-    SOCO_SERVICES_LOGGER,
-    SONOS_MEDIA_PLAYER_LOGGER,
-    WEBSOCKET_CONNECTION_LOGGER,
     AudioUrlFilter,
-    StreamTokenFilter,
-    _AudioRedactingFormatter,
     async_install_stream_token_filter,
     async_remove_stream_token_filter,
 )
@@ -168,30 +154,10 @@ async def view_entity(hass: HomeAssistant) -> Any:
     entity._cancel_stream_timers()
     entity._cancel_local_idle_stop()
     local.owner.cancel_timers()
-    for name in (
-        BAN_LOGGER,
-        HTTP_FILTER_LOGGER,
-        ACCESS_LOGGER,
-        HOMEASSISTANT_CORE_LOGGER,
-        WEBSOCKET_CONNECTION_LOGGER,
-        CAST_MEDIA_PLAYER_LOGGER,
-        PYCHROMECAST_SOCKET_LOGGER,
-        PYCHROMECAST_CONTROLLERS_LOGGER,
-        SONOS_MEDIA_PLAYER_LOGGER,
-        SOCO_SERVICES_LOGGER,
-        SOCO_EVENTS_LOGGER,
-        SOCO_EVENTS_BASE_LOGGER,
-    ):
-        logger = logging.getLogger(name)
-        for log_filter in list(logger.filters):
-            if isinstance(log_filter, (StreamTokenFilter, AudioUrlFilter)):
-                logger.removeFilter(log_filter)
     for handler in logging.getLogger().handlers:
         for log_filter in list(handler.filters):
             if isinstance(log_filter, AudioUrlFilter):
                 handler.removeFilter(log_filter)
-        if isinstance(handler.formatter, _AudioRedactingFormatter):
-            handler.setFormatter(handler.formatter._wrapped)
 
 
 def _publish_on_start(entity: NanitCameraEntity) -> None:
@@ -294,7 +260,7 @@ async def test_audio_refused_url_is_logged_without_its_token(
     # A renamed camera or reload retry without Authorization gets 403, not a ban.
     stale = await client.get(f"/api/nanit/audio/camera.renamed?token={token}")
     assert stale.status == 403
-    assert not [r for r in caplog.records if r.name == BAN_LOGGER]
+    assert not [r for r in caplog.records if r.name == "homeassistant.components.http.ban"]
     # A refused Bearer request is logged by http.ban, with the query masked.
     headers = {"Authorization": "Bearer invalid"}
     for url in (
@@ -304,7 +270,9 @@ async def test_audio_refused_url_is_logged_without_its_token(
     ):
         response = await client.get(URL(url, encoded=True), headers=headers)
         assert response.status == 401
-    logged = " ".join(r.getMessage() for r in caplog.records if r.name == BAN_LOGGER)
+    logged = " ".join(
+        r.getMessage() for r in caplog.records if r.name == "homeassistant.components.http.ban"
+    )
     assert "/api/nanit/audio/camera.renamed?***" in logged
     assert "/api/nanit/audio/camera.it's?***" in logged
     assert "/api/nanit/%61udio/camera.encoded?***" in logged
@@ -323,7 +291,11 @@ async def test_audio_filtered_url_is_logged_without_its_token(
         URL(f"/api/nanit/audio/camera.nursery?x=%3Cscript%3E&token={token}", encoded=True)
     )
     assert response.status == 400
-    logged = " ".join(r.getMessage() for r in caplog.records if r.name == HTTP_FILTER_LOGGER)
+    logged = " ".join(
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "homeassistant.components.http.security_filter"
+    )
     assert "/api/nanit/audio/camera.nursery?***" in logged
     assert token not in logged
 
@@ -850,7 +822,7 @@ async def test_audio_access_log_masks_the_token_and_signature(
     view_entity: NanitCameraEntity,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.INFO, logger=ACCESS_LOGGER)
+    caplog.set_level(logging.INFO, logger="aiohttp.access")
     channel = _channel(view_entity)
     _publish_on_start(view_entity)
     header, frames = _aac_tags(2)
@@ -869,9 +841,9 @@ async def test_audio_access_log_masks_the_token_and_signature(
         assert await response.read()
         await feed
     async with asyncio.timeout(2):
-        while len([r for r in caplog.records if r.name == ACCESS_LOGGER]) < 2:
+        while len([r for r in caplog.records if r.name == "aiohttp.access"]) < 2:
             await asyncio.sleep(0.01)
-    records = [r for r in caplog.records if r.name == ACCESS_LOGGER]
+    records = [r for r in caplog.records if r.name == "aiohttp.access"]
     for record in records:
         for text in (record.getMessage(), record.__dict__["first_request_line"]):
             assert "/api/nanit/audio/camera.nursery?***" in text

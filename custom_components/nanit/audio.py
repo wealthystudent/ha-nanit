@@ -23,7 +23,7 @@ from homeassistant.core import HomeAssistant
 from aionanit.local_stream import StreamChannel, Tag
 
 from .const import DOMAIN
-from .log_redaction import async_mask_audio_urls_in_ban_log
+from .log_redaction import async_mask_audio_urls
 
 _REGISTERED = f"{DOMAIN}_audio_view"
 # A listener that stops reading is dropped after this long, once the socket's
@@ -245,5 +245,5 @@ def async_register_audio_view(hass: HomeAssistant) -> None:
     if hass.data.get(_REGISTERED) or hass.http is None:
         return
     hass.data[_REGISTERED] = True
-    async_mask_audio_urls_in_ban_log()
+    async_mask_audio_urls()
     hass.http.register_view(NanitAudioView(hass.data[DATA_COMPONENT]))

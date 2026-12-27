@@ -894,6 +894,15 @@ async def test_go2rtc_is_not_asked_when_it_cannot_be_on_cloud(
 # ----------------------------------------------------------------------
 
 
+def _age_source(rig: _Rig) -> None:
+    """Make the source due for a renewal."""
+    started = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    rig.entity._stream_source_started_at = started
+    if rig.entity._renewal_retry_at == 0.0:
+        # No retry yet. On a machine that just booted, 0.0 would be after it.
+        rig.entity._renewal_retry_at = started - 1
+
+
 def _expire(rig: _Rig) -> None:
     """Fire the renewal timer now."""
     assert rig.entity._cancel_stream_expiry_timer is not None
@@ -1037,7 +1046,7 @@ async def test_a_go2rtc_that_does_not_answer_is_asked_again(
     assert rig.entity._cancel_stream_keepalive_timer is not None
     assert [call.args[1] for call in later.call_args_list] == [60.0]
     # The camera's updates meanwhile don't ask again before that.
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     reads = len(rig.api.stream_reads)
     for _ in range(3):
         rig.entity._handle_coordinator_update()
@@ -1152,7 +1161,7 @@ async def test_a_viewer_arriving_while_go2rtc_is_asked_keeps_its_source(
     _expire(rig)
     await asyncio.sleep(0)
     _renew_to(rig, url)
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     assert await rig.entity.stream_source() == url
     rig.api.gate.set()
     await hass.async_block_till_done()
@@ -1486,7 +1495,7 @@ async def test_a_renewal_on_a_reconnect_does_not_reconnect_again(
     rig = await _attached(rig_patches, hass)
     _set_connected(rig, True)
     await _viewed(rig, hass)
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     start = rig.camera.async_start_streaming = AsyncMock(side_effect=RuntimeError)
     _expire(rig)
     await hass.async_block_till_done()
@@ -1622,7 +1631,7 @@ async def test_a_register_that_replaces_the_source_is_enough(
 ) -> None:
     rig = await _attached(rig_patches, hass, preload=True)
     await _viewed(rig, hass)
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     _renew_to(rig, NEW_URL)
     rig.entity._request_rebind()
     await hass.async_block_till_done()
@@ -1655,7 +1664,7 @@ async def test_a_reconnect_only_renews_after_a_failed_renewal(
     _set_connected(rig, True)
     rig.entity._cache_cloud_source(CLOUD_URL)
     rig.entity.stream = _watched_stream()
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     with (
         patch.object(rig.entity, "_invalidate_stream_if_expired"),
         patch.object(rig.entity, "_handle_stream_keepalive") as keepalive,
@@ -1676,7 +1685,7 @@ async def test_a_preload_due_on_a_reconnect_comes_back_with_the_same_source(
     await _viewed(rig, hass)
     start = rig.camera.async_start_streaming
     rig.camera.async_start_streaming = AsyncMock(side_effect=RuntimeError)
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     _expire(rig)
     await hass.async_block_till_done()
     rig.entity._request_rebind()
@@ -1720,7 +1729,7 @@ async def test_a_reconnect_renews_an_overdue_source(hass: HomeAssistant, rig_pat
     rig = await _attached(rig_patches, hass, preload=True)
     _set_connected(rig, True)
     await _viewed(rig, hass)
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     _set_connected(rig, False)
     await hass.async_block_till_done()
     assert rig.entity._cached_stream_source == CLOUD_URL
@@ -1756,7 +1765,7 @@ async def test_an_unchanged_overdue_source_cuts_nobody(
 ) -> None:
     rig = await _attached(rig_patches, hass)
     await _viewed(rig, hass)
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     assert await rig.entity.stream_source() == CLOUD_URL
     rig.entity._handle_stream_keepalive()
     await hass.async_block_till_done()
@@ -1794,7 +1803,7 @@ async def test_an_offer_that_replaces_the_source_brings_the_others_along(
     rig = await _attached(rig_patches, hass, preload=True)
     await _viewed(rig, hass)
     # The renewal failed, so the source is kept past its age.
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     _renew_to(rig, NEW_URL)
     with patch.object(camera_module, "async_call_later") as later:
         assert await rig.entity.stream_source() == NEW_URL
@@ -1820,7 +1829,7 @@ async def test_a_replaced_source_without_go2rtc_keeps_the_usual_keepalive(
     rig = await _attached(rig_patches, hass)
     await _viewed(rig, hass)
     rig.entity._cloud_webrtc = False
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     _renew_to(rig, NEW_URL)
     with patch.object(camera_module, "async_call_later") as later:
         assert await rig.entity.stream_source() == NEW_URL
@@ -1834,7 +1843,7 @@ async def test_no_renewal_is_planned_while_home_assistant_stops(
     await _viewed(rig, hass)
     _renew_to(rig, NEW_URL)
     await rig.entity.async_stop_pushes_on_shutdown()
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     rig.entity._handle_coordinator_update()
     await hass.async_block_till_done()
     assert rig.puts == []
@@ -2220,7 +2229,7 @@ async def test_an_offer_that_renews_the_source_tells_the_others(
 ) -> None:
     rig = await _attached(rig_patches, hass)
     old = await _open(rig, "old")
-    rig.entity._stream_source_started_at = time.monotonic() - camera_module._STREAM_SOURCE_MAX_AGE
+    _age_source(rig)
     _renew_to(rig, NEW_URL)
     new = await _open(rig, "new")
     assert old.errors == MOVED

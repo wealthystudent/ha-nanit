@@ -75,8 +75,8 @@ jobs:
       # The scanner comes from the base branch and reads the PR as data: no
       # code from the PR is imported, built or run. Because this workflow file
       # still comes from the PR under pull_request, preventing a PR from
-      # altering the job itself relies on code owner review of .github/ and
-      # Security Scan being a required check in main's ruleset.
+      # altering the job itself relies on code owner review of .github/ (and
+      # adding Security Scan to main's ruleset once enforced).
       - name: Check out the base branch's scanner
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -99,10 +99,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
-        # Until the scanner is on the base branch, the PR's own copy runs.
         run: |
           scanner=base/tools/security_scan.py
           if [ ! -f "$scanner" ]; then
-            scanner=pr/tools/security_scan.py
+            echo "::error::Base branch is missing tools/security_scan.py; refusing to run candidate code"
+            exit 1
           fi
           python3 -I "$scanner" --repo pr --base "$BASE_SHA" --head "$HEAD_SHA" --online

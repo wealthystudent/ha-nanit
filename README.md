@@ -40,6 +40,22 @@
 
 Use the release zip, not a copy of the repository: the source on `main` carries a placeholder version that release builds replace.
 
+### Try a change before it's released
+
+**Betas** come out about once a week. In HACS, open **Nanit → ⋮ → Redownload** and pick the newest beta under **Need a different version?**.
+
+**Test builds** exist for every merged change and every pull request, minutes after they're pushed. They're for trying a fix right away:
+
+1. Sign in to GitHub and open the [test builds](https://github.com/wealthystudent/ha-nanit/actions/workflows/test-build.yaml). Runs on `main` have what is merged. For a pull request, open its **Checks** tab → **Test Build**.
+2. Open the newest green run and download the file under **Artifacts**. They're kept for 30 days.
+3. [Back up Home Assistant](https://www.home-assistant.io/common-tasks/general/#backups).
+4. Delete `config/custom_components/nanit/` and put the `nanit` folder from the zip in its place. Use the File editor, Samba or SSH app, or your own access to the config folder.
+5. Restart Home Assistant. The version shown for Nanit ends in the commit you installed, such as `0.0.0-main.g1a2b3c4`.
+
+To go back, use **Redownload** in HACS (or the release zip) and restart. If something still looks wrong, restore the backup.
+
+A pull request's build runs code nobody may have reviewed yet, with access to your Home Assistant. Install one only if you trust who wrote it, or once a maintainer has approved it. Tell us how it went in the pull request or [issue](https://github.com/wealthystudent/ha-nanit/issues).
+
 ## Setup
 
 1. Go to **Settings → Devices & Services → Add Integration → Nanit**.
@@ -208,8 +224,8 @@ What to know:
 - After a restart or reload the sensors look back 7 days, and they remember a sleep for at most 7 days after it ended. A "last" sensor with no sleep in that time shows unknown.
 - When a plan ends, naps logged by hand still count, and camera sleep leaves the sensors. The three "last" sensors then show your most recent logged nap, or unknown, and the two "today" sensors count naps only.
   - Camera sleep the polls still see (they look back 24 hours, or to midnight if that is further back) goes at the first poll after Nanit stops marking it eligible.
-  - Camera sleep that ended before that, which the sensors only remember, goes once the integration has seen in Nanit's device list that the plan has no sleep tracking: usually within about 10 minutes. Until then the "last" sensors can show it. The [Sleep state](#sleep-state) section says when that list is read. The sleep sensors' own poll never asks for it, so with the WiFi sensors and the Sleep state sensors all disabled, that sleep can stay until a reload or restart, or until 7 days after it ended.
-  - When the device list shows sleep tracking again, the next poll looks back 7 days, as after a restart, so camera sleep that Nanit marks eligible again comes back. If nothing reads the list (the WiFi sensors and the Sleep state sensors all disabled), the sensors go on forgetting each camera sleep once the polls no longer see it, until a reload or restart.
+  - Camera sleep that ended before that, which the sensors only remember, goes once the integration has seen in Nanit's device list that the plan has no sleep tracking: usually within about 10 minutes. Until then the "last" sensors can show it. The [Sleep state](#sleep-state) section says when that list is read. While the list last showed sleep tracking, the sleep sensors' own poll doesn't ask for it again. So with the WiFi sensors and the Sleep state sensors all disabled, that sleep can stay until a reload or restart, or until 7 days after it ended.
+  - After a poll that succeeded without sleep tracking, the poll that notices tracking is back looks back 7 days, as after a restart. Camera sleep that Nanit returns as eligible then counts again. While the device list last showed no sleep tracking for this baby, the sleep sensors' poll reads the list again if its last read was over an hour ago. So with the WiFi sensors and the Sleep state sensors all disabled, a renewed plan is usually noticed within about an hour and 5 minutes. A poll that waits out a refusal or slow-down from Nanit, a read that fails, or an answer without the plan's details can delay it.
 - While a plan is active, the "last" sensors can keep showing a camera sleep from further back than the plan reaches, if there has been no sleep since. A reload or restart clears it if Nanit no longer marks it eligible.
 - Nanit can cut short a camera session that began before what the integration asked it for. Polls after the first look back 24 hours, so from 23½ hours after a session began a poll can't tell its start from a cut one, and the session keeps the start an earlier poll saw. A camera session no poll saw whole gives no start: one that lasted more than 23½ hours, or, after a restart, one from the first half hour of the 7 days read. If it begins the most recent sleep, Last sleep start and Last sleep length show unknown, and an older sleep doesn't stand in.
 - Polls after the first look back 24 hours, or to midnight if that is further back. A nap logged, or moved to a time, further back than that shows up the next time a poll looks back 7 days, if it falls within them, as after a reload or after more than 24 hours without a successful poll. A sleep deleted in the app once the polls no longer see it (a nap that began before what they look back to, or a camera session that ended before it) stays in the sensors until a poll that can see it again (one that looks back 7 days), or until 7 days after it ended. A camera session can go sooner, when a plan ends (above).
@@ -377,7 +393,7 @@ How each piece of data reaches Home Assistant:
 - **Motion and sound events** come from the Nanit cloud API, polled every 30 seconds.
 - **Sleep state** comes from the Nanit app's activity timeline, polled every 5 minutes. Nanit adds each sleep event some minutes after it happens (see [Sleep state](#sleep-state)).
 - **Network diagnostics** (WiFi details) are polled every 5 minutes.
-- **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours, or since midnight if that is longer. A poll looks back 7 days again after more than 24 hours without a successful one, and once a plan's sleep tracking comes back (see [Sleep](#sleep)). The sleep sensors use the same polls. The care log calendar fetches the range it is asked for, from 24 hours before it, in requests of up to 90 days that each ask for up to 25 hours past their part of the range (but not past an hour from now, unless that part reaches further), and keeps the answer for up to 5 minutes.
+- **Care Logs** are polled every 5 minutes. The first poll after setup looks back 7 days for the last entry of each type; later polls fetch the last 24 hours, or since midnight if that is longer. A poll looks back 7 days again after more than 24 hours without a successful one, and when it notices that sleep tracking has returned after a lapse (see [Sleep](#sleep)). While the device list last showed no sleep tracking for a baby, that baby's poll first reads the list again if its last read was over an hour ago. With the WiFi sensors enabled, their poll usually keeps it newer than that. The sleep sensors use the same polls. The care log calendar fetches the range it is asked for, from 24 hours before it, in requests of up to 90 days that each ask for up to 25 hours past their part of the range (but not past an hour from now, unless that part reaches further), and keeps the answer for up to 5 minutes.
 - **Sound & Light state** (power, sound, light, volume) arrives as push updates over the speaker's WebSocket, local or relay. A light 30 second poll reconciles state and refreshes battery and WiFi diagnostics. The firmware version is requested with the poll until known, then left alone.
 - **Video** streams on demand when a viewer opens the camera: straight from the camera over your network with [local streaming](#local-streaming), or through the Nanit cloud over RTMPS.
 

@@ -264,7 +264,10 @@ export class NanitCard extends LitElement {
       this._frameCountMoves = false;
     }
     const frames = video.getVideoPlaybackQuality().totalVideoFrames;
-    const framesMoved = this._lastFrameCount >= 0 && frames > this._lastFrameCount;
+    // A new <video>, or a source that restarted on the same one, counts from 0,
+    // so the frames of its first read are progress too.
+    const counted = frames < this._lastFrameCount ? 0 : Math.max(this._lastFrameCount, 0);
+    const framesMoved = frames > counted;
     this._lastFrameCount = frames;
     // A count above 0 shows the browser counts, even if every frame so far
     // arrived before the first read.

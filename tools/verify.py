@@ -270,7 +270,10 @@ def live_text(testing: str) -> str:
     outside = split_fences(testing)[0]
     if heading := LIVE_HEADING_RE.search(outside):
         rest = outside[heading.end() :]
-        return re.split(r"^#", rest, maxsplit=1, flags=re.M)[0].strip()
+        # Ends at the next heading of its level or above: "#212 ..." is text, and
+        # under "### Live test" a "#### Setup" divides the live test itself.
+        level = len(heading.group(0)) - len(heading.group(0).lstrip("#"))
+        return re.split(rf"^#{{1,{level}}}\s", rest, maxsplit=1, flags=re.M)[0].strip()
     match = LIVE_RE.search(outside)
     return match.group(1).strip() if match else ""
 
@@ -300,12 +303,13 @@ def pr_body_problems(
     missing receipt, or one for another commit, only warns: CI runs the same
     checks on the head, and a web edit or a rebase shouldn't need a local
     setup. With new_receipt (`just verify`, which prints the replacement) a
-    receipt that didn't pass only warns too. Bots, and PR number up to
-    LEGACY_LAST_PR, only get the title and changelog check.
+    receipt that didn't pass only warns too. Dependabot, and PR number up to
+    LEGACY_LAST_PR, only get the title and changelog check. An agent that opens
+    PRs as a GitHub App fills in every section, like anyone else.
     """
     errors = release_notes.pr_errors(title, body, labels)
     warnings: list[str] = []
-    if author.endswith("[bot]") or 0 < number <= LEGACY_LAST_PR:
+    if author == "dependabot[bot]" or 0 < number <= LEGACY_LAST_PR:
         return errors, warnings
 
     if not release_notes.section_text(body, "AI use"):
@@ -321,7 +325,7 @@ def pr_body_problems(
 
     if not live_text(testing):
         errors.append(
-            "'Live test:' under '## How I tested this' is empty. Say what you ran against a "
+            "'### Live test' under '## How I tested this' is empty. Say what you ran against a "
             "real Home Assistant and what you saw, or write 'not tested live' and why. "
             "`just verify` lists what this change needs."
         )

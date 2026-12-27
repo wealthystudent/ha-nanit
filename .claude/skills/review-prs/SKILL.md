@@ -62,6 +62,15 @@ that ignores the template, or reads like unreviewed AI output its author
 can't explain, gets NEEDS CHANGES with what is missing, as CONTRIBUTING.md's
 AI tools section says.
 
+Weigh value honestly against maintenance cost and review effort. A `LOW`
+(marginal) PR that is small, clean and harmless is fine to merge quickly
+once its security pass (`Malice` and `Security`) is clean, without spending
+extra cycles or filing follow-ups on it, while `LOW` or
+`NEGATIVE` churn that adds complexity or risk without real payoff should be
+called out (`CLOSE` or `NEEDS CHANGES`). Keep comments polite and
+proportionate to the change: avoid inflated praise ("great work, this is
+exactly what we need") on marginal fixes or minor tweaks.
+
 ## 3. Report and wait
 
 Present a verdict matrix, then 2-3 sentences per PR (what it does, concerns,
@@ -73,7 +82,8 @@ recommendation: MERGE / NEEDS CHANGES / CLOSE):
 
 A PR is never MERGE with Malice FAIL, and never MERGE when its author is the
 person who would approve it. Ask which to merge. **Do not merge, comment, label or approve without explicit
-approval per PR.** Offer to post requested changes as a review comment.
+approval per PR.** The one exception is the `ha-nanit-agent` App, which works by
+its own limits in `docs/VERIFYING.md`. Offer to post requested changes as a review comment.
 
 ## 4. Merge approved PRs
 
@@ -88,9 +98,10 @@ Order: smallest and foundational first, broad docs last. For each:
    force-push to someone else's branch. Exception: a PR that used to be
    stacked must not be updated this way, since merging main in can silently
    restore lines it removed. It needs the rebase in CONTRIBUTING.md.
-3. Wait for checks: `gh pr checks <n> --watch --fail-fast`. All required
-   checks (`CI OK`, `PR Metadata`, `Security Scan`) must pass, which includes every commit
-   being signed. Never merge with `--admin`, and never ask an author to drop
+3. Wait for checks: `gh pr checks <n> --watch --fail-fast`. The required
+   checks (`CI OK`, `PR Metadata`) must pass, which includes every commit being
+   signed. `Security Scan` isn't required by GitHub, but a red one waits for a
+   maintainer to look at it. Never merge with `--admin`, and never ask an author to drop
    signing: point them to CONTRIBUTING.md "Signed commits".
 4. Compare the head SHA (`gh pr view <n> --json headRefOid`) with the one
    the security pass reviewed. If it moved, review the new commits
@@ -100,13 +111,13 @@ Order: smallest and foundational first, broad docs last. For each:
    the commit on main. Afterwards, `git diff --stat origin/main <head sha>`
    should list only files `main` changed on its own.
 
-A merged PR with a `release:*` label publishes a beta automatically. Verify:
-`gh run list --workflow auto-beta.yaml --limit 3` then
-`gh run list --workflow release.yaml --limit 3`.
+Merging publishes nothing. A `release:*` label sets the size of the next weekly
+beta (`docs/RELEASING.md`, "The weekly beta, step by step").
 
 ## 5. Stable releases
 
 Stable releases are the owner's call and run only through `just release`
 (interactive, signs the tag, approves the gate). Summarize which beta is ready
 (`gh release list --limit 5`, and `just notes` for what it contains) and hand
-over. Do not create tags, releases or dispatch workflows yourself.
+over. Do not create tags or releases, and start no workflow but the weekly
+beta as `docs/RELEASING.md` describes.

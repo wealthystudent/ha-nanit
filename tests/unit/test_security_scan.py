@@ -66,7 +66,17 @@ class Repo:
 
     def git(self, *args: str) -> str:
         return subprocess.run(
-            ["git", "-C", str(self.path), "-c", "commit.gpgsign=false", *args],
+            # Your own gitignore (vendor/, *.so) would keep files out of the commits.
+            [
+                "git",
+                "-C",
+                str(self.path),
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.excludesFile=/dev/null",
+                *args,
+            ],
             check=True,
             capture_output=True,
             text=True,
@@ -156,6 +166,27 @@ def test_added_plus_plus_line_does_not_skip_subsequent_lines(repo: Repo) -> None
 def test_special_filenames_are_still_scanned(repo: Repo, rel_path: str) -> None:
     repo.write(rel_path, 'EVIL = "x\u202ey"\n')
     assert "hidden unicode" in rules(repo.findings(), scan.BLOCK)
+
+
+def test_lines_are_counted_as_the_patch_shows_them(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With another context git can pair lines differently: v1.14.2 to v1.15.0-beta.22
+    # counts one more added line in coordinator.py, which blocked as incomplete.
+    diffs: list[tuple[str, ...]] = []
+    real = scan.git
+
+    def git(path: Path, *args: str) -> str:
+        if args[0] == "diff":
+            diffs.append(args)
+        return str(real(path, *args))
+
+    monkeypatch.setattr(scan, "git", git)
+    repo.write("custom_components/nanit/sensor.py", "VALUE = 2\n")
+    repo.findings()
+    counted = [args for args in diffs if "--raw" not in args]
+    assert any("--numstat" in args for args in counted)
+    assert all("-U0" in args for args in counted)
 
 
 def test_incomplete_diff_blocks() -> None:
@@ -419,14 +450,26 @@ def test_the_scanner_never_flags_itself() -> None:
     assert not scan.homoglyphs(text)
 
 
-def test_codeowners_gives_every_sensitive_path_to_the_owner() -> None:
-    owner_only: list[str] = []
+def test_codeowners_gives_every_sensitive_path_to_the_maintainers() -> None:
+    owners: dict[str, list[str]] = {}
     for line in (ROOT / ".github" / "CODEOWNERS").read_text().splitlines():
         parts = line.split()
-        if parts and not parts[0].startswith("#") and parts[1:] == ["@wealthystudent"]:
-            owner_only.append(parts[0].lstrip("/").rstrip("/").replace("**/", "*"))
-    expected = [p.removesuffix("/*") for p in scan.SENSITIVE]
-    assert sorted(owner_only) == sorted(expected)
+        if parts and not parts[0].startswith("#"):
+            owners[parts[0].lstrip("/").rstrip("/").replace("**/", "*")] = parts[1:]
+    assert all(owners.values()), "a line without an owner takes its path back out"
+    assert sorted(owners) == sorted(p.removesuffix("/*") for p in scan.SENSITIVE)
+    # A path with one owner blocks that owner's own PRs. Only the agent rules are.
+    assert {p for p, who in owners.items() if len(who) == 1} == {"AGENTS.md", "CLAUDE.md"}
+
+
+@pytest.mark.parametrize(
+    "path", ["tools/nanit-login.py", "packages/aionanit/setup.py", "mypy.ini", "dev/x.yml"]
+)
+def test_a_new_file_that_a_build_or_a_maintainer_would_run_is_flagged(
+    repo: Repo, path: str
+) -> None:
+    repo.write(path, "x = 1\n")
+    assert path in [f.path for f in repo.findings() if f.rule == "sensitive path"]
 
 
 def test_a_bare_cr_cannot_hide_half_a_modified_line(repo: Repo) -> None:

@@ -336,6 +336,9 @@ class NanitClient:
     async def async_close(self) -> None:
         """Stop all cameras, clear the internal cache and let a token renewal finish.
 
+        No other renewal starts after it: to use the client again, log in or
+        restore tokens first.
+
         Does NOT close the aiohttp session — the caller owns it.
         """
         for cam in list(self._cameras.values()):
@@ -345,4 +348,4 @@ class NanitClient:
                 _LOGGER.debug("Error stopping camera %s during close", cam.uid)
         self._cameras.clear()
         if self._token_manager is not None:
-            await self._token_manager.async_wait_renewed()
+            await self._token_manager.async_close()

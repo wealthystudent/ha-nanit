@@ -17,6 +17,7 @@ from aiohttp import (
     ClientConnectionError,
     ClientResponse,
     ClientResponseError,
+    ClientSession,
     RequestInfo,
     TooManyRedirects,
 )
@@ -407,10 +408,10 @@ class TestGetBabies:
 
         assert babies == []
 
-    async def test_get_babies_skips_rows_without_a_string_uid(
+    async def test_get_babies_skips_rows_without_a_usable_uid(
         self, client: NanitRestClient
     ) -> None:
-        """A row whose uid is not a non-empty string is skipped; its siblings parse."""
+        """A row whose uid can't be one, or can't go in a path, is skipped; its siblings parse."""
         with mock_api() as m:
             m.get(
                 BABIES_URL,
@@ -420,6 +421,9 @@ class TestGetBabies:
                         {"uid": "", "name": "Empty"},
                         {"uid": None, "name": "Null"},
                         {"uid": ["baby1"], "name": "List"},
+                        {"uid": "baby1/../baby2", "name": "Path"},
+                        {"uid": "baby1?x=1", "name": "Query"},
+                        {"uid": "b" * 65, "name": "Long"},
                         {"name": "Missing", "camera_uid": "cam_m"},
                         "not-an-object",
                         {"uid": "baby1", "name": "Luna", "camera_uid": "cam1"},
@@ -2547,6 +2551,16 @@ class TestAddCareLog:
         assert kwargs["json"] == {**body, "time": 1700000000}
         assert kwargs["headers"]["Authorization"] == "token123"
         assert kwargs["headers"]["nanit-api-version"] == "1"
+        # A reload waits for an entry on its way, so for no longer than this.
+        assert kwargs["timeout"].total == 15
+
+    @pytest.mark.parametrize("uid", ["", "baby123/../baby456", "baby123?x=1", "b" * 65])
+    async def test_nothing_is_sent_for_a_malformed_baby_uid(
+        self, client: NanitRestClient, uid: str
+    ) -> None:
+        with mock_api(), pytest.raises(ValueError, match="Not a baby uid") as err:
+            await client.async_add_care_log("token123", uid, self._DIAPER)
+        assert str(err.value) == "Not a baby uid"
 
     async def test_a_whole_amount_is_sent_as_a_whole_number(
         self, client: NanitRestClient, session: FakeSession, monkeypatch: pytest.MonkeyPatch
@@ -2645,6 +2659,39 @@ class TestAddCareLog:
             m.post(DIARY_URL, status=201, body=body)
             assert await self._add(client) is None
 
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"message": "Validation failed: spit up"},
+            {"error": "spit up"},
+            {"error": {"code": 7}, "diary_log": None},
+        ],
+    )
+    async def test_an_error_in_place_of_the_entry_is_not_a_yes(
+        self,
+        client: NanitRestClient,
+        session: FakeSession,
+        monkeypatch: pytest.MonkeyPatch,
+        body: dict[str, object],
+    ) -> None:
+        """Nor a no: Nanit may have saved the entry."""
+        responses = _record_responses(session, monkeypatch, "post")
+        with mock_api() as m:
+            m.post(DIARY_URL, status=200, payload=body)
+
+            with pytest.raises(NanitConnectionError) as err:
+                await self._add(client)
+
+        assert not isinstance(err.value, NanitRequestRefused)
+        assert str(err.value) == "Care log entry answered with an error"
+        (resp,) = responses
+        assert resp.closed
+
+    async def test_a_message_next_to_the_entry_is_a_yes(self, client: NanitRestClient) -> None:
+        with mock_api() as m:
+            m.post(DIARY_URL, status=201, payload={**self._saved(), "message": "Created"})
+            assert await self._add(client) is not None
+
     async def test_an_answer_over_the_size_limit_is_still_a_yes(
         self, client: NanitRestClient, session: FakeSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -2700,6 +2747,32 @@ class TestAddCareLog:
                 await self._add(client)
 
         assert err.value.retry_after == 120
+
+    @pytest.mark.parametrize(
+        ("status", "error"),
+        [
+            (401, NanitAuthError),
+            (403, NanitRequestRefused),
+            (422, NanitRequestRefused),
+            (429, NanitRateLimited),
+        ],
+    )
+    async def test_a_session_that_raises_for_errors_changes_nothing(
+        self,
+        client: NanitRestClient,
+        session: FakeSession,
+        monkeypatch: pytest.MonkeyPatch,
+        status: int,
+        error: type[Exception],
+    ) -> None:
+        async with ClientSession(raise_for_status=True) as strict:
+            monkeypatch.setattr(session, "_session", strict)
+            with mock_api() as m:
+                m.post(DIARY_URL, status=status)
+
+                with pytest.raises(error):
+                    await self._add(client)
+            monkeypatch.undo()
 
     @pytest.mark.parametrize("status", [400, 404, 409, 500, 502, 503])
     async def test_any_other_answer_is_not_a_refusal(

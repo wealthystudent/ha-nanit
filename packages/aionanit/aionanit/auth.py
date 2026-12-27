@@ -48,6 +48,7 @@ class TokenManager:
         self._expires_at: float = _expires_at_from_jwt(access_token, expires_in)
         self._lock: asyncio.Lock = asyncio.Lock()
         self._callbacks: list[Callable[[str, str], None]] = []
+        self._closed = False
 
     @property
     def access_token(self) -> str:
@@ -122,12 +123,20 @@ class TokenManager:
         if self._access_token == token:
             self._expires_at = time.monotonic()
 
-    async def async_wait_renewed(self) -> None:
-        """Wait for a renewal under way, if any, and for its callbacks."""
+    async def async_close(self) -> None:
+        """Let a renewal under way finish, with its callbacks, and start no other.
+
+        Nobody would save the tokens of one that finishes later. Callers
+        waiting for their turn use the token that renewal got, or give up
+        when it failed, so they add nothing to the wait.
+        """
+        self._closed = True
         async with self._lock:
             pass
 
     async def _async_refresh(self) -> None:
+        if self._closed:
+            raise NanitConnectionError("Token not renewed: the client is closed")
         try:
             tokens = await self._rest.async_refresh_token(self._access_token, self._refresh_token)
         except (NanitAuthError, NanitConnectionError):

@@ -923,6 +923,9 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         # these: the error itself, with its traceback, is not kept.
         self._held_status: int | None = None
         self._held_retry_after: int | None = None
+        # The same for a throttling alone, which holds back entries too. Of
+        # its own, since a refusal during the wait replaces the status above.
+        self._throttled_until: float | None = None
         # Every refusal or throttling the hold saw, and every refusal (403).
         self._holds = 0
         self._refusals = 0
@@ -954,6 +957,15 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         throttling, unless a request sent after it succeeded.
         """
         return self._held_until is not None and self.hass.loop.time() < self._held_until
+
+    @property
+    def throttled(self) -> bool:
+        """Return whether the wait of a throttling (HTTP 429) of this baby's Care Logs goes on.
+
+        It holds back an entry to add too. A refusal (HTTP 403) of a read
+        doesn't: one entry is one request, and says itself how it went.
+        """
+        return self._throttled_until is not None and self.hass.loop.time() < self._throttled_until
 
     @property
     def refusals(self) -> int:
@@ -1024,7 +1036,7 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         Not through ``async_request``: a refused entry (HTTP 403) says
         nothing about whether Nanit lets this sign-in read. A throttling
         holds every request, like one a read gets. The caller checks
-        ``requests_held`` just before.
+        ``throttled`` just before.
 
         Raises the library's errors: a NanitAuthError or NanitRequestRefused
         when Nanit did not save the entry, and any other NanitError when it
@@ -1099,6 +1111,8 @@ class NanitCareLogCoordinator(DataUpdateCoordinator[CareLogData]):
         until = now + care_log_hold(err).total_seconds()
         if self._held_until is None or until > self._held_until:
             self._held_until = until
+        if isinstance(err, NanitRateLimited):
+            self._throttled_until = max(until, self._throttled_until or until)
         self._held_status = err.status
         self._held_retry_after = err.retry_after if isinstance(err, NanitRateLimited) else None
         self._holds += 1

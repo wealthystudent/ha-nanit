@@ -179,7 +179,7 @@
         },
         "amount": {
           "name": "Amount",
-          "description": "How much was drunk, up to 1,000 mL (about 34 fl oz)."
+          "description": "How much was drunk, up to 1,000 mL (about 33 fl oz)."
         },
         "unit": {
           "name": "Unit",
@@ -231,11 +231,11 @@
         },
         "left_amount": {
           "name": "Left side",
-          "description": "Amount from the left side, up to 1,000 mL (about 34 fl oz)."
+          "description": "Amount from the left side, up to 1,000 mL (about 33 fl oz)."
         },
         "right_amount": {
           "name": "Right side",
-          "description": "Amount from the right side, up to 1,000 mL (about 34 fl oz)."
+          "description": "Amount from the right side, up to 1,000 mL (about 33 fl oz)."
         },
         "unit": {
           "name": "Unit",
@@ -349,7 +349,7 @@
       "message": "This Nanit account is in read-only mode, so Home Assistant can't add to Care Logs. Use the Nanit app, or turn read-only mode off in the integration's options."
     },
     "care_log_add_held": {
-      "message": "Nanit turned down a Care Logs request a moment ago, so Home Assistant is waiting before it sends another. Nothing was sent. Use the Nanit app, or try again later."
+      "message": "Nanit recently asked Home Assistant to slow down, so it is waiting before it sends another Care Logs request. Nothing was sent. Use the Nanit app, or try again later."
     },
     "care_log_add_sign_in": {
       "message": "Nanit didn't accept Home Assistant's sign-in, or it couldn't be renewed. The entry was not saved. Try again in a moment."
@@ -364,7 +364,7 @@
       "message": "Nanit may have saved this entry. Check the Nanit app before trying again."
     },
     "care_log_add_amount": {
-      "message": "The amount must be more than 0, and at most 1,000 mL (about 34 fl oz). Nothing was sent."
+      "message": "The amount must be more than 0, and at most 1,000 mL (about 33 fl oz). Nothing was sent."
     },
     "care_log_add_no_minutes": {
       "message": "Give the minutes for at least one side. Nothing was sent."

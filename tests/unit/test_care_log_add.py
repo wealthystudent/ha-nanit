@@ -313,13 +313,20 @@ def _ordinary_day() -> list[CareLog]:
         ),
         (
             "add_bottle_feed",
-            {"amount": "4", "unit": "fl_oz"},
-            NewBottleFeed(time=NOW_S, amount_ml=118.29),
+            {
+                "amount": "4",
+                "unit": "fl_oz",
+                "time": "2026-11-20 09:30:00",
+                "note": "took it slowly",
+            },
+            NewBottleFeed(time=NOW_S - 1800, amount_ml=118.29, comment="took it slowly"),
         ),
         (
             "add_nursing",
-            {"left_minutes": 8, "right_minutes": 6},
-            NewNursing(time=NOW_S - 14 * 60, left_duration_s=480, right_duration_s=360),
+            {"left_minutes": 8, "right_minutes": 6, "note": "sleepy"},
+            NewNursing(
+                time=NOW_S - 14 * 60, left_duration_s=480, right_duration_s=360, comment="sleepy"
+            ),
         ),
         (
             "add_nursing",
@@ -335,8 +342,20 @@ def _ordinary_day() -> list[CareLog]:
         ),
         (
             "add_pumping",
-            {"left_amount": 60, "unit": "ml", "minutes": 0, "start": "2026-11-20T09:20:00"},
-            NewPumping(time=NOW_S - 2400, left_amount_ml=60.0, right_amount_ml=0.0, duration_s=0),
+            {
+                "left_amount": 60,
+                "unit": "ml",
+                "minutes": 0,
+                "start": "2026-11-20T09:20:00",
+                "note": "new flange",
+            },
+            NewPumping(
+                time=NOW_S - 2400,
+                left_amount_ml=60.0,
+                right_amount_ml=0.0,
+                duration_s=0,
+                comment="new flange",
+            ),
         ),
     ],
 )
@@ -742,6 +761,7 @@ async def test_a_throttled_entry_holds_reads_and_the_next_entry(
     reads = nanit.reads
 
     assert _reader(entry).requests_held
+    assert _reader(entry).throttled
     await _reader(entry).async_refresh()
     with pytest.raises(HomeAssistantError) as err:
         await _wet_diaper(hass, _calendar_of(hass, entry))
@@ -751,18 +771,66 @@ async def test_a_throttled_entry_holds_reads_and_the_next_entry(
     assert len(nanit.sent) == 1
 
 
-async def test_a_refused_read_holds_entries_too(
+async def test_a_refused_read_lets_entries_through(
     hass: HomeAssistant, client: Any, nanit: FakeNanit
 ) -> None:
+    """One press is one request. The reads stay held, and the sensors unavailable."""
+    nanit.logs = _ordinary_day()
     entry = await _set_up(hass, client, nanit)
     nanit.read_error = NanitRequestRefused("Calendar fetch", 403)
     await _reader(entry).async_refresh()
+    reads = nanit.reads
+
+    await _wet_diaper(hass, _calendar_of(hass, entry))
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert len(nanit.sent) == 1
+    assert _reader(entry).requests_held
+    assert nanit.reads == reads
+    assert _state(hass, entry, "last_diaper_change").state == STATE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("refused_too", [False, True])
+async def test_a_throttled_read_holds_entries_for_as_long_as_nanit_asks(
+    hass: HomeAssistant,
+    client: Any,
+    nanit: FakeNanit,
+    freezer: FrozenDateTimeFactory,
+    refused_too: bool,
+) -> None:
+    """Also when a refusal arrives during the wait, of a read already on its way."""
+    entry = await _set_up(hass, client, nanit)
+    reader, calendar = _reader(entry), _calendar_of(hass, entry)
+    answers = [asyncio.Event(), asyncio.Event()]
+
+    async def answer(number: int, error: Exception) -> None:
+        await answers[number].wait()
+        raise error
+
+    reads = [
+        asyncio.create_task(reader.async_request(lambda: answer(0, NanitRateLimited("x", 7200)))),
+        asyncio.create_task(reader.async_request(lambda: answer(1, NanitRequestRefused("x", 403)))),
+    ]
+    await asyncio.sleep(0)
+    answers[0].set()
+    await asyncio.wait(reads[:1])
+    freezer.tick(timedelta(seconds=7000))
+    if refused_too:
+        answers[1].set()
+        await asyncio.wait(reads[1:])
 
     with pytest.raises(HomeAssistantError) as err:
-        await _wet_diaper(hass, _calendar_of(hass, entry))
-
+        await _wet_diaper(hass, calendar)
     assert err.value.translation_key == "care_log_add_held"
     assert nanit.sent == []
+
+    # The refusal still holds the reads then, but not an entry.
+    freezer.tick(timedelta(seconds=201))
+    assert reader.requests_held is refused_too
+    await _wet_diaper(hass, calendar)
+    assert len(nanit.sent) == 1
+    answers[1].set()
+    await asyncio.gather(*reads, return_exceptions=True)
 
 
 @pytest.mark.parametrize("error", [NanitAuthError("expired"), NanitConnectionError("dns")])
@@ -801,11 +869,11 @@ async def test_a_hold_that_begins_during_the_renewal_stops_the_entry(
 ) -> None:
     entry = await _set_up(hass, client, nanit)
 
-    async def refused() -> None:
-        nanit.read_error = NanitRequestRefused("Calendar fetch", 403)
+    async def throttled() -> None:
+        nanit.read_error = NanitRateLimited("Calendar fetch", 600)
         await _reader(entry).async_refresh()
 
-    _during_renewal(client, refused)
+    _during_renewal(client, throttled)
 
     with pytest.raises(HomeAssistantError) as err:
         await _wet_diaper(hass, _calendar_of(hass, entry))
@@ -843,6 +911,29 @@ async def test_a_reader_gone_by_the_end_of_the_renewal_stops_the_entry(
         await _wet_diaper(hass, calendar)
 
     assert err.value.translation_key == "care_log_add_not_loaded"
+    assert nanit.sent == []
+
+
+@pytest.mark.parametrize("removed", [False, True])
+async def test_a_permission_gone_by_the_end_of_the_renewal_stops_the_entry(
+    hass: HomeAssistant, client: Any, nanit: FakeNanit, removed: bool
+) -> None:
+    entry = await _set_up(hass, client, nanit)
+    calendar = _calendar_of(hass, entry)
+    user = MockUser(groups=[]).add_to_hass(hass)
+    user.mock_policy({"entities": {"entity_ids": {calendar: True}}})
+
+    async def gone() -> None:
+        if removed:
+            await hass.auth.async_remove_user(user)
+        else:
+            user.mock_policy({"entities": {"entity_ids": {calendar: {POLICY_READ: True}}}})
+
+    _during_renewal(client, gone)
+
+    with pytest.raises(UnknownUser if removed else Unauthorized):
+        await _wet_diaper(hass, calendar, context=Context(user_id=user.id))
+
     assert nanit.sent == []
 
 

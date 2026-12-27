@@ -284,7 +284,7 @@ def _writable_reader(hass: HomeAssistant, calendar: str) -> NanitCareLogCoordina
         raise _invalid("care_log_add_read_only")
     for baby_uid, coordinator in entry.runtime_data.hub.care_log_coordinators.items():
         if care_log_calendar_id(entry.entry_id, baby_uid) == registered.unique_id:
-            if coordinator.requests_held:
+            if coordinator.throttled:
                 raise _failed("care_log_add_held")
             return coordinator
     raise _failed("care_log_add_not_loaded", calendar=calendar)
@@ -330,6 +330,7 @@ async def _async_add(build: _Build, call: ServiceCall) -> None:
         raise failure
 
     # Renewing the token can take a while: check again, just before sending.
+    await _async_check_permission(call, calendar)
     if _writable_reader(hass, calendar) is not coordinator:
         raise _failed("care_log_add_not_loaded", calendar=calendar)
     try:

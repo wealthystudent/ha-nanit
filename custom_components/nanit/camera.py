@@ -317,8 +317,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         # The route _write_route_state last saw.
         self._seen_route: str | None = None
         # go2rtc has to register again at the next keepalive or reconnect: its
-        # register got no cloud source, or an offer replaced the source a
-        # Preload plays.
+        # register failed or got no cloud source, or an offer replaced the
+        # source a Preload plays.
         self._rebind_due = False
         # The task registering a provider (see stream_source).
         self._register_task: asyncio.Task[Any] | None = None
@@ -428,6 +428,10 @@ class NanitCameraEntity(NanitEntity, Camera):
                 finally:
                     self._local_register_task = self._register_task = None
                 self._registered_route = route if requests == self._rebind_requests else None
+                if self._tracked_provider is not None and self._tracked_provider.failed:
+                    # Not right away, since go2rtc may be down for a while.
+                    self._tracked_provider.failed = False
+                    self._plan_rebind()
             if self._stream_route() != route:
                 # Moved to cloud while a provider was being registered for local.
                 self._detach_provider_for_cloud()
@@ -566,6 +570,20 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._rebind_requests += 1
         self._registered_route = None
         self._ensure_route_task()
+
+    @callback
+    def _plan_rebind(self) -> None:
+        """Have a go2rtc that can play the cloud stream registered again at the next keepalive.
+
+        On either route. A provider for the local stream only isn't tried
+        again, as before.
+        """
+        if self._removed or self._shutting_down:
+            return
+        self._rebind_due = True
+        if self._cancel_stream_keepalive_timer is None:
+            # Without a cloud source nothing else runs the keepalive.
+            self._schedule_stream_keepalive_timer()
 
     @callback
     def _restart_cloud_webrtc(self) -> None:
@@ -1274,10 +1292,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         the failure and asks again by itself.
         """
         if registering and self._cloud_webrtc:
-            self._rebind_due = True
-            if self._cancel_stream_keepalive_timer is None:
-                # Without a source nothing else runs the keepalive.
-                self._schedule_stream_keepalive_timer()
+            self._plan_rebind()
 
     def _cache_cloud_source(self, source: str) -> None:
         """Keep ``source`` as the cloud URL, with its renewal and keepalive timers.
@@ -1386,9 +1401,17 @@ class NanitCameraEntity(NanitEntity, Camera):
         # outlived a local miss still needs its keepalive.
         if self._local is not None and self._local.channel.consumer_count:
             self._handle_local_keepalive()
-        if self._rebind_due and self._control_connected():
+        # Before a register below, which clears the route until it is done. One
+        # that fails early asks the camera for nothing, and a viewer needs it.
+        on_cloud = self._go2rtc_on_cloud()
+        # While asleep it stays due: at the wake core may only register, which
+        # leaves a Preload that go2rtc still has on its old source. There may be
+        # no timer until then. The wake drops the source, and that plans one
+        # (see _cancel_stream_timers).
+        if self._rebind_due and self.is_on and self._control_connected():
             self._rebind_due = False
-            self._restart_cloud_webrtc()
+            if self._go2rtc_plays_cloud():
+                self._request_rebind()
         source = self._cached_stream_source
         if source is None:
             return
@@ -1396,7 +1419,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         hls = stream is not None and bool(stream.outputs())
         if (
             self.is_on
-            and (hls or self._go2rtc_on_cloud())
+            and (hls or on_cloud)
             and (self._stream_keepalive_task is None or self._stream_keepalive_task.done())
         ):
             self._stream_keepalive_task = self.hass.async_create_task(
@@ -1451,13 +1474,18 @@ class NanitCameraEntity(NanitEntity, Camera):
 
     @callback
     def _cancel_stream_timers(self) -> None:
-        """Cancel the expiry and keepalive timers for the cached source."""
+        """Cancel the expiry and keepalive timers for the cached source.
+
+        A keepalive is still planned while go2rtc has to register again.
+        """
         if self._cancel_stream_expiry_timer is not None:
             self._cancel_stream_expiry_timer()
             self._cancel_stream_expiry_timer = None
         if self._cancel_stream_keepalive_timer is not None:
             self._cancel_stream_keepalive_timer()
             self._cancel_stream_keepalive_timer = None
+        if self._rebind_due:
+            self._plan_rebind()
 
     @callback
     def _refresh_or_expire_stream_source(self, reason: str) -> None:

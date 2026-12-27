@@ -574,6 +574,8 @@ async def test_a_step_the_provider_lacks_does_not_stop_the_other(
     assert [event for event in rig.events if event[0] != "write"] == [left]
     assert caplog.text.count("Error registering WebRTC again for camera.nursery") == 1
     assert "AttributeError" in caplog.text
+    # Nor later, since a hook that isn't there won't come back.
+    assert rig.entity._rebind_due is False
 
 
 async def test_a_refresh_on_an_unchanged_route_leaves_the_provider_alone(
@@ -1651,6 +1653,167 @@ async def test_a_failed_register_with_a_cached_source(
     # The keepalive already running is what brings the Preload back.
     later.assert_not_called()
     assert rig.entity._rebind_due is True
+
+
+def _tick(rig: _Rig) -> None:
+    """Fire the keepalive timer now."""
+    assert rig.entity._cancel_stream_keepalive_timer is not None
+    rig.entity._handle_stream_keepalive()
+
+
+@pytest.mark.parametrize("route", ["local", "cloud"])
+async def test_a_failed_register_is_tried_again(
+    hass: HomeAssistant, rig_patches: Any, caplog: pytest.LogCaptureFixture, route: str
+) -> None:
+    rig = await _attached(rig_patches, hass, route="cloud" if route == "local" else "local")
+    _set_preload(rig, True)
+    register = rig.provider.async_register_camera
+    failing = AsyncMock(side_effect=aiohttp.ClientError("src=secret-token"))
+    rig.provider.async_register_camera = failing  # type: ignore[method-assign]
+    _move(rig, route)
+    await hass.async_block_till_done()
+    assert rig.provider.preload_source is None
+    # go2rtc stays down. Each tick tries once, and nothing runs in between.
+    for attempt in (1, 2, 3):
+        assert failing.await_count == attempt
+        assert rig.entity._route_refresh_task.done()
+        _tick(rig)
+        await hass.async_block_till_done()
+    assert caplog.text.count("Error registering WebRTC again for camera.nursery: ClientError") == 4
+    assert "secret-token" not in caplog.text
+    rig.provider.async_register_camera = register  # type: ignore[method-assign]
+    rig.events.clear()
+    _tick(rig)
+    await hass.async_block_till_done()
+    assert rig.binds == [("unregister",), ("register", route)]
+    assert rig.provider.preload_source == (FLV_URL if route == "local" else CLOUD_URL)
+    # Done, so the next one leaves it alone.
+    rig.events.clear()
+    rig.entity._handle_stream_keepalive()
+    await hass.async_block_till_done()
+    assert rig.binds == []
+
+
+async def test_a_failed_unregister_is_tried_again(hass: HomeAssistant, rig_patches: Any) -> None:
+    rig = await _attached(rig_patches, hass)
+    _set_preload(rig, True)
+    failing = AsyncMock(side_effect=aiohttp.ClientError())
+    with patch.object(rig.provider, "async_unregister_camera", failing):
+        rig.entity._request_rebind()
+        await hass.async_block_till_done()
+    # The register after it went well, and may have left the Preload as it was.
+    failing.assert_awaited_once()
+    assert rig.binds[-1] == ("register", "cloud")
+    rig.events.clear()
+    _tick(rig)
+    await hass.async_block_till_done()
+    assert rig.binds == [("unregister",), ("register", "cloud")]
+
+
+@pytest.mark.parametrize("preload", [False, True])
+async def test_a_viewer_is_kept_while_the_register_keeps_failing(
+    hass: HomeAssistant, rig_patches: Any, preload: bool
+) -> None:
+    rig = await _attached(rig_patches, hass)
+    _set_preload(rig, preload)
+    viewer = await _open(rig)
+
+    async def fails(_camera: Any) -> None:
+        # Waits for go2rtc's preloads, and never gets to read the source.
+        await asyncio.sleep(0)
+        raise RuntimeError
+
+    with patch.object(rig.provider, "async_register_camera", fails):
+        rig.entity._request_rebind()
+        await hass.async_block_till_done()
+        for _ in range(5):
+            rig.events.clear()
+            _tick(rig)
+            await hass.async_block_till_done()
+            assert rig.puts == [("put", CLOUD_URL)]
+    assert viewer.errors == []
+
+
+async def test_a_register_core_ran_that_failed_is_tried_again(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = await _attached(rig_patches, hass)
+    _set_preload(rig, True)
+    _set_on(rig, True)
+    _set_on(rig, False)
+    await rig.entity.async_refresh_providers()
+    assert rig.entity._webrtc_provider is None
+    rig.provider.error = RuntimeError()
+    _set_on(rig, True)
+    await hass.async_block_till_done()
+    assert _real(rig.entity) is rig.provider
+    assert rig.provider.preload_source is None
+    rig.provider.error = None
+    _tick(rig)
+    await hass.async_block_till_done()
+    assert rig.provider.preload_source == CLOUD_URL
+
+
+@pytest.mark.parametrize("dropped_by", ["expiry", "sleep"])
+async def test_a_register_due_survives_a_dropped_source(
+    hass: HomeAssistant, rig_patches: Any, dropped_by: str
+) -> None:
+    rig = await _attached(rig_patches, hass)
+    await _viewed(rig, hass)
+    _set_preload(rig, True)
+    _set_on(rig, True)
+    rig.provider.error = RuntimeError()
+    rig.entity._request_rebind()
+    await hass.async_block_till_done()
+    if dropped_by == "expiry":
+        rig.entity._expire_stream_source()
+        rig.provider.error = None
+    else:
+        _set_on(rig, False)
+        await rig.entity.async_refresh_providers()
+        rig.provider.error = None
+        # Not while it sleeps. At the wake core only registers, which leaves a
+        # Preload that go2rtc still has on its old source.
+        rig.events.clear()
+        _tick(rig)
+        await hass.async_block_till_done()
+        assert rig.binds == []
+        assert rig.entity._cancel_stream_keepalive_timer is None
+        # The wake plans the next one, before anything reads a source.
+        with patch.object(rig.entity, "_ensure_route_task"):
+            _set_on(rig, True)
+        assert rig.entity._cancel_stream_keepalive_timer is not None
+        rig.entity._ensure_route_task()
+        await hass.async_block_till_done()
+        assert rig.binds == [("register", "cloud")]
+    rig.events.clear()
+    _tick(rig)
+    await hass.async_block_till_done()
+    assert rig.binds == [("unregister",), ("register", "cloud")]
+    assert rig.provider.preload_source == CLOUD_URL
+
+
+@pytest.mark.parametrize("ending", ["removal", "shutdown"])
+async def test_a_register_failing_at_the_end_plans_nothing(
+    hass: HomeAssistant, rig_patches: Any, ending: str
+) -> None:
+    rig = await _attached(rig_patches, hass)
+    rig.provider.register_gate.clear()
+    rig.entity._request_rebind()
+    await asyncio.sleep(0)
+    rig.provider.error = RuntimeError()
+    end = hass.async_create_task(
+        rig.entity.async_will_remove_from_hass()
+        if ending == "removal"
+        else rig.entity.async_stop_pushes_on_shutdown()
+    )
+    await asyncio.sleep(0)
+    rig.provider.register_gate.set()
+    await end
+    await hass.async_block_till_done()
+    assert ("register", "cloud") in rig.binds
+    assert rig.entity._rebind_due is False
+    assert rig.entity._cancel_stream_keepalive_timer is None
 
 
 async def test_a_register_that_replaces_the_source_is_enough(

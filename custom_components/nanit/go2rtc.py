@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from functools import partial
 from http import HTTPStatus
@@ -92,10 +92,31 @@ class TrackedProvider:
         """Wrap ``provider``, taking over the views opened through an earlier one."""
         self.provider = provider
         self.sessions: dict[str, ViewerSession] = {} if sessions is None else sessions
+        # A register or unregister failed, so a Preload may be off or on an
+        # old source. Home Assistant only logs that when it ran the step. The
+        # camera then has go2rtc registered again later, on either route.
+        self.failed = False
 
     def __getattr__(self, name: str) -> Any:
         """Hand out the provider's own attribute."""
         return getattr(self.provider, name)
+
+    async def async_register_camera(self, camera: Camera) -> None:
+        """Register the camera, and remember if that failed."""
+        await self._async_step(self.provider.async_register_camera, camera)
+
+    async def async_unregister_camera(self, camera: Camera) -> None:
+        """Unregister the camera, and remember if that failed."""
+        await self._async_step(self.provider.async_unregister_camera, camera)
+
+    async def _async_step(
+        self, step: Callable[[Camera], Coroutine[Any, Any, None]], camera: Camera
+    ) -> None:
+        try:
+            await step(camera)
+        except Exception:
+            self.failed = True
+            raise
 
     async def async_handle_async_webrtc_offer(
         self,

@@ -140,6 +140,7 @@ def _cancel_entity_timers() -> Any:
     yield
     while _ENTITIES:
         entity = _ENTITIES.pop()
+        entity._rebind_due = False
         entity._cancel_stream_timers()
         entity._cancel_local_idle_stop()
         if entity._cancel_local_cooldown_timer is not None:

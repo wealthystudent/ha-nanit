@@ -33,7 +33,7 @@ from aionanit.models import ConnectionState
 from custom_components.nanit import camera as camera_module
 from custom_components.nanit import go2rtc as go2rtc_module
 from custom_components.nanit.camera import NanitCameraEntity
-from custom_components.nanit.go2rtc import TrackedProvider
+from custom_components.nanit.go2rtc import LocalOnlyProvider, TrackedProvider
 from custom_components.nanit.log_redaction import (
     async_install_stream_token_filter,
     async_remove_stream_token_filter,
@@ -176,9 +176,11 @@ async def _supported(_hass: HomeAssistant, camera: Any, provider: Any) -> Any:
 
 
 def _real(entity: Any) -> Any:
-    """The provider attached to ``entity``, without the wrapper that tracks its viewers."""
+    """The provider attached to ``entity``, without our wrapper."""
     provider = entity._webrtc_provider
-    return provider.provider if isinstance(provider, TrackedProvider) else provider
+    if isinstance(provider, (LocalOnlyProvider, TrackedProvider)):
+        return provider.provider
+    return provider
 
 
 class _Rig:
@@ -730,7 +732,7 @@ async def test_another_provider_leaves_at_once_on_a_flip(
     rig = rig_patches["rig"] = _Rig(hass, route="local")
     rig.provider.domain = "other"
     await rig.entity.async_refresh_providers()
-    assert rig.entity._webrtc_provider is rig.provider
+    assert _real(rig.entity) is rig.provider
     assert rig.entity._tracked_provider is None
     assert rig.entity._cloud_webrtc is True
     rig.entity._fall_back_to_cloud("test")
@@ -772,7 +774,7 @@ async def test_a_flip_before_go2rtc_answered_keeps_the_preload(
     rig.provider.unregister_gate.clear()
     with patch.object(rig.entity, "_ensure_route_task"):
         rig.entity._fall_back_to_cloud("test")
-    assert rig.entity._detached_providers == [rig.provider]
+    assert [p.provider for p in rig.entity._detached_providers] == [rig.provider]
     # Core refreshes before the route task has told the provider.
     refresh = hass.async_create_task(rig.entity.async_refresh_providers())
     rig.provider.unregister_gate.set()
@@ -2223,18 +2225,205 @@ async def test_nobody_is_told_without_a_reason(
     assert viewer.errors == []
 
 
-async def test_go2rtc_is_not_wrapped_with_the_gate_off(
+async def test_go2rtc_is_not_tracked_with_the_gate_off(
     hass: HomeAssistant, rig_patches: Any
 ) -> None:
     rig = rig_patches["rig"] = _Rig(hass, route="local")
     rig.api.version = "1.9.14"
     await rig.entity.async_refresh_providers()
-    assert rig.entity._webrtc_provider is rig.provider
+    assert _real(rig.entity) is rig.provider
     assert rig.entity._tracked_provider is None
     viewer = await _open(rig)
     _move(rig, "cloud")
     await hass.async_block_till_done()
     assert viewer.errors == []
+
+
+# An old go2rtc, a provider that isn't go2rtc, and that one with a go2rtc that
+# plays the cloud stream.
+_LOCAL_ONLY = [("go2rtc", "1.9.14"), ("other", "1.9.14"), ("other", "1.10.0")]
+
+
+@pytest.mark.parametrize(("domain", "version"), _LOCAL_ONLY)
+@pytest.mark.parametrize("call", ["offer", "async_on_camera_prefs_update", "async_get_image"])
+async def test_a_call_overtaken_by_a_fallback_gets_no_cloud_url(
+    hass: HomeAssistant, rig_patches: Any, call: str, domain: str, version: str
+) -> None:
+    rig = rig_patches["rig"] = _Rig(hass, route="local")
+    rig.provider.domain, rig.api.version = domain, version
+    given: list[str | None] = []
+
+    async def reads_later(camera: Any, *_args: Any, **_kwargs: Any) -> None:
+        # As go2rtc's provider does after it asked go2rtc for its preloads.
+        await asyncio.sleep(0)
+        given.append(await camera.stream_source())
+
+    name = "async_handle_async_webrtc_offer" if call == "offer" else call
+    setattr(rig.provider, name, reads_later)
+    await rig.entity.async_refresh_providers()
+    trial = asyncio.Event()
+
+    async def wait(_timeout: float) -> None:
+        if asyncio.current_task() is pending:
+            await trial.wait()
+
+    with patch.object(rig.entity, "_async_wait_for_local_trial", wait):
+        if call == "offer":
+            pending = hass.async_create_task(_open(rig))
+        else:
+            pending = hass.async_create_task(getattr(rig.entity._webrtc_provider, call)(rig.entity))
+        for _ in range(3):
+            await asyncio.sleep(0)
+        rig.entity._fall_back_to_cloud("test")
+        # HLS isn't refused while the call waits, nor is a plain reader.
+        assert await hass.async_create_task(rig.entity.stream_source()) == CLOUD_URL
+        assert await rig.entity.stream_source() == CLOUD_URL
+        assert rig.entity._local_only_tasks == {pending}
+        rig.events.clear()
+        trial.set()
+        await pending
+        assert given == [None]
+        assert rig.puts == []
+    assert rig.entity._local_only_tasks == set()
+    await hass.async_block_till_done()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_a_guarded_call_that_ends_badly_is_forgotten(
+    hass: HomeAssistant, rig_patches: Any, cancelled: bool
+) -> None:
+    rig = rig_patches["rig"] = _Rig(hass, route="local")
+    rig.api.version = "1.9.14"
+    await rig.entity.async_refresh_providers()
+    release = asyncio.Event()
+
+    async def fails(_camera: Any) -> None:
+        await release.wait()
+        raise RuntimeError
+
+    rig.provider.async_get_image = fails  # type: ignore[attr-defined]
+    provider: Any = rig.entity._webrtc_provider
+    # In a task of its own, so that it can be told apart from this one.
+    pending = hass.async_create_task(provider.async_get_image(rig.entity))
+    await asyncio.sleep(0)
+    assert rig.entity._local_only_tasks == {pending}
+    if cancelled:
+        pending.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError):
+        await pending
+    assert rig.entity._local_only_tasks == set()
+
+
+async def test_a_local_only_provider_is_passed_everything(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = rig_patches["rig"] = _Rig(hass, route="local")
+    rig.api.version = "1.9.14"
+    await rig.entity.async_refresh_providers()
+    provider: Any = rig.entity._webrtc_provider
+    assert isinstance(provider, LocalOnlyProvider)
+    # Not a coroutine, so core gets its effect at once.
+    provider.async_close_session("one")
+    assert rig.provider.closed == ["one"]
+    image = AsyncMock(return_value=b"image")
+    rig.provider.async_get_image = image  # type: ignore[attr-defined]
+    assert await provider.async_get_image(rig.entity, width=640, height=None) == b"image"
+    image.assert_awaited_once_with(rig.entity, width=640, height=None)
+
+
+async def test_a_local_only_offer_masks_the_secret_and_nothing_else(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = rig_patches["rig"] = _Rig(hass, route="local")
+    rig.api.version = "1.9.14"
+    await rig.entity.async_refresh_providers()
+    candidate = WebRTCCandidate(RTCIceCandidateInit("candidate"))
+    url = "http://127.0.0.1:8123/nanit/cam_1.flv?k="
+
+    given: list[tuple[Any, ...]] = []
+
+    async def offer(*args: Any) -> None:
+        *rest, send_message = args
+        given.append(tuple(rest))
+        send_message(WebRTCAnswer("answer"))
+        send_message(candidate)
+        # Each one is passed on, as without the wrapper.
+        for _ in range(2):
+            send_message(WebRTCError("go2rtc_webrtc_offer_failed", f"exec: {url}TOKEN: I/O error"))
+
+    rig.provider.async_handle_async_webrtc_offer = offer  # type: ignore[method-assign]
+    viewer = await _open(rig)
+    error = WebRTCError("go2rtc_webrtc_offer_failed", f"exec: {url}***: I/O error")
+    assert viewer.messages == [WebRTCAnswer("answer"), candidate, error, error]
+    assert given == [(rig.entity, "offer", "one")]
+
+
+async def test_a_local_pick_overtaken_by_a_fallback_starts_no_cloud_push(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    """The pick reads the source outside any call to a provider."""
+    rig = rig_patches["rig"] = _Rig(hass, route="local")
+    rig.api.version = "1.9.14"
+    trial = asyncio.Event()
+
+    async def wait(_timeout: float) -> None:
+        await trial.wait()
+
+    with patch.object(rig.entity, "_async_wait_for_local_trial", wait):
+        refresh = hass.async_create_task(rig.entity.async_refresh_providers())
+        while rig.entity._local_register_task is None:
+            await asyncio.sleep(0)
+        rig.entity._fall_back_to_cloud("test")
+        trial.set()
+        await refresh
+        await hass.async_block_till_done()
+    assert rig.puts == []
+    assert rig.binds == []
+    assert rig.entity._webrtc_provider is None
+
+
+async def test_a_call_to_a_replaced_provider_gets_no_cloud_url(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = rig_patches["rig"] = _Rig(hass, route="local")
+    rig.api.version = "1.9.14"
+    release = asyncio.Event()
+    given: list[str | None] = []
+
+    async def reads_later(camera: Any, *_args: Any) -> None:
+        await release.wait()
+        given.append(await camera.stream_source())
+
+    rig.provider.async_handle_async_webrtc_offer = reads_later  # type: ignore[method-assign]
+    await rig.entity.async_refresh_providers()
+    pending = hass.async_create_task(_open(rig))
+    await asyncio.sleep(0)
+    # go2rtc's integration is reloaded before the camera falls back.
+    rig.provider = _Go2rtc(rig.events)
+    await rig.entity.async_refresh_providers()
+    assert _real(rig.entity) is rig.provider
+    rig.entity._fall_back_to_cloud("test")
+    release.set()
+    await pending
+    assert given == [None]
+    await hass.async_block_till_done()
+
+
+async def test_a_local_only_provider_is_registered_once(
+    hass: HomeAssistant, rig_patches: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = rig_patches["rig"] = _Rig(hass, route="local")
+    rig.api.version = "1.9.14"
+    await rig.entity.async_refresh_providers()
+    provider = rig.entity._webrtc_provider
+    assert isinstance(provider, LocalOnlyProvider)
+    await rig.entity.async_refresh_providers()
+    assert rig.entity._webrtc_provider is provider
+    assert rig.binds == [("register", "local")]
+    # A hook an older Home Assistant doesn't have is still missing.
+    monkeypatch.delattr(_Go2rtc, "async_unregister_camera")
+    assert not hasattr(provider, "async_unregister_camera")
 
 
 async def test_a_new_url_tells_the_viewers_on_the_old_one(

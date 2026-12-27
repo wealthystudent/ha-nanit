@@ -37,6 +37,7 @@ from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity
 from .go2rtc import (
     GO2RTC_DOMAIN,
+    LocalOnlyProvider,
     TrackedProvider,
     ViewerSession,
     async_go2rtc_plays_cloud,
@@ -307,6 +308,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         # set, with the views opened through it. Made once and kept, since
         # Home Assistant registers a provider again when it isn't the same one.
         self._tracked_provider: TrackedProvider | None = None
+        # Any other provider as handed out, kept for the same reason, and the
+        # tasks inside a call to one (see stream_source).
+        self._local_only_provider: LocalOnlyProvider | None = None
+        self._local_only_tasks: set[asyncio.Task[Any] | None] = set()
         # The provider last registered again, for the removal to unregister.
         self._rebound_provider: Any = None
         # The route _write_route_state last saw.
@@ -656,10 +661,18 @@ class NanitCameraEntity(NanitEntity, Camera):
     def _track(self, provider: Any) -> Any:
         """Return go2rtc's provider wrapped to track its viewers, if it plays the cloud.
 
-        The same one each time, so Home Assistant sees no change.
+        Any other is wrapped so that it never gets the cloud URL. The same
+        wrapper each time, so Home Assistant sees no change.
         """
+        if provider is None:
+            return None
         if not self._cloud_webrtc or not _is_go2rtc(provider):
-            return provider
+            local_only = self._local_only_provider
+            if local_only is None or local_only.provider is not provider:
+                local_only = self._local_only_provider = LocalOnlyProvider(
+                    provider, self._local_only_tasks
+                )
+            return local_only
         tracked = self._tracked_provider
         if tracked is None or tracked.provider is not provider:
             # go2rtc itself keeps running when its integration is reloaded, and
@@ -1184,14 +1197,17 @@ class NanitCameraEntity(NanitEntity, Camera):
             return None
         if (url := self._local_stream_source()) is not None:
             return url
-        # go2rtc's register with preload on reads the source only after its
-        # REST calls, by when a fallback may have moved the route to cloud.
-        # The refresh detaches the provider afterwards, but go2rtc would
-        # already have the cloud stream, which panics it before 1.10.0. A
-        # newer one is registered again for cloud. Only the registering task
-        # is refused, so HLS and every other caller still get the cloud.
-        if self._local_register_task is not None and (
-            asyncio.current_task() is self._local_register_task
+        # A call to a provider can read the source only after its REST calls or
+        # the wait above, by when a fallback may have moved the route to cloud.
+        # _local_only_tasks covers every call to a provider that may not have
+        # the cloud URL, which panics go2rtc before 1.10.0. _local_register_task
+        # covers a refresh for the local route on any setup: the pick, and the
+        # register of a go2rtc that may have it, which is registered again for
+        # cloud anyway. Only those tasks are refused, so HLS and every other
+        # caller still get the cloud.
+        task = asyncio.current_task()
+        if task in self._local_only_tasks or (
+            self._local_register_task is not None and task is self._local_register_task
         ):
             _LOGGER.debug("No local stream for camera %s to give go2rtc", self._camera.uid)
             return None

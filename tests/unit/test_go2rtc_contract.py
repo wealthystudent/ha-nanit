@@ -27,8 +27,10 @@ _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
 from homeassistant.components.camera.webrtc import WebRTCClientConfiguration, WebRTCError
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.nanit import go2rtc as go2rtc_module
+from custom_components.nanit.go2rtc import LocalOnlyProvider
 
 from .test_cloud_webrtc import (  # noqa: F401  (fixtures used by name)
     CLOUD_URL,
@@ -67,6 +69,8 @@ class _FakeGo2rtc:
         # Every stream a peer was ever attached to, replaced ones included.
         self.playing: list[_Stream] = []
         self.preloads: set[str] = set()
+        self.preload_gate = asyncio.Event()
+        self.preload_gate.set()
         self.sockets = 0
         self.answers: list[asyncio.Future[None]] = []
         self.candidates: list[str] = []
@@ -118,6 +122,7 @@ class _FakeGo2rtc:
         return web.Response()
 
     async def _get_preloads(self, _request: web.Request) -> web.Response:
+        await self.preload_gate.wait()
         return web.json_response({name: {"query": ""} for name in self.preloads})
 
     async def _put_preload(self, request: web.Request) -> web.Response:
@@ -381,6 +386,29 @@ async def test_a_preload_switched_off_during_its_register_goes_at_the_next_move(
     assert go2rtc.preloads == set()
     assert viewer.errors == []
     assert go2rtc.sockets == 1
+
+
+async def test_a_preload_switched_on_during_a_fallback_never_reads_the_cloud(
+    world: _World,
+) -> None:
+    rig, go2rtc = world.rig, world.go2rtc
+    # A go2rtc that may not have the cloud URL.
+    rig.hass.data[go2rtc_module._PLAYS_CLOUD] = False
+    await rig.entity.async_refresh_providers()
+    assert isinstance(rig.entity._webrtc_provider, LocalOnlyProvider)
+    go2rtc.preload_gate.clear()
+    _set_preload(rig, True)
+    update = rig.hass.async_create_task(
+        rig.entity._webrtc_provider.async_on_camera_prefs_update(rig.entity)
+    )
+    await asyncio.sleep(0.05)
+    _move(rig, "cloud")
+    go2rtc.preload_gate.set()
+    with pytest.raises(HomeAssistantError, match="no stream source"):
+        await update
+    await world.settle()
+    assert go2rtc.streams == {}
+    assert rig.puts == []
 
 
 async def test_a_view_told_before_its_offer_went_out_leaves_nothing_open(world: _World) -> None:

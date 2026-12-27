@@ -10,9 +10,11 @@ Assistant internals, so anything unexpected counts as a go2rtc that can't.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from http import HTTPStatus
 from typing import Any
 
@@ -163,6 +165,50 @@ class TrackedProvider:
                 _LOGGER.debug(
                     "Could not tell WebRTC session %s: %s", session_id, type(err).__name__
                 )
+
+
+class LocalOnlyProvider:
+    """A provider that must not be given the cloud URL.
+
+    A camera can fall back to the cloud while a call to its provider still
+    waits, and the call reads the source only after that. So the tasks inside
+    a call are kept in ``tasks``, and stream_source() refuses them the cloud.
+    A task that the provider starts itself is not covered.
+    """
+
+    def __init__(
+        self, provider: CameraWebRTCProvider, tasks: set[asyncio.Task[Any] | None]
+    ) -> None:
+        """Wrap ``provider``, noting in ``tasks`` who is inside a call to it."""
+        self.provider = provider
+        self.tasks = tasks
+
+    def __getattr__(self, name: str) -> Any:
+        """Hand out the provider's own attribute, with its coroutines noted."""
+        attribute = getattr(self.provider, name)
+        if not inspect.iscoroutinefunction(attribute):
+            return attribute
+        return partial(self._async_call, attribute)
+
+    async def _async_call(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        task = asyncio.current_task()
+        self.tasks.add(task)
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            self.tasks.discard(task)
+
+    async def async_handle_async_webrtc_offer(
+        self, camera: Camera, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage
+    ) -> None:
+        """Pass the offer on, with the local URL's secret masked in an error."""
+
+        @callback
+        def send(message: WebRTCMessage) -> None:
+            send_message(_redacted(message))
+
+        offer = self.provider.async_handle_async_webrtc_offer
+        await self._async_call(offer, camera, offer_sdp, session_id, send)
 
 
 def _managed_go2rtc(hass: HomeAssistant) -> tuple[str, ClientSession] | None:

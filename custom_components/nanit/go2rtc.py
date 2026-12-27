@@ -31,6 +31,7 @@ from homeassistant.core import HomeAssistant, callback
 from yarl import URL
 
 from .const import DOMAIN
+from .log_redaction import redact_stream_token
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +48,13 @@ _TIMEOUT = ClientTimeout(total=5)
 _PLAYS_CLOUD = f"{DOMAIN}_go2rtc_plays_cloud"
 
 WEBRTC_ERROR_MOVED = "nanit_webrtc_moved"
+
+
+def _redacted(message: WebRTCMessage) -> WebRTCMessage:
+    """Mask the token in an error. go2rtc passes on what ffmpeg printed, URL included."""
+    if isinstance(message, WebRTCError):
+        return WebRTCError(message.code, redact_stream_token(message.message))
+    return message
 
 
 @dataclass(slots=True, eq=False)
@@ -107,7 +115,7 @@ class TrackedProvider:
                 del self.sessions[session_id]
             elif isinstance(message, WebRTCAnswer):
                 session.answered = True
-            send_message(message)
+            send_message(_redacted(message))
 
         try:
             await self.provider.async_handle_async_webrtc_offer(camera, offer_sdp, session_id, send)

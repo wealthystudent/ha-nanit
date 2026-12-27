@@ -25,7 +25,7 @@ from aiohttp.test_utils import TestServer
 # Camera imports pull in turbojpeg; stub it like test_entities.py does.
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
-from homeassistant.components.camera.webrtc import WebRTCClientConfiguration
+from homeassistant.components.camera.webrtc import WebRTCClientConfiguration, WebRTCError
 from homeassistant.core import HomeAssistant
 
 from custom_components.nanit import go2rtc as go2rtc_module
@@ -70,6 +70,8 @@ class _FakeGo2rtc:
         self.sockets = 0
         self.answers: list[asyncio.Future[None]] = []
         self.candidates: list[str] = []
+        # What an offer gets instead of an answer.
+        self.error: str | None = None
         self.answer_gate = asyncio.Event()
         self.answer_gate.set()
         self.app = web.Application()
@@ -150,6 +152,9 @@ class _FakeGo2rtc:
 
     async def _answer(self, socket: web.WebSocketResponse, source: str) -> None:
         await self.answer_gate.wait()
+        if self.error is not None:
+            await socket.send_json({"type": "error", "value": self.error})
+            return
         if not socket.closed:
             await socket.send_json({"type": "webrtc", "value": {"type": "answer", "sdp": source}})
         # go2rtc sends these after the answer, as it finds them.
@@ -232,6 +237,16 @@ async def test_unregistering_tells_the_browser_nothing(world: _World) -> None:
     assert world.go2rtc.peers == [("one", FLV_URL)]
     assert viewer.errors == []
     assert len(viewer.messages) == 1
+
+
+async def test_what_ffmpeg_printed_is_shown_without_the_token(world: _World) -> None:
+    # A rotated or flipped camera is played through ffmpeg.
+    url = "rtmps://media-secured.nanit.com/nanit/baby1."
+    world.go2rtc.error = f"webrtc: streams: ffmpeg:{url}eyJhbGci.TOKEN: I/O error"
+    viewer = await world.view("one")
+    assert viewer.messages == [
+        WebRTCError("go2rtc_webrtc_offer_failed", f"webrtc: streams: ffmpeg:{url}***: I/O error")
+    ]
 
 
 async def test_a_move_tells_each_viewer_exactly_once(world: _World) -> None:

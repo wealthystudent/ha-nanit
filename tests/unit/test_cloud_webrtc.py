@@ -2121,6 +2121,34 @@ async def test_only_the_offers_own_answer_reaches_a_told_viewer(
     assert viewer.sources == []
 
 
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        (
+            "rtmps://media-secured.nanit.com/nanit/baby1.eyJhbGci.TOKEN_part-2",
+            "rtmps://media-secured.nanit.com/nanit/baby1.***",
+        ),
+        (
+            "http://127.0.0.1:8123/nanit/cam_1.flv?k=TOKEN",
+            "http://127.0.0.1:8123/nanit/cam_1.flv?k=***",
+        ),
+    ],
+)
+async def test_an_error_reaches_the_browser_without_the_token(
+    hass: HomeAssistant, rig_patches: Any, url: str, shown: str
+) -> None:
+    rig = await _attached(rig_patches, hass)
+
+    async def offer(_camera: Any, _sdp: str, _session_id: str, send_message: Any) -> None:
+        send_message(WebRTCError("go2rtc_webrtc_offer_failed", f"exec: {url}: I/O error"))
+
+    with patch.object(rig.provider, "async_handle_async_webrtc_offer", offer):
+        viewer = await _open(rig)
+    assert viewer.messages == [
+        WebRTCError("go2rtc_webrtc_offer_failed", f"exec: {shown}: I/O error")
+    ]
+
+
 @pytest.mark.parametrize("start", ["local", "cloud"])
 async def test_a_route_change_tells_each_viewer_once(
     hass: HomeAssistant, rig_patches: Any, start: str

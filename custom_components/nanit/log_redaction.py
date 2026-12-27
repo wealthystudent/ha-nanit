@@ -12,7 +12,8 @@ that prints the URL. For the stream worker that is a per-camera logger: Home Ass
 each camera's stream with ``stream_label=<entity_id>`` and logs it under
 ``homeassistant.components.stream.stream.<entity_id>``, so each camera entity attaches the filter
 to its own stream logger. go2rtc relays its output through one fixed logger, covered globally,
-and so does ha-ffmpeg, which logs its command line when a still is read from the stream.
+and so does ha-ffmpeg, which logs its command line when a still is read from the stream. The
+camera component logs errors from go2rtc's API, whose request URL carries the source.
 """
 
 from __future__ import annotations
@@ -29,6 +30,10 @@ from .const import DOMAIN
 STREAM_LOGGERS = (
     "homeassistant.components.stream",
     "homeassistant.components.go2rtc.server",
+    # The camera component logs a failed WebRTC register with its traceback,
+    # and go2rtc's API takes the source as part of the request URL.
+    "homeassistant.components.camera",
+    "homeassistant.components.camera.webrtc",
     # ha-ffmpeg logs each ffmpeg command line, input URL included, when the
     # camera takes a still from the live stream.
     "haffmpeg.core",

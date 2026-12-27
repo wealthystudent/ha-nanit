@@ -3687,7 +3687,8 @@ async def test_a_removed_entity_is_not_written_on_a_pause(hass: HomeAssistant) -
 
 
 # ----------------------------------------------------------------------
-# WebRTC only on the local route (go2rtc panics on the cloud stream)
+# WebRTC only on the local route (go2rtc before 1.10.0 panics on the cloud
+# stream; test_cloud_webrtc.py has the newer ones)
 # ----------------------------------------------------------------------
 
 

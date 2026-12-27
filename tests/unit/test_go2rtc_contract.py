@@ -68,7 +68,8 @@ class _FakeGo2rtc:
         self.streams: dict[str, _Stream] = {}
         # Every stream a peer was ever attached to, replaced ones included.
         self.playing: list[_Stream] = []
-        self.preloads: set[str] = set()
+        # The stream each Preload reads, which stays the one it began on.
+        self.preloads: dict[str, _Stream] = {}
         self.preload_gate = asyncio.Event()
         self.preload_gate.set()
         self.sockets = 0
@@ -105,10 +106,11 @@ class _FakeGo2rtc:
 
     def _describe(self, stream: _Stream) -> dict[str, Any]:
         url = stream.source
-        if stream.peers and url.startswith("rtmps:"):
+        readers = len(stream.peers) + sum(held is stream for held in self.preloads.values())
+        if readers and url.startswith("rtmps:"):
             # Connected: the key at the end is gone.
             url = url.rpartition("/")[0]
-        return {"producers": [{"url": url}], "consumers": [{"id": 1}] * len(stream.peers)}
+        return {"producers": [{"url": url}], "consumers": [{"id": 1}] * readers}
 
     async def _get_streams(self, request: web.Request) -> web.Response:
         if (name := request.query.get("src")) is None:
@@ -126,11 +128,14 @@ class _FakeGo2rtc:
         return web.json_response({name: {"query": ""} for name in self.preloads})
 
     async def _put_preload(self, request: web.Request) -> web.Response:
-        self.preloads.add(request.query["src"])
+        name = request.query["src"]
+        if name not in self.streams:
+            raise web.HTTPInternalServerError
+        self.preloads[name] = self.streams[name]
         return web.Response()
 
     async def _delete_preload(self, request: web.Request) -> web.Response:
-        self.preloads.discard(request.query["src"])
+        self.preloads.pop(request.query["src"], None)
         return web.Response()
 
     async def _ws(self, request: web.Request) -> web.WebSocketResponse:
@@ -297,6 +302,27 @@ async def test_a_viewer_go2rtc_leaves_out_is_kept_and_moved(world: _World) -> No
     assert (await world.view("again")).sources == [NEW_URL]
 
 
+async def test_a_preload_go2rtc_leaves_out_is_kept_and_moved(world: _World) -> None:
+    rig, go2rtc = world.rig, world.go2rtc
+    _set_preload(rig, True)
+    _move(rig, "cloud")
+    await world.settle()
+    await world.view("one")
+    # The offer added the stream again, and the Preload stays on the old one.
+    assert go2rtc.streams[STREAM] is not go2rtc.preloads[STREAM]
+    rig.entity.close_webrtc_session("one")
+    go2rtc.streams[STREAM].peers.clear()
+    rig.events.clear()
+    rig.entity._handle_stream_keepalive()
+    await world.settle()
+    assert rig.puts == [("put", CLOUD_URL)]
+    _renew_to(rig, NEW_URL)
+    _expire(rig)
+    await world.settle()
+    assert rig.entity._cached_stream_source == NEW_URL
+    assert go2rtc.preloads[STREAM].source == NEW_URL
+
+
 async def test_a_view_cut_off_before_its_answer_is_told(world: _World) -> None:
     rig, go2rtc = world.rig, world.go2rtc
     _set_preload(rig, True)
@@ -377,13 +403,13 @@ async def test_a_preload_switched_off_during_its_register_goes_at_the_next_move(
     rig.camera.async_start_streaming = start
     release.set()
     await world.settle()
-    assert go2rtc.preloads == {STREAM}
+    assert set(go2rtc.preloads) == {STREAM}
     viewer = await world.view("one")
     rig.events.clear()
     # The same source again, so the view stays, its session too.
     await rig.entity.async_reset_stream()
     await world.settle()
-    assert go2rtc.preloads == set()
+    assert go2rtc.preloads == {}
     assert viewer.errors == []
     assert go2rtc.sockets == 1
 

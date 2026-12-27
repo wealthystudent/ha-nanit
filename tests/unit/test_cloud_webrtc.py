@@ -67,6 +67,8 @@ class _Api:
         self.connector: Any = MagicMock(spec=aiohttp.UnixConnector)
         self.version = version
         self.consumers: Any = []
+        self.preloads: dict[str, Any] = {}
+        self.preload_status = 200
         self.error: Exception | None = None
         self.status = self.stream_status = 200
         self.gate = asyncio.Event()
@@ -79,7 +81,10 @@ class _Api:
         api = self
 
         class _Response:
-            status = api.stream_status if url.path == "/api/streams" else api.status
+            status = {
+                "/api/streams": api.stream_status,
+                "/api/preload": api.preload_status,
+            }.get(url.path, api.status)
 
             def raise_for_status(self) -> None:
                 if self.status >= 400:
@@ -94,6 +99,8 @@ class _Api:
                         if not isinstance(api.version, str)
                         else {"version": api.version}
                     )
+                if url.path == "/api/preload":
+                    return api.preloads
                 return {"producers": [], "consumers": api.consumers}
 
         class _Context:
@@ -360,7 +367,7 @@ async def test_watched_reads_the_cameras_consumers(
     camera = MagicMock(entity_id="camera.nursery", unique_id="cam 1")
     camera.platform.platform_name = "nanit"
     assert await go2rtc_module.async_go2rtc_watched(hass, camera) is watched
-    (url,) = api.requests
+    url = api.requests[0]
     # Core's identifier is itself percent-encoded, and go2rtc has to read it so.
     assert url.path == "/api/streams"
     assert url.query["src"] == "nanit_cam%201"
@@ -369,6 +376,24 @@ async def test_watched_reads_the_cameras_consumers(
     assert await go2rtc_module.async_go2rtc_watched(hass, camera) is False
     api.error = TimeoutError()
     assert await go2rtc_module.async_go2rtc_watched(hass, camera) is None
+
+
+async def test_watched_looks_a_preload_up_by_itself(hass: HomeAssistant) -> None:
+    _go2rtc_data(hass, api := _Api())
+    camera = MagicMock(entity_id="camera.nursery", unique_id="cam 1")
+    camera.platform.platform_name = "nanit"
+    api.preloads = {"nanit_cam%202": {"consumer": {}, "query": "audio&video"}}
+    assert await go2rtc_module.async_go2rtc_watched(hass, camera) is False
+    api.preloads["nanit_cam%201"] = api.preloads.pop("nanit_cam%202")
+    assert await go2rtc_module.async_go2rtc_watched(hass, camera) is True
+    # Not read is not known, whatever the stream's readers were.
+    api.preload_status = 500
+    assert await go2rtc_module.async_go2rtc_watched(hass, camera) is None
+    # A reader is enough by itself.
+    api.consumers = [{"id": 1}]
+    api.requests.clear()
+    assert await go2rtc_module.async_go2rtc_watched(hass, camera) is True
+    assert [url.path for url in api.requests] == ["/api/streams"]
 
 
 # ----------------------------------------------------------------------

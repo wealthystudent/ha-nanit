@@ -296,8 +296,9 @@ async def async_go2rtc_preloads(hass: HomeAssistant, camera: Camera) -> bool:
 async def async_go2rtc_watched(hass: HomeAssistant, camera: Camera) -> bool | None:
     """Return whether anything reads ``camera`` from Home Assistant's go2rtc.
 
-    A go2rtc Preload counts, as it does for go2rtc. None if go2rtc doesn't say.
-    A viewer can be missing from its answer (see TrackedProvider).
+    A go2rtc Preload counts. It is also looked up by itself, since go2rtc
+    leaves it out of the stream's readers once an offer adds the stream again.
+    The same happens to viewers (see TrackedProvider). None if go2rtc doesn't say.
     """
     if (go2rtc := _managed_go2rtc(hass)) is None:
         return False
@@ -306,8 +307,11 @@ async def async_go2rtc_watched(hass: HomeAssistant, camera: Camera) -> bool | No
     except ImportError:
         return False
     url, session = go2rtc
-    data = await _async_get(
-        session,
-        URL(url).with_path("/api/streams").with_query(src=get_camera_identifier(camera)),
-    )
-    return None if data is None else bool(data.get("consumers"))
+    identifier = get_camera_identifier(camera)
+    data = await _async_get(session, URL(url).with_path("/api/streams").with_query(src=identifier))
+    if data is None:
+        return None
+    if data.get("consumers"):
+        return True
+    preloads = await _async_get(session, URL(url).with_path("/api/preload"))
+    return None if preloads is None else identifier in preloads

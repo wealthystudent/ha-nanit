@@ -512,3 +512,37 @@ async def test_reconnect_reinit_failure_is_contained() -> None:
     await camera._async_on_reconnected()
 
     camera._async_enable_sensor_push.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stop_fails_pending_send_with_camera_unavailable() -> None:
+    """async_stop must fail an in-flight send with NanitCameraUnavailable.
+
+    A bare CancelledError would leak the cancellation machinery to callers
+    instead of the camera's own "stopped" error.
+    """
+    camera, _ = _make_camera()
+    camera._stopped = False
+
+    transport = MagicMock()
+    transport.connected = True
+    transport.idle_seconds = 0.0
+    transport.async_send = AsyncMock()
+    transport.async_close = AsyncMock()
+    camera._transport = transport
+
+    send = asyncio.create_task(
+        camera._send_request(
+            RequestType.GET_STATUS,
+            timeout=5.0,
+            get_status=GetStatus(all=True),
+        )
+    )
+    while camera._pending.pending_count == 0:
+        await asyncio.sleep(0)
+
+    await camera.async_stop()
+
+    with pytest.raises(NanitCameraUnavailable, match="stopped"):
+        await asyncio.wait_for(send, timeout=1.0)
+    assert camera._pending.pending_count == 0

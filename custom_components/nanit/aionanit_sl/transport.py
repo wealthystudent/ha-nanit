@@ -184,6 +184,7 @@ _KEY_SEP = "::"
 try:
     from .sound_light_pb2 import (
         Color,
+        FavoriteId,
         GetSettings,
         Message,
         Request,
@@ -1104,6 +1105,13 @@ class SoundLightTransport:
             # Set brightness separately in Settings (matches official APK pattern)
             if "brightness" in color_info:
                 settings.brightness = float(color_info["brightness"])
+        if "current_favorite_id" in kwargs:
+            # Play a stored favourite by id, the way the Sound + Light app does
+            # (Settings.currentFavorite). The device applies the favourite's
+            # saved sound, volume, colour and brightness itself.
+            favorite_id = FavoriteId()
+            favorite_id.id = int(kwargs["current_favorite_id"])
+            settings.currentFavorite.CopyFrom(favorite_id)
         if "sound" in kwargs:
             sound_option = kwargs["sound"]
             sound_data = Sound()
@@ -1325,6 +1333,10 @@ class SoundLightTransport:
             get_settings.clock = True
             get_settings.temperature = True
             get_settings.humidity = True
+            # Ask for the stored favourites and which one is active. Devices
+            # that don't know these flags simply leave the fields out.
+            get_settings.favorites = True
+            get_settings.currentFavorite = True
 
             # Create Request with GetSettings in field 5. A unique id (not a
             # hardcoded 1) keeps it from colliding with control-command ids in
@@ -1553,6 +1565,41 @@ class SoundLightTransport:
                 if saturation is not None:
                     device_state["saturation"] = saturation
         # A frame without color deliberately leaves existing color state alone.
+
+        # Favourites: the stored list (Settings.favorites, field 9) and the
+        # active favourite (Settings.currentFavorite, field 10). Only update
+        # when the frame carries them, so partial frames keep the last list.
+        if settings.HasField("favorites"):
+            favorites: list[dict[str, Any]] = []
+            for favorite in settings.favorites.favorites:
+                if not favorite.HasField("id") or not favorite.id.HasField("id"):
+                    continue
+                name = _clean_device_string(favorite.name) if favorite.HasField("name") else None
+                item: dict[str, Any] = {
+                    "id": int(favorite.id.id),
+                    "name": name or f"Favourite {int(favorite.id.id)}",
+                }
+                if favorite.HasField("sound") and favorite.sound.HasField("track"):
+                    item["sound_name"] = _clean_device_string(favorite.sound.track)
+                if favorite.HasField("volume"):
+                    item["volume"] = _unit_float(favorite.volume)
+                if favorite.HasField("brightness"):
+                    item["brightness"] = _unit_float(favorite.brightness)
+                favorites.append(item)
+            device_state["favorites"] = favorites
+            _LOGGER.debug(
+                "Settings[%s] favourites: %s",
+                source,
+                [f["name"] for f in favorites],
+            )
+        if settings.HasField("currentFavorite"):
+            current = settings.currentFavorite
+            # An id below 0 means no favourite is active (the current sound and
+            # light were changed by hand).
+            if current.HasField("id") and current.id >= 0:
+                device_state["current_favorite_id"] = int(current.id)
+            else:
+                device_state["current_favorite_id"] = None
 
     @staticmethod
     def _parse_battery(device_state: dict[str, Any], battery: Any) -> None:

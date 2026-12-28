@@ -17,6 +17,17 @@ class SoundLightRoutine:
 
 
 @dataclass(frozen=True)
+class SoundLightFavorite:
+    """One favourite (a named sound + light combination) stored on the machine."""
+
+    id: int
+    name: str
+    sound_name: str | None = None
+    volume: float | None = None
+    brightness: float | None = None
+
+
+@dataclass(frozen=True)
 class SoundLightFullState:
     """Complete state snapshot from the S&L device WebSocket.
 
@@ -57,6 +68,14 @@ class SoundLightFullState:
 
     # Routines
     routines: tuple[SoundLightRoutine, ...] = ()
+
+    # Favourites stored on the machine, in device order. ``favorites_known`` is
+    # False until the device has reported its list at least once.
+    favorites: tuple[SoundLightFavorite, ...] = ()
+    favorites_known: bool = False
+    # Id of the favourite the machine reports as active; None when unknown or
+    # when the current sound/light no longer matches a favourite.
+    current_favorite_id: int | None = None
 
     # Timezone
     timezone_rule: str | None = None

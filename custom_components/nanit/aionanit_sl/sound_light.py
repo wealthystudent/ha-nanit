@@ -45,6 +45,7 @@ from .exceptions import NanitTransportError
 from .models import (
     SoundLightEvent,
     SoundLightEventKind,
+    SoundLightFavorite,
     SoundLightFullState,
 )
 from .transport import SoundLightTransport
@@ -115,7 +116,14 @@ def _command_to_device_fields(kwargs: dict[str, Any]) -> dict[str, Any]:
         if key == "sound":
             if value is not None:
                 fields["current_sound"] = value
-        elif key in ("is_on", "brightness", "volume", "clock_enabled", "clock_brightness"):
+        elif key in (
+            "is_on",
+            "brightness",
+            "volume",
+            "clock_enabled",
+            "clock_brightness",
+            "current_favorite_id",
+        ):
             fields[key] = value
         elif key == "color":
             if "noColor" in value:
@@ -138,6 +146,7 @@ _VIEW_TO_MODEL: dict[str, tuple[str, ...]] = {
     "volume": ("volume",),
     "clock_enabled": ("clock_enabled",),
     "clock_brightness": ("clock_brightness",),
+    "current_favorite_id": ("current_favorite_id",),
     "hue": ("color_r",),
     "saturation": ("color_g",),
 }
@@ -483,6 +492,16 @@ class NanitSoundLight:
             self._last_brightness = brightness
         self._queue_command({"brightness": brightness})
 
+    async def async_set_favorite(self, favorite_id: int) -> None:
+        """Play a stored favourite by its id.
+
+        Sends Settings.currentFavorite, the same write the Sound + Light app
+        uses when a favourite is tapped. The machine applies the favourite's
+        saved sound, volume, colour and brightness itself.
+        """
+        self._ensure_started()
+        self._queue_command({"current_favorite_id": int(favorite_id)})
+
     async def async_set_volume(self, volume: float) -> None:
         """Set sound volume (0.0-1.0)."""
         self._queue_command({"volume": volume})
@@ -719,6 +738,20 @@ class NanitSoundLight:
         for field in _DIAGNOSTIC_FIELDS:
             if field in view:
                 updates[field] = view[field]
+        if "favorites" in view:
+            updates["favorites"] = tuple(
+                SoundLightFavorite(
+                    id=item["id"],
+                    name=item["name"],
+                    sound_name=item.get("sound_name"),
+                    volume=item.get("volume"),
+                    brightness=item.get("brightness"),
+                )
+                for item in view["favorites"]
+            )
+            updates["favorites_known"] = True
+        if "current_favorite_id" in view:
+            updates["current_favorite_id"] = view["current_favorite_id"]
         # The lamp emits iff isOn && brightness > 0 && !noColor (validated
         # on-device). Only computed once power and brightness are both known,
         # so a restored value isn't clobbered by a partial first frame.

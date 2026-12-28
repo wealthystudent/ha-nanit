@@ -485,5 +485,5 @@ async def test_state_query_includes_clock_and_existing_sensor_selectors(
     raw = api._send_no_wait.call_args.args[1]
     # all=true, temperature=true, humidity=true and clock=true (tag 12).
     assert pb2.Message.FromString(raw).request.getSettings.SerializeToString() == bytes.fromhex(
-        "0801400148016001"
+        "080140014801500158016001"
     )

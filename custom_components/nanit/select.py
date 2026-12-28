@@ -45,6 +45,7 @@ async def async_setup_entry(
         entities.append(NanitDurationSelect(camera_data.push_coordinator))
     for speaker_data in entry.runtime_data.speakers.values():
         entities.append(NanitSoundSelect(speaker_data.coordinator))
+        entities.append(NanitFavoriteSelect(speaker_data.coordinator))
     async_add_entities(entities)
 
 
@@ -120,5 +121,86 @@ class NanitSoundSelect(NanitSoundLightEntity, SelectEntity):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="sl_track_failed",
+                translation_placeholders={"option": option},
+            ) from err
+
+
+def favorite_option_labels(favorites: tuple) -> dict[str, int]:
+    """Map each favourite to the label shown in the select, keyed label -> id.
+
+    Labels are the favourite names, in the order the machine stores them.
+    A name shared by more than one favourite gets its id appended so every
+    option stays unique, and a favourite with no usable name falls back to
+    "Favourite <id>".
+    """
+    names = [favorite.name for favorite in favorites]
+    labels: dict[str, int] = {}
+    for favorite in favorites:
+        label = favorite.name
+        if names.count(favorite.name) > 1:
+            label = f"{favorite.name} ({favorite.id})"
+        # Two favourites could still collide after the suffix; keep the first.
+        labels.setdefault(label, favorite.id)
+    return labels
+
+
+class NanitFavoriteSelect(NanitSoundLightEntity, SelectEntity):
+    """Select entity to play one of the favourites stored on the machine."""
+
+    _attr_translation_key = "sound_machine_favorite"
+    _attr_icon = "mdi:star-outline"
+
+    def __init__(
+        self,
+        coordinator: NanitSoundLightCoordinator,
+    ) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.sound_light.speaker_uid}_sound_machine_favorite"
+
+    def _labels(self) -> dict[str, int]:
+        if self.coordinator.data is None:
+            return {}
+        return favorite_option_labels(self.coordinator.data.favorites)
+
+    @property
+    def available(self) -> bool:
+        """Unavailable until the machine has reported at least one favourite."""
+        return super().available and bool(self._labels())
+
+    @property
+    def options(self) -> list[str]:
+        """Return the favourite names, in the order stored on the machine."""
+        return list(self._labels())
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the active favourite's label, or None if none matches."""
+        if self.coordinator.data is None:
+            return None
+        active = self.coordinator.data.current_favorite_id
+        if active is None:
+            return None
+        for label, favorite_id in self._labels().items():
+            if favorite_id == active:
+                return label
+        return None
+
+    async def async_select_option(self, option: str) -> None:
+        """Play the favourite with this name."""
+        favorite_id = self._labels().get(option)
+        if favorite_id is None:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="sl_favorite_unknown",
+                translation_placeholders={"option": option},
+            )
+        try:
+            await self.coordinator.sound_light.async_set_favorite(favorite_id)
+        except NanitTransportError as err:
+            _LOGGER.error("Failed to play favourite %s: %s", option, err)
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="sl_favorite_failed",
                 translation_placeholders={"option": option},
             ) from err

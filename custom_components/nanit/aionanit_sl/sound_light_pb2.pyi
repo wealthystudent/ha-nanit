@@ -87,21 +87,25 @@ class Response(_message.Message):
     def __init__(self, requestId: _Optional[int] = ..., statusCode: _Optional[int] = ..., statusMessage: _Optional[str] = ..., settings: _Optional[_Union[Settings, _Mapping]] = ..., firmware: _Optional[_Union[FirmwareInfo, _Mapping]] = ..., networkStatus: _Optional[_Union[NetworkStatus, _Mapping]] = ..., status: _Optional[_Union[Status, _Mapping]] = ...) -> None: ...
 
 class GetSettings(_message.Message):
-    __slots__ = ("all", "savedSounds", "temperature", "humidity", "clock")
+    __slots__ = ("all", "savedSounds", "temperature", "humidity", "favorites", "currentFavorite", "clock")
     ALL_FIELD_NUMBER: _ClassVar[int]
     SAVEDSOUNDS_FIELD_NUMBER: _ClassVar[int]
     TEMPERATURE_FIELD_NUMBER: _ClassVar[int]
     HUMIDITY_FIELD_NUMBER: _ClassVar[int]
+    FAVORITES_FIELD_NUMBER: _ClassVar[int]
+    CURRENTFAVORITE_FIELD_NUMBER: _ClassVar[int]
     CLOCK_FIELD_NUMBER: _ClassVar[int]
     all: bool
     savedSounds: bool
     temperature: bool
     humidity: bool
+    favorites: bool
+    currentFavorite: bool
     clock: bool
-    def __init__(self, all: bool = ..., savedSounds: bool = ..., temperature: bool = ..., humidity: bool = ..., clock: bool = ...) -> None: ...
+    def __init__(self, all: bool = ..., savedSounds: bool = ..., temperature: bool = ..., humidity: bool = ..., favorites: bool = ..., currentFavorite: bool = ..., clock: bool = ...) -> None: ...
 
 class Settings(_message.Message):
-    __slots__ = ("brightness", "color", "volume", "sound", "isOn", "soundList", "temperature", "humidity", "clock")
+    __slots__ = ("brightness", "color", "volume", "sound", "isOn", "soundList", "temperature", "humidity", "favorites", "currentFavorite", "clock")
     BRIGHTNESS_FIELD_NUMBER: _ClassVar[int]
     COLOR_FIELD_NUMBER: _ClassVar[int]
     VOLUME_FIELD_NUMBER: _ClassVar[int]
@@ -110,6 +114,8 @@ class Settings(_message.Message):
     SOUNDLIST_FIELD_NUMBER: _ClassVar[int]
     TEMPERATURE_FIELD_NUMBER: _ClassVar[int]
     HUMIDITY_FIELD_NUMBER: _ClassVar[int]
+    FAVORITES_FIELD_NUMBER: _ClassVar[int]
+    CURRENTFAVORITE_FIELD_NUMBER: _ClassVar[int]
     CLOCK_FIELD_NUMBER: _ClassVar[int]
     brightness: float
     color: Color
@@ -119,8 +125,10 @@ class Settings(_message.Message):
     soundList: SoundList
     temperature: float
     humidity: float
+    favorites: FavoritesList
+    currentFavorite: FavoriteId
     clock: Clock
-    def __init__(self, brightness: _Optional[float] = ..., color: _Optional[_Union[Color, _Mapping]] = ..., volume: _Optional[float] = ..., sound: _Optional[_Union[Sound, _Mapping]] = ..., isOn: bool = ..., soundList: _Optional[_Union[SoundList, _Mapping]] = ..., temperature: _Optional[float] = ..., humidity: _Optional[float] = ..., clock: _Optional[_Union[Clock, _Mapping]] = ...) -> None: ...
+    def __init__(self, brightness: _Optional[float] = ..., color: _Optional[_Union[Color, _Mapping]] = ..., volume: _Optional[float] = ..., sound: _Optional[_Union[Sound, _Mapping]] = ..., isOn: bool = ..., soundList: _Optional[_Union[SoundList, _Mapping]] = ..., temperature: _Optional[float] = ..., humidity: _Optional[float] = ..., favorites: _Optional[_Union[FavoritesList, _Mapping]] = ..., currentFavorite: _Optional[_Union[FavoriteId, _Mapping]] = ..., clock: _Optional[_Union[Clock, _Mapping]] = ...) -> None: ...
 
 class Clock(_message.Message):
     __slots__ = ("enabled", "use12hFormat", "brightness")
@@ -227,3 +235,31 @@ class AccessPointInfo(_message.Message):
     rssi: int
     primaryChannel: int
     def __init__(self, ssid: _Optional[str] = ..., bssid: _Optional[str] = ..., rssi: _Optional[int] = ..., primaryChannel: _Optional[int] = ...) -> None: ...
+
+class FavoriteId(_message.Message):
+    __slots__ = ("id",)
+    ID_FIELD_NUMBER: _ClassVar[int]
+    id: int
+    def __init__(self, id: _Optional[int] = ...) -> None: ...
+
+class Favorite(_message.Message):
+    __slots__ = ("id", "name", "color", "brightness", "sound", "volume")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    COLOR_FIELD_NUMBER: _ClassVar[int]
+    BRIGHTNESS_FIELD_NUMBER: _ClassVar[int]
+    SOUND_FIELD_NUMBER: _ClassVar[int]
+    VOLUME_FIELD_NUMBER: _ClassVar[int]
+    id: FavoriteId
+    name: str
+    color: Color
+    brightness: float
+    sound: Sound
+    volume: float
+    def __init__(self, id: _Optional[_Union[FavoriteId, _Mapping]] = ..., name: _Optional[str] = ..., color: _Optional[_Union[Color, _Mapping]] = ..., brightness: _Optional[float] = ..., sound: _Optional[_Union[Sound, _Mapping]] = ..., volume: _Optional[float] = ...) -> None: ...
+
+class FavoritesList(_message.Message):
+    __slots__ = ("favorites",)
+    FAVORITES_FIELD_NUMBER: _ClassVar[int]
+    favorites: _containers.RepeatedCompositeFieldContainer[Favorite]
+    def __init__(self, favorites: _Optional[_Iterable[_Union[Favorite, _Mapping]]] = ...) -> None: ...

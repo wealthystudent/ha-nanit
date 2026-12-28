@@ -42,6 +42,11 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+# A machine stores a small favourites list (about 20 in the Nanit app). The
+# cap is well above that, so a malformed frame cannot grow the select or make
+# label disambiguation expensive.
+_MAX_FAVORITES = 64
+
 # Remote cloud relay: wss://remote.nanit.com/speakers/<uid>/user_connect/
 SOUND_LIGHT_WS_BASE_URL = "wss://remote.nanit.com/speakers"
 # Direct-LAN socket: wss://Nanit-<uid>.local:442 (deterministic mDNS name,
@@ -1571,17 +1576,24 @@ class SoundLightTransport:
         # when the frame carries them, so partial frames keep the last list.
         if settings.HasField("favorites"):
             favorites: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
             for favorite in settings.favorites.favorites:
+                if len(favorites) >= _MAX_FAVORITES:
+                    break
                 if not favorite.HasField("id") or not favorite.id.HasField("id"):
                     continue
                 # Negative ids are the "no active favourite" sentinel, not a
                 # stored favourite. Skip them so one cannot become selectable.
                 if favorite.id.id < 0:
                     continue
+                favorite_id = int(favorite.id.id)
+                if favorite_id in seen_ids:
+                    continue
+                seen_ids.add(favorite_id)
                 name = _clean_device_string(favorite.name) if favorite.HasField("name") else None
                 item: dict[str, Any] = {
-                    "id": int(favorite.id.id),
-                    "name": name or f"Favourite {int(favorite.id.id)}",
+                    "id": favorite_id,
+                    "name": name or f"Favourite {favorite_id}",
                 }
                 if favorite.HasField("sound") and favorite.sound.HasField("track"):
                     item["sound_name"] = _clean_device_string(favorite.sound.track)

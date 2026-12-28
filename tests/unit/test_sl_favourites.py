@@ -16,7 +16,7 @@ from custom_components.nanit.aionanit_sl.models import (
     SoundLightFullState,
 )
 from custom_components.nanit.aionanit_sl.sound_light import NanitSoundLight
-from custom_components.nanit.aionanit_sl.transport import SoundLightTransport
+from custom_components.nanit.aionanit_sl.transport import _MAX_FAVORITES, SoundLightTransport
 from custom_components.nanit.select import (
     NanitFavoriteSelect,
     NanitSoundSelect,
@@ -424,3 +424,29 @@ def test_rollback_from_no_active_favourite_fires_state_update() -> None:
 
     assert sl.state.current_favorite_id is None
     assert SoundLightEventKind.STATE_UPDATE in events
+
+
+async def test_duplicate_favourite_ids_keep_the_first(api: SoundLightTransport) -> None:
+    settings = _settings_with_favorites(
+        _favorite(1, "Night time"),
+        _favorite(1, "Night time again"),
+        _favorite(2, "Nap"),
+        _favorite(2, "Nap again"),
+    )
+    message = pb2.Message(response=pb2.Response(settings=settings))
+    await api._process_protobuf_message(api._conn_key(UID, "remote"), message.SerializeToString())
+    assert api.get_device_state(UID)["favorites"] == [
+        {"id": 1, "name": "Night time"},
+        {"id": 2, "name": "Nap"},
+    ]
+
+
+async def test_favourites_list_is_capped(api: SoundLightTransport) -> None:
+    settings = _settings_with_favorites(
+        *(_favorite(i, f"Favourite {i}") for i in range(_MAX_FAVORITES + 5))
+    )
+    message = pb2.Message(response=pb2.Response(settings=settings))
+    await api._process_protobuf_message(api._conn_key(UID, "remote"), message.SerializeToString())
+    favorites = api.get_device_state(UID)["favorites"]
+    assert len(favorites) == _MAX_FAVORITES
+    assert [item["id"] for item in favorites] == list(range(_MAX_FAVORITES))

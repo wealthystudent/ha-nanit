@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.const import EntityCategory
@@ -13,9 +14,11 @@ from homeassistant.helpers.restore_state import RestoreEntity
 
 from . import NanitConfigEntry
 from .aionanit_sl.exceptions import NanitTransportError
+from .aionanit_sl.models import SoundLightFavorite
 from .const import DEFAULT_SOUND_MACHINE_SOUNDS, DOMAIN
 from .coordinator import NanitPushCoordinator, NanitSoundLightCoordinator
 from .entity import NanitEntity, NanitSoundLightEntity
+from .sanitize import sanitize_name
 
 PARALLEL_UPDATES = 0
 
@@ -125,22 +128,29 @@ class NanitSoundSelect(NanitSoundLightEntity, SelectEntity):
             ) from err
 
 
-def favorite_option_labels(favorites: tuple) -> dict[str, int]:
+def favorite_option_labels(favorites: tuple[SoundLightFavorite, ...]) -> dict[str, int]:
     """Map each favourite to the label shown in the select, keyed label -> id.
 
     Labels are the favourite names, in the order the machine stores them.
-    A name shared by more than one favourite gets its id appended so every
-    option stays unique, and a favourite with no usable name falls back to
-    "Favourite <id>".
+    Names are sanitized first. A name shared by more than one favourite gets
+    its id appended so every option stays unique, and a favourite with no
+    usable name falls back to "Favourite <id>". A label is also changed when
+    it would collide with one already assigned, so a disambiguated
+    "Name (1)" cannot hide another favourite literally named "Name (1)".
     """
-    names = [favorite.name for favorite in favorites]
+    names = [sanitize_name(favorite.name) or f"Favourite {favorite.id}" for favorite in favorites]
+    counts = Counter(names)
     labels: dict[str, int] = {}
-    for favorite in favorites:
-        label = favorite.name
-        if names.count(favorite.name) > 1:
-            label = f"{favorite.name} ({favorite.id})"
-        # Two favourites could still collide after the suffix; keep the first.
-        labels.setdefault(label, favorite.id)
+    for favorite, name in zip(favorites, names, strict=True):
+        if counts[name] == 1 and name not in labels:
+            labels[name] = favorite.id
+            continue
+        label = f"{name} ({favorite.id})"
+        extra = 2
+        while label in labels:
+            label = f"{name} ({favorite.id}) ({extra})"
+            extra += 1
+        labels[label] = favorite.id
     return labels
 
 
@@ -193,7 +203,7 @@ class NanitFavoriteSelect(NanitSoundLightEntity, SelectEntity):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="sl_favorite_unknown",
-                translation_placeholders={"option": option},
+                translation_placeholders={"option": sanitize_name(option)},
             )
         try:
             await self.coordinator.sound_light.async_set_favorite(favorite_id)
@@ -202,5 +212,5 @@ class NanitFavoriteSelect(NanitSoundLightEntity, SelectEntity):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="sl_favorite_failed",
-                translation_placeholders={"option": option},
+                translation_placeholders={"option": sanitize_name(option)},
             ) from err

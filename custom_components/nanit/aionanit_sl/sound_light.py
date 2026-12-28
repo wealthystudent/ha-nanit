@@ -633,9 +633,16 @@ class NanitSoundLight:
             # light_enabled derives from these; with an input back to
             # unknown the derived value is unknown too.
             state_updates["light_enabled"] = None
+        before = self._state
         if state_updates:
             self._state = dataclasses.replace(self._state, **state_updates)
+        published = self._state
         self._publish()
+        # Returning a field to unknown edits self._state above, before
+        # _publish() compares. If that edit is the only change, publish
+        # sees no difference and skips STATE_UPDATE, so notify here instead.
+        if self._state == published and published != before:
+            self._fire_event(SoundLightEventKind.STATE_UPDATE)
         _LOGGER.warning(
             "Rolled back optimistic state for %s after a failed command",
             self._speaker_uid,

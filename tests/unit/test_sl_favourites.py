@@ -10,7 +10,11 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.nanit import select as select_platform
 from custom_components.nanit.aionanit_sl import sound_light_pb2 as pb2
 from custom_components.nanit.aionanit_sl.exceptions import NanitTransportError
-from custom_components.nanit.aionanit_sl.models import SoundLightFavorite, SoundLightFullState
+from custom_components.nanit.aionanit_sl.models import (
+    SoundLightEventKind,
+    SoundLightFavorite,
+    SoundLightFullState,
+)
 from custom_components.nanit.aionanit_sl.sound_light import NanitSoundLight
 from custom_components.nanit.aionanit_sl.transport import SoundLightTransport
 from custom_components.nanit.select import (
@@ -321,3 +325,102 @@ async def test_select_setup_adds_sound_and_favourite_selects() -> None:
     entities = async_add_entities.call_args.args[0]
     assert sum(isinstance(e, NanitSoundSelect) for e in entities) == 1
     assert sum(isinstance(e, NanitFavoriteSelect) for e in entities) == 1
+
+
+async def test_negative_favourite_id_is_skipped(api: SoundLightTransport) -> None:
+    settings = _settings_with_favorites(
+        _favorite(-1, "Sentinel"),
+        _favorite(2, "Nap"),
+    )
+    message = pb2.Message(response=pb2.Response(settings=settings))
+    await api._process_protobuf_message(api._conn_key(UID, "remote"), message.SerializeToString())
+    assert api.get_device_state(UID)["favorites"] == [{"id": 2, "name": "Nap"}]
+
+
+def test_favourite_labels_are_sanitized_and_blank_after_sanitize_falls_back() -> None:
+    labels = favorite_option_labels(
+        (
+            SoundLightFavorite(id=1, name="<b>Night time</b>"),
+            SoundLightFavorite(id=2, name="<i></i>"),
+            SoundLightFavorite(id=3, name="  Nap  "),
+        )
+    )
+    assert labels == {"Night time": 1, "Favourite 2": 2, "Nap": 3}
+
+
+def test_disambiguated_label_does_not_hide_literal_name() -> None:
+    labels = favorite_option_labels(
+        (
+            SoundLightFavorite(id=1, name="Night"),
+            SoundLightFavorite(id=2, name="Night"),
+            SoundLightFavorite(id=3, name="Night (1)"),
+        )
+    )
+    assert set(labels.values()) == {1, 2, 3}
+    assert len(labels) == 3
+    assert labels == {"Night (1)": 1, "Night (2)": 2, "Night (1) (3)": 3}
+
+
+def test_literal_name_before_disambiguated_duplicate_stays_visible() -> None:
+    labels = favorite_option_labels(
+        (
+            SoundLightFavorite(id=3, name="Night (1)"),
+            SoundLightFavorite(id=1, name="Night"),
+            SoundLightFavorite(id=2, name="Night"),
+        )
+    )
+    assert labels == {"Night (1)": 3, "Night (1) (2)": 1, "Night (2)": 2}
+
+
+async def test_unknown_favourite_error_sanitizes_option() -> None:
+    state = SoundLightFullState(favorites=_favs((1, "Night time")), favorites_known=True)
+    coordinator = _coordinator(state)
+    entity = NanitFavoriteSelect(coordinator)
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await entity.async_select_option("<b>Gone</b>")
+
+    assert excinfo.value.translation_key == "sl_favorite_unknown"
+    assert excinfo.value.translation_placeholders == {"option": "Gone"}
+
+
+async def test_failed_favourite_error_sanitizes_option() -> None:
+    state = SoundLightFullState(
+        favorites=_favs((1, "<b>Night time</b>")),
+        favorites_known=True,
+    )
+    coordinator = _coordinator(state)
+    coordinator.sound_light.async_set_favorite.side_effect = NanitTransportError("boom")
+    entity = NanitFavoriteSelect(coordinator)
+    entity._labels = lambda: {"<b>Night time</b>": 1}  # type: ignore[method-assign]
+
+    with pytest.raises(HomeAssistantError) as excinfo:
+        await entity.async_select_option("<b>Night time</b>")
+
+    assert excinfo.value.translation_key == "sl_favorite_failed"
+    assert excinfo.value.translation_placeholders == {"option": "Night time"}
+    coordinator.sound_light.async_set_favorite.assert_awaited_once_with(1)
+
+
+def test_rollback_from_no_active_favourite_fires_state_update() -> None:
+    """Rolling current_favorite_id back to unknown must notify listeners."""
+    import dataclasses
+
+    from tests.unit.test_sound_light import _make_sound_light
+
+    sl = _make_sound_light()
+    sl._device_view = {
+        "favorites": [{"id": 1, "name": "Night time"}],
+        "is_on": True,
+        "current_favorite_id": 1,
+    }
+    sl._publish()
+    sl._state = dataclasses.replace(sl.state, current_favorite_id=1)
+    assert sl.state.current_favorite_id == 1
+
+    events: list[SoundLightEventKind] = []
+    sl.subscribe(lambda event: events.append(event.kind))
+    sl._rollback_optimistic_state({"current_favorite_id": None})
+
+    assert sl.state.current_favorite_id is None
+    assert SoundLightEventKind.STATE_UPDATE in events

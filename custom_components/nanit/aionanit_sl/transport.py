@@ -1574,6 +1574,10 @@ class SoundLightTransport:
             for favorite in settings.favorites.favorites:
                 if not favorite.HasField("id") or not favorite.id.HasField("id"):
                     continue
+                # Negative ids are the "no active favourite" sentinel, not a
+                # stored favourite. Skip them so one cannot become selectable.
+                if favorite.id.id < 0:
+                    continue
                 name = _clean_device_string(favorite.name) if favorite.HasField("name") else None
                 item: dict[str, Any] = {
                     "id": int(favorite.id.id),

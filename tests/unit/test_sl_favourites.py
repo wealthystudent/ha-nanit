@@ -594,7 +594,7 @@ async def test_failed_favorite_rolls_back_dropped_brightness() -> None:
     assert sl.state.brightness == 0.5
 
 
-async def test_favorite_keeps_waiting_color() -> None:
+async def test_favorite_drops_waiting_color() -> None:
     sl, api, flushed = await _real_machine()
     sl._device_view = {"is_on": True, "hue": 0.6, "saturation": 1.0}
     sl._publish()
@@ -605,4 +605,52 @@ async def test_favorite_keeps_waiting_color() -> None:
 
     sent = api.send_control_command.await_args.kwargs
     assert sent.get("current_favorite_id") == 1
-    assert "color" in sent
+    assert "color" not in sent
+
+
+async def test_favorite_drops_waiting_volume() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {"is_on": True, "volume": 0.4}
+    sl._publish()
+
+    await sl.async_set_volume(0.3)
+    await sl.async_set_favorite(2)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert sent.get("current_favorite_id") == 2
+    assert "volume" not in sent
+
+
+async def test_favorite_drops_waiting_sound() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {"is_on": True, "current_sound": "Brown Noise"}
+    sl._publish()
+
+    await sl.async_set_sound_on(False)
+    await sl.async_set_favorite(2)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert sent.get("current_favorite_id") == 2
+    assert "sound" not in sent
+
+
+async def test_light_on_then_favorite_does_not_send_color() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {
+        "is_on": True,
+        "brightness": 0.4,
+        "hue": 0.6,
+        "saturation": 1.0,
+    }
+    sl._last_color = {"hue": 0.6, "saturation": 1.0}
+    sl._publish()
+
+    await sl.async_set_light_enabled(True)
+    await sl.async_set_favorite(1)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert sent.get("current_favorite_id") == 1
+    assert "color" not in sent

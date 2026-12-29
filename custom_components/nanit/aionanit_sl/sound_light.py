@@ -528,11 +528,13 @@ class NanitSoundLight:
             )
 
     def _drop_waiting_favorite_overrides(self) -> None:
-        """Drop volume, brightness, sound and color commands still waiting to send.
+        """Drop volume, brightness and sound commands still waiting to send.
 
-        A favorite applies its own saved sound, volume, color and brightness.
+        A favorite applies its own saved sound, volume and brightness.
         A command for one of those that is still in the coalesce window would
         otherwise go out in the same message and override the favorite.
+        Color is left alone: on one machine, firmware 1.3.1, one favorite left
+        the light color unchanged, so a waiting color command may still be wanted.
         Power is left alone: a script may turn the machine on with the favorite.
         """
         dropped_view_keys: list[str] = []
@@ -545,9 +547,6 @@ class NanitSoundLight:
         if "sound" in self._pending_commands:
             self._pending_commands.pop("sound")
             dropped_view_keys.append("current_sound")
-        if "color" in self._pending_commands:
-            self._pending_commands.pop("color")
-            dropped_view_keys.extend(("hue", "saturation", "no_color"))
 
         for key in dropped_view_keys:
             if key not in self._pending_snapshot:

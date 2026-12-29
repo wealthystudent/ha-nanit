@@ -592,3 +592,17 @@ async def test_failed_favorite_rolls_back_dropped_brightness() -> None:
     sent = api.send_control_command.await_args.kwargs
     assert "brightness" not in sent
     assert sl.state.brightness == 0.5
+
+
+async def test_favorite_keeps_waiting_color() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {"is_on": True, "hue": 0.6, "saturation": 1.0}
+    sl._publish()
+
+    await sl.async_set_color(0.0, 1.0)
+    await sl.async_set_favorite(1)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert sent.get("current_favorite_id") == 1
+    assert "color" in sent

@@ -550,7 +550,7 @@ async def test_real_async_set_favorite_sends_current_favorite_id() -> None:
 
 
 async def test_favorite_name_keeps_emoji_joiner(api: SoundLightTransport) -> None:
-    settings = _settings_with_favorites(_favorite(3, "Family 👨‍👩‍👧"))
+    settings = _settings_with_favorites(_favorite(3, "Family 👨\u200d👩\u200d👧"))
     message = pb2.Message(response=pb2.Response(settings=settings))
     await api._process_protobuf_message(api._conn_key(UID, "remote"), message.SerializeToString())
     assert api.get_device_state(UID)["favorites"] == [{"id": 3, "name": "Family 👨👩👧"}]
@@ -559,7 +559,7 @@ async def test_favorite_name_keeps_emoji_joiner(api: SoundLightTransport) -> Non
 async def test_device_string_still_drops_nonprintable_track(api: SoundLightTransport) -> None:
     from custom_components.nanit.aionanit_sl.transport import _clean_device_string
 
-    assert _clean_device_string("Family 👨‍👩‍👧") is None
+    assert _clean_device_string("Family 👨\u200d👩\u200d👧") is None
     assert _clean_device_string("Brown Noise") == "Brown Noise"
 
 

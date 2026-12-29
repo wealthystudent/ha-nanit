@@ -1579,6 +1579,11 @@ class SoundLightTransport:
                 hue = _unit_float(color.hue)
                 if hue is not None:
                     device_state["hue"] = hue
+            elif color.HasField("saturation") and _unit_float(color.saturation) is not None:
+                # The machine leaves hue out when it is 0 (red), the same way
+                # it leaves out a default-false isCharging. A color that
+                # carries saturation but no hue is therefore red.
+                device_state["hue"] = 0.0
             if color.HasField("saturation"):
                 saturation = _unit_float(color.saturation)
                 if saturation is not None:

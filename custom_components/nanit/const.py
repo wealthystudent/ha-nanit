@@ -74,17 +74,24 @@ ACTIVITY_FEED_WINDOW = 3600
 # again instead.
 ACTIVITY_FEED_GAP = 1800
 
-# The newest entries are read again at least this often, so an event Nanit
-# withdraws after its hour has passed stops counting while it is still among
-# them (they reach back a day or two). About 0.5 MB each time, so roughly
-# 4 MB a day.
+# The newest entries and the last day's cries are read again at least this
+# often, so an event Nanit withdraws or records after its hour has passed is
+# seen while they still reach it. A bit over 1 MB each time, so roughly 10 MB
+# a day.
 ACTIVITY_RESEED_INTERVAL = 3 * 3600
 
-# The most rows Nanit returns for a range, the newest (checked against the
-# live API). A full answer may have lost rows, so it is not trusted.
-ACTIVITY_FEED_MAX_ROWS = 50
+# How far back that read looks for cries, which the newest entries leave out:
+# 25 hours reach back to midnight on every day, the one with 25 hours too.
+ACTIVITY_CRY_WINDOW = 25 * 3600
 
-# How far back the sleep log keeps events.
+# The most rows Nanit returns for a range, the newest (checked against the
+# live API). A full answer may have lost rows, so the part before it is asked
+# for as well, with at most this many requests for a whole range. A day has
+# roughly 100 to 200 rows, care log entries included.
+ACTIVITY_FEED_MAX_ROWS = 50
+ACTIVITY_RANGE_REQUESTS = 8
+
+# How far back the sleep and cry logs keep events.
 SLEEP_LOG_HOURS = 48
 
 # Whether the account's plan has sleep tracking comes from each baby's /babies

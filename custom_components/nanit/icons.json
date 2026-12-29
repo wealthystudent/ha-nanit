@@ -101,6 +101,12 @@
       },
       "sleep_state_since": {
         "default": "mdi:clock-start"
+      },
+      "last_cry": {
+        "default": "mdi:emoticon-cry-outline"
+      },
+      "cries_today": {
+        "default": "mdi:emoticon-cry-outline"
       }
     },
     "binary_sensor": {

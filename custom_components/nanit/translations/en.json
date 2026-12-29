@@ -519,6 +519,13 @@
       },
       "sleep_state_since": {
         "name": "Sleep state since"
+      },
+      "last_cry": {
+        "name": "Last cry"
+      },
+      "cries_today": {
+        "name": "Cries today",
+        "unit_of_measurement": "cries"
       }
     },
     "binary_sensor": {

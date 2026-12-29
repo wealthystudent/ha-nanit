@@ -404,11 +404,13 @@ async def async_setup_entry(
             for net_description in NETWORK_SENSORS:
                 entities.append(NanitNetworkSensor(net_coordinator, net_description))
 
-        # Sleep state from the activity timeline (optional)
+        # Sleep state and cries from the activity timeline (optional)
         activity_coordinator = cam_data.activity_coordinator
         if activity_coordinator is not None:
             entities.append(NanitSleepStateSensor(activity_coordinator))
             entities.append(NanitSleepStateSinceSensor(activity_coordinator))
+            entities.append(NanitLastCrySensor(activity_coordinator))
+            entities.append(NanitCriesTodaySensor(activity_coordinator))
 
     # Care Log sensors: one set per baby care log reader, like the calendar.
     # On the camera's device only when that camera was set up; a baby
@@ -500,6 +502,61 @@ class NanitSleepStateSinceSensor(NanitActivityEntity, SensorEntity):
         if self.coordinator.data is None:
             return None
         return self.coordinator.data.since
+
+
+class NanitCryEntity(NanitActivityEntity):
+    """Base for the cry sensors: a cry in the first fetch is enough to enable them."""
+
+    def __init__(self, coordinator: NanitActivityCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        if coordinator.data is not None and coordinator.data.last_cry is not None:
+            self._attr_entity_registry_enabled_default = True
+
+
+class NanitLastCrySensor(NanitCryEntity, SensorEntity):
+    """When the camera last heard a cry, by the timeline event's own time.
+
+    Not an alarm: Nanit records a cry some minutes after it happens.
+    """
+
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_translation_key = "last_cry"
+
+    def __init__(self, coordinator: NanitActivityCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.baby.camera_uid}_last_cry"
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return when the last cry was, or None when none is known."""
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.last_cry
+
+
+class NanitCriesTodaySensor(NanitCryEntity, SensorEntity):
+    """How many cries the camera has heard since midnight.
+
+    No state class, as for the Care Logs' "today" sensors: a cry recorded
+    after midnight for the day before would be missing from its statistics.
+    The unit (in strings.json) makes Home Assistant draw it as a line.
+    """
+
+    _attr_translation_key = "cries_today"
+
+    def __init__(self, coordinator: NanitActivityCoordinator) -> None:
+        """Initialize."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.baby.camera_uid}_cries_today"
+
+    @property
+    def native_value(self) -> int | None:
+        """Return today's count, or None while cries aren't known."""
+        if self.coordinator.data is None:
+            return None
+        return self.coordinator.data.cries_today
 
 
 class NanitSLSensor(NanitSoundLightEntity, SensorEntity):

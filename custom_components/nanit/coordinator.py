@@ -27,8 +27,9 @@ import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.config_entries import ConfigEntryState
@@ -68,6 +69,7 @@ from .care_log_sleep import (
     read_sleep,
 )
 from .const import (
+    ACTIVITY_CRY_WINDOW,
     ACTIVITY_FEED_GAP,
     ACTIVITY_FEED_MAX_ROWS,
     ACTIVITY_FEED_WINDOW,
@@ -75,6 +77,7 @@ from .const import (
     ACTIVITY_PLAN_RECHECK,
     ACTIVITY_PLAN_RECHECK_LAPSED,
     ACTIVITY_POLL_INTERVAL,
+    ACTIVITY_RANGE_REQUESTS,
     ACTIVITY_RESEED_INTERVAL,
     ACTIVITY_SEED_LIMIT,
     CARE_LOG_POLL_INTERVAL,
@@ -83,7 +86,7 @@ from .const import (
     DOMAIN,
     NETWORK_POLL_INTERVAL,
 )
-from .sleep_state import SleepStatus, sleep_status, update_sleep_log
+from .sleep_state import SleepStatus, cry_summary, is_cry, sleep_status, update_sleep_log
 
 if TYPE_CHECKING:
     from aionanit import NanitCamera
@@ -293,8 +296,14 @@ class NanitCloudCoordinator(DataUpdateCoordinator[list[CloudEvent]]):
             ) from err
 
 
+# Timeline entries, and the time (Unix) after which they are complete: a logged
+# event newer than it that they don't have was withdrawn. None when they say
+# nothing about withdrawals (no newest entries at all).
+type _TimelineRead = tuple[list[ActivityEvent], float | None]
+
+
 class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
-    """Polling coordinator for a baby's sleep state.
+    """Polling coordinator for a baby's sleep state and cries.
 
     The first poll reads the newest ACTIVITY_SEED_LIMIT timeline entries
     (GET /babies/{uid}/events), which reach back days. Every
@@ -306,12 +315,15 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
     (``update_sleep_log``), and the state is the newest one in it
     (``sleep_status``).
 
-    It reads the newest entries again instead when the last good poll is
-    older than ACTIVITY_FEED_GAP (the range would no longer cover what
-    happened since), when the range came back full (Nanit returns at most
-    ACTIVITY_FEED_MAX_ROWS, the newest), or when the last such read is older
-    than ACTIVITY_RESEED_INTERVAL: a withdrawal is only seen inside what a
-    poll reads, so this catches one Nanit makes after the hour has passed.
+    Cries go into a second log the same way, which gives the last one and
+    today's count (``cry_summary``). The newest entries leave cries out, so
+    the first poll also reads the last ACTIVITY_CRY_WINDOW seconds by range.
+
+    It reads both again instead of the last hour when the last good poll is
+    older than ACTIVITY_FEED_GAP (the hour would no longer cover what
+    happened since), or when the last such read is older than
+    ACTIVITY_RESEED_INTERVAL: a withdrawal is only seen inside what a poll
+    reads, so this catches one Nanit makes after the hour has passed.
 
     After Nanit refuses or throttles a request it holds every request as the
     Care Log reader does (``care_log_hold``): an account without the
@@ -325,8 +337,9 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
     that is 0 the reader sends no timeline request and its state is unknown,
     and once it is above 0 again it reads the newest entries afresh. Those
     still hold the events from before the plan ended (Nanit records none
-    after), so events older than the lapse are ignored for the rest of the
-    run, and the state stays unknown until Nanit records a new one. A lapse
+    after), so events older than the lapse don't count for the state for the
+    rest of the run, and it stays unknown until Nanit records a new one.
+    Cries from before the lapse still count: they happened. A lapse
     shorter than ACTIVITY_LAPSE_FORGIVEN, counted from the last answer that
     showed sleep tracking, is taken for a blip and hides nothing. When
     no row has said (None) it reads the timeline as before.
@@ -354,7 +367,8 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self._hub = hub
         self.baby = baby
         self._log: dict[str, ActivityEvent] = {}
-        # When the last poll that filled the log started (Unix time).
+        self._cries: dict[str, ActivityEvent] = {}
+        # When the last poll that filled the logs started (Unix time).
         self._last_good: float | None = None
         # When the last read of the newest entries started (Unix time).
         self._last_seed: float | None = None
@@ -372,7 +386,8 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self.subscription_status: str | None = None
         self.subscription_level: str | None = None
         # Timeline events from before this time (Unix time) are not trusted
-        # again this run: the start of the last lapse that was not a blip.
+        # for the state again this run: the start of the last lapse that was
+        # not a blip.
         self._lapse_floor: float | None = None
         # When the current lapse was first seen (Unix time), and when (on
         # ``loop_time``) an answer last showed the plan with sleep tracking
@@ -433,20 +448,21 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         )
 
     def _without_sleep_tracking(self, now: float) -> SleepStatus:
-        """Forget the sleep log, and return an unknown state, while the plan has none."""
+        """Forget both logs, and return an unknown status, while the plan has none."""
         if not self.sleep_tracking_off:
             # A warning, so it shows at Home Assistant's default log level.
             _LOGGER.warning(
                 "Nanit's plan for baby %s has no sleep tracking, so Nanit records no sleep "
-                "events. The sleep state is unknown until the plan includes it again",
+                "events. The sleep state and cries are unknown until the plan includes it again",
                 baby_code(self.baby.uid),
             )
             self._lapse_seen_at = now
             self._lapse_tracked_until = self._hub.tracking_seen_at(self.baby.uid)
         self.sleep_window_days = 0
-        # The log stops at the plan's end: once it is back, the newest
-        # entries are read afresh rather than trusting it.
+        # The logs stop at the plan's end: once it is back, the newest
+        # entries are read afresh rather than trusting them.
         self._log = {}
+        self._cries = {}
         self._last_good = self._last_seed = None
         # No timeline request goes out meanwhile, so a refusal or throttling
         # from before has nothing left to hold back. Kept, it would turn the
@@ -474,38 +490,57 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self._held_status = err.status
         self._held_retry_after = err.retry_after if isinstance(err, NanitRateLimited) else None
 
-    async def _async_fetch(self, now: float) -> tuple[list[ActivityEvent], float | None]:
-        """Fetch timeline entries, and the time after which they are complete.
+    async def _async_read_range(self, start: int, end: int) -> _TimelineRead:
+        """Read the timeline between two Unix times, in as many parts as it takes.
 
-        Every row newer than the returned time is in the answer, so a logged
-        event newer than it that is missing was withdrawn. None when the
-        answer says nothing about withdrawals (an empty seed).
+        Nanit answers with the newest ACTIVITY_FEED_MAX_ROWS rows, so after a
+        full answer the part before it is asked for, up to a second past the
+        oldest event of it. That second is read twice: nothing is lost where
+        two parts meet, and an event that comes twice has the same uid. The
+        reading stops early after ACTIVITY_RANGE_REQUESTS, or when a full
+        answer leads no further back, and is then complete only from there.
         """
         client = self._hub.client
+        events: list[ActivityEvent] = []
+        for _ in range(ACTIVITY_RANGE_REQUESTS):
+            feed = await _async_fetch_with_retries(
+                self, partial(client.async_get_activity_feed, self.baby.uid, start, end)
+            )
+            events += feed.events
+            # Counted before withdrawn rows are skipped: a full answer with a
+            # hidden row in it is still one Nanit cut short.
+            if feed.rows < ACTIVITY_FEED_MAX_ROWS:
+                return events, float(start)
+            cut = int(feed.events[0].timestamp) + 1 if feed.events else end
+            if cut <= start:
+                return events, float(start)
+            if cut >= end:
+                break
+            end = cut
+        return events, float(end)
+
+    async def _async_fetch(self, now: float) -> tuple[_TimelineRead, _TimelineRead]:
+        """Fetch the timeline entries for the sleep log, and those for the cry log."""
+        client = self._hub.client
         uid = self.baby.uid
+        end = int(now) + 60
         if (
             self._last_good is not None
             and now - self._last_good <= ACTIVITY_FEED_GAP
             and self._last_seed is not None
             and now - self._last_seed < ACTIVITY_RESEED_INTERVAL
         ):
-            start = int(now) - ACTIVITY_FEED_WINDOW
-            feed = await _async_fetch_with_retries(
-                self, lambda: client.async_get_activity_feed(uid, start, int(now) + 60)
-            )
-            # Counted before withdrawn rows are skipped: a full answer with a
-            # hidden row in it is still one Nanit cut short.
-            if feed.rows < ACTIVITY_FEED_MAX_ROWS:
-                return feed.events, float(start)
-            # A full range lost its oldest rows: read the newest instead.
+            read = await self._async_read_range(int(now) - ACTIVITY_FEED_WINDOW, end)
+            return read, read
         events = await _async_fetch_with_retries(
             self, lambda: client.async_get_activity_events(uid, ACTIVITY_SEED_LIMIT)
         )
+        cries = await self._async_read_range(int(now) - ACTIVITY_CRY_WINDOW, end)
         self._last_seed = now
-        return events, (min(event.timestamp for event in events) if events else None)
+        return (events, min((event.timestamp for event in events), default=None)), cries
 
     async def _async_update_data(self) -> SleepStatus:
-        """Fetch the timeline and work out the sleep state."""
+        """Fetch the timeline and work out the sleep state and cries."""
         normal = timedelta(seconds=ACTIVITY_POLL_INTERVAL)
         now = dt_util.utcnow().timestamp()
         try:
@@ -518,7 +553,7 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
             if self.requests_held:
                 # A manual refresh inside the wait: ask Nanit nothing.
                 raise self._held_error()
-            events, complete_after = await self._async_fetch(now)
+            (events, complete_after), (heard, heard_after) = await self._async_fetch(now)
         except NanitAuthError as err:
             raise ConfigEntryAuthFailed(
                 translation_domain=DOMAIN,
@@ -548,6 +583,7 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
         self.update_interval = normal
         self._held_until = self._held_status = self._held_retry_after = None
         self._last_good = now
+        self._cries = update_sleep_log(self._cries, heard, now, heard_after, is_cry)
         if self._lapse_floor is not None:
             # Nanit records nothing while a plan has lapsed, so what the
             # newest entries hold from before it is a stale state: only
@@ -555,7 +591,8 @@ class NanitActivityCoordinator(DataUpdateCoordinator[SleepStatus]):
             floor = self._lapse_floor
             events = [event for event in events if event.timestamp >= floor]
         self._log = update_sleep_log(self._log, events, now, complete_after)
-        return sleep_status(self._log.values())
+        last_cry, cries_today = cry_summary(self._cries.values(), dt_util.start_of_local_day())
+        return replace(sleep_status(self._log.values()), last_cry=last_cry, cries_today=cries_today)
 
 
 class NanitNetworkCoordinator(DataUpdateCoordinator[NetworkInfo | None]):

@@ -593,6 +593,11 @@ NANIT_API_HEADERS: dict[str, str] = {
     "User-Agent": "Nanit/767 CFNetwork/1498.700.2 Darwin/23.6.0",
 }
 
+# Asked with version "1", /feed leaves out cries and coughs. Asked with "5" it
+# has them, and the camera's other events are the same (checked against the
+# live API). /events has no cries with either.
+_FEED_HEADERS: dict[str, str] = {**NANIT_API_HEADERS, "nanit-api-version": "5"}
+
 
 def _nanit_lite_headers(access_token: str) -> dict[str, str]:
     """Headers the Nanit Sound + Light app sends to its /speakers endpoints."""
@@ -931,6 +936,7 @@ class NanitRestClient:
         *,
         what: str,
         max_bytes: int,
+        headers: dict[str, str] = NANIT_API_HEADERS,
     ) -> bytes:
         """Return the body of a JSON answer to a GET of ``path``, undecoded.
 
@@ -947,7 +953,7 @@ class NanitRestClient:
             resp = await self._session.get(
                 f"{self._base_url}{path}",
                 params=params,
-                headers={**NANIT_API_HEADERS, "Authorization": access_token},
+                headers={**headers, "Authorization": access_token},
                 timeout=_DEFAULT_TIMEOUT,
             )
         except (TimeoutError, aiohttp.ClientError) as err:
@@ -1025,9 +1031,11 @@ class NanitRestClient:
     ) -> ActivityFeed:
         """Fetch a baby's activity timeline entries between two Unix times, oldest first.
 
-        The same rows as ``async_get_activity_events``, chosen by when they
+        The rows ``async_get_activity_events`` has, chosen by when they
         happened rather than by count, so an entry Nanit records late is in
-        the range it happened in. Nanit returns at most ``FEED_MAX_ROWS``,
+        the range it happened in, and cries and coughs beside them. Care log
+        entries come too: they have no ``key``, so they are skipped, and
+        nothing of them is kept. Nanit returns at most ``FEED_MAX_ROWS``,
         the newest; ``ActivityFeed.rows`` counts every row it sent, the
         skipped ones included, so ``rows == FEED_MAX_ROWS`` means the range
         may have been cut. Errors are as for ``async_get_activity_events``.
@@ -1038,6 +1046,7 @@ class NanitRestClient:
             {"start": start, "end": end},
             what="Activity feed",
             max_bytes=MAX_EVENTS_BYTES,
+            headers=_FEED_HEADERS,
         )
         return await _async_off_loop_if_large(
             len(body), partial(_activity_feed, body, baby_uid, "feed", "activity feed")

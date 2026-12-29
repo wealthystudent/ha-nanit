@@ -191,10 +191,10 @@
       "message": "Failed to set the sound to {option}"
     },
     "sl_favorite_failed": {
-      "message": "Failed to play the favourite {option}"
+      "message": "Failed to play the favorite {option}"
     },
     "sl_favorite_unknown": {
-      "message": "The favourite {option} is no longer stored on the Sound & Light Machine"
+      "message": "The favorite {option} is no longer stored on the Sound & Light Machine"
     },
     "sl_clock_display_failed": {
       "message": "Failed to change clock display"
@@ -591,7 +591,7 @@
         "name": "Sound Track"
       },
       "sound_machine_favorite": {
-        "name": "Favourite"
+        "name": "Favorite"
       }
     },
     "media_player": {

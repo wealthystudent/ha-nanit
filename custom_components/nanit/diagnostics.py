@@ -20,6 +20,7 @@ TO_REDACT = {
     "mfa_token",
     "mfa_code",
     "baby_name",
+    "favorites",
     "baby_uid",
     "camera_uid",
     "camera_ip",

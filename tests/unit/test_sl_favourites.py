@@ -161,7 +161,7 @@ async def test_favourite_without_id_is_skipped_and_blank_name_falls_back(
     blank.id.id = 8
     message = pb2.Message(response=pb2.Response(settings=settings))
     await api._process_protobuf_message(api._conn_key(UID, "remote"), message.SerializeToString())
-    assert api.get_device_state(UID)["favorites"] == [{"id": 8, "name": "Favourite 8"}]
+    assert api.get_device_state(UID)["favorites"] == [{"id": 8, "name": "Favorite 8"}]
 
 
 async def test_state_query_requests_favourites(api: SoundLightTransport) -> None:
@@ -345,7 +345,7 @@ def test_favourite_labels_are_sanitized_and_blank_after_sanitize_falls_back() ->
             SoundLightFavorite(id=3, name="  Nap  "),
         )
     )
-    assert labels == {"Night time": 1, "Favourite 2": 2, "Nap": 3}
+    assert labels == {"Night time": 1, "Favorite 2": 2, "Nap": 3}
 
 
 def test_disambiguated_label_does_not_hide_literal_name() -> None:
@@ -450,3 +450,145 @@ async def test_favourites_list_is_capped(api: SoundLightTransport) -> None:
     favorites = api.get_device_state(UID)["favorites"]
     assert len(favorites) == _MAX_FAVORITES
     assert [item["id"] for item in favorites] == list(range(_MAX_FAVORITES))
+
+
+async def _real_machine():
+    import asyncio
+
+    from tests.unit.test_sound_light import _make_sound_light, _mock_transport
+
+    sl = _make_sound_light()
+    api = _mock_transport(sl)
+
+    async def flushed(machine):
+        await asyncio.sleep(0.25)
+        for task in list(machine._flush_tasks):
+            await task
+
+    return sl, api, flushed
+
+
+async def test_light_off_then_favorite_does_not_send_brightness_zero() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {"is_on": True, "brightness": 0.5, "volume": 0.4}
+    sl._publish()
+
+    await sl.async_set_light_enabled(False)
+    await sl.async_set_favorite(2)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert sent.get("current_favorite_id") == 2
+    assert "brightness" not in sent
+    assert sent.get("is_on") is not False
+
+
+async def test_favorite_keeps_waiting_power_on() -> None:
+    sl, api, flushed = await _real_machine()
+    await sl.async_set_favorite(2)
+    await sl.async_set_power(True)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert sent.get("current_favorite_id") == 2
+    assert sent.get("is_on") is True
+
+
+async def test_power_on_before_favorite_is_kept() -> None:
+    sl, api, flushed = await _real_machine()
+    await sl.async_set_power(True)
+    await sl.async_set_favorite(2)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert sent.get("current_favorite_id") == 2
+    assert sent.get("is_on") is True
+
+
+async def test_favorite_clears_earlier_volume_pin() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {"volume": 0.2, "current_favorite_id": 1, "is_on": True}
+    sl._publish()
+
+    await sl.async_set_volume(0.9)
+    await flushed(sl)
+    assert "volume" in sl._pinned_fields
+
+    await sl.async_set_favorite(2)
+    await flushed(sl)
+    assert "volume" not in sl._pinned_fields
+
+    api.get_device_state.return_value = {"volume": 0.5, "current_favorite_id": 2}
+    sl._ingest_device_state()
+    assert sl.state.volume == 0.5
+
+
+async def test_later_volume_clears_favorite_pin() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {"volume": 0.5, "current_favorite_id": 1, "is_on": True}
+    sl._publish()
+
+    await sl.async_set_favorite(2)
+    await flushed(sl)
+    assert "current_favorite_id" in sl._pinned_fields
+
+    await sl.async_set_volume(0.8)
+    await flushed(sl)
+    assert "current_favorite_id" not in sl._pinned_fields
+
+    api.get_device_state.return_value = {"volume": 0.8, "current_favorite_id": None}
+    sl._ingest_device_state()
+    assert sl.state.current_favorite_id is None
+
+
+async def test_real_async_set_favorite_sends_current_favorite_id() -> None:
+    sl, api, flushed = await _real_machine()
+    await sl.async_set_favorite(4)
+    await flushed(sl)
+    api.send_control_command.assert_awaited()
+    assert api.send_control_command.await_args.kwargs.get("current_favorite_id") == 4
+
+
+async def test_favorite_name_keeps_emoji_joiner(api: SoundLightTransport) -> None:
+    settings = _settings_with_favorites(_favorite(3, "Family 👨‍👩‍👧"))
+    message = pb2.Message(response=pb2.Response(settings=settings))
+    await api._process_protobuf_message(api._conn_key(UID, "remote"), message.SerializeToString())
+    assert api.get_device_state(UID)["favorites"] == [{"id": 3, "name": "Family 👨👩👧"}]
+
+
+async def test_device_string_still_drops_nonprintable_track(api: SoundLightTransport) -> None:
+    from custom_components.nanit.aionanit_sl.transport import _clean_device_string
+
+    assert _clean_device_string("Family 👨‍👩‍👧") is None
+    assert _clean_device_string("Brown Noise") == "Brown Noise"
+
+
+async def test_diagnostics_redact_favorite_names() -> None:
+    from dataclasses import asdict
+
+    from homeassistant.components.diagnostics import async_redact_data
+
+    from custom_components.nanit.diagnostics import TO_REDACT
+
+    state = SoundLightFullState(
+        favorites=(SoundLightFavorite(id=1, name="Leo night"),),
+        favorites_known=True,
+    )
+    redacted = async_redact_data({"data": asdict(state)}, TO_REDACT)
+    assert "Leo night" not in str(redacted)
+    assert redacted["data"]["favorites"] == "**REDACTED**"
+
+
+async def test_failed_favorite_rolls_back_dropped_brightness() -> None:
+    sl, api, flushed = await _real_machine()
+    sl._device_view = {"is_on": True, "brightness": 0.5}
+    sl._publish()
+    api.send_control_command.side_effect = ConnectionError("unreachable")
+
+    await sl.async_set_light_enabled(False)
+    await sl.async_set_favorite(2)
+    await flushed(sl)
+
+    sent = api.send_control_command.await_args.kwargs
+    assert "brightness" not in sent
+    assert sl.state.brightness == 0.5

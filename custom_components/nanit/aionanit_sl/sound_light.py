@@ -527,6 +527,43 @@ class NanitSoundLight:
                 f"S&L {self._speaker_uid} is not started, cannot send commands"
             )
 
+    def _drop_waiting_favorite_overrides(self) -> None:
+        """Drop volume, brightness, sound and color commands still waiting to send.
+
+        A favorite applies its own saved sound, volume, color and brightness.
+        A command for one of those that is still in the coalesce window would
+        otherwise go out in the same message and override the favorite.
+        Power is left alone: a script may turn the machine on with the favorite.
+        """
+        dropped_view_keys: list[str] = []
+        if "volume" in self._pending_commands:
+            self._pending_commands.pop("volume")
+            dropped_view_keys.append("volume")
+        if "brightness" in self._pending_commands:
+            self._pending_commands.pop("brightness")
+            dropped_view_keys.append("brightness")
+        if "sound" in self._pending_commands:
+            self._pending_commands.pop("sound")
+            dropped_view_keys.append("current_sound")
+        if "color" in self._pending_commands:
+            self._pending_commands.pop("color")
+            dropped_view_keys.extend(("hue", "saturation", "no_color"))
+
+        for key in dropped_view_keys:
+            if key not in self._pending_snapshot:
+                continue
+            previous = self._pending_snapshot.pop(key)
+            self._pinned_fields.pop(key, None)
+            if previous is None:
+                self._device_view.pop(key, None)
+            else:
+                self._device_view[key] = previous
+
+    def _clear_favorite_override_pins(self) -> None:
+        """Let the machine's favorite report replace earlier volume, light and sound."""
+        for key in ("volume", "brightness", "current_sound", "hue", "saturation", "no_color"):
+            self._pinned_fields.pop(key, None)
+
     def _queue_command(self, kwargs: dict[str, Any]) -> None:
         """Queue a control command, coalescing concurrent fields into one send.
 
@@ -538,6 +575,13 @@ class NanitSoundLight:
         self._ensure_started()
 
         _LOGGER.debug("Queuing command for %s: %s", self._speaker_uid, kwargs)
+        if "current_favorite_id" in kwargs:
+            self._drop_waiting_favorite_overrides()
+            self._clear_favorite_override_pins()
+        elif any(key in kwargs for key in ("volume", "brightness", "sound", "color")):
+            # A later volume, brightness, sound or color change replaces what
+            # the favorite applied, so stop holding the favorite selection.
+            self._pinned_fields.pop("current_favorite_id", None)
         self._pending_commands.update(kwargs)
         self._apply_optimistic_state(kwargs)
 

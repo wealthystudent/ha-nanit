@@ -134,11 +134,11 @@ def favorite_option_labels(favorites: tuple[SoundLightFavorite, ...]) -> dict[st
     Labels are the favourite names, in the order the machine stores them.
     Names are sanitized first. A name shared by more than one favourite gets
     its id appended so every option stays unique, and a favourite with no
-    usable name falls back to "Favourite <id>". A label is also changed when
+    usable name falls back to "Favorite <id>". A label is also changed when
     it would collide with one already assigned, so a disambiguated
     "Name (1)" cannot hide another favourite literally named "Name (1)".
     """
-    names = [sanitize_name(favorite.name) or f"Favourite {favorite.id}" for favorite in favorites]
+    names = [sanitize_name(favorite.name) or f"Favorite {favorite.id}" for favorite in favorites]
     counts = Counter(names)
     labels: dict[str, int] = {}
     for favorite, name in zip(favorites, names, strict=True):
@@ -208,7 +208,7 @@ class NanitFavoriteSelect(NanitSoundLightEntity, SelectEntity):
         try:
             await self.coordinator.sound_light.async_set_favorite(favorite_id)
         except NanitTransportError as err:
-            _LOGGER.error("Failed to play favourite %s: %s", option, err)
+            _LOGGER.error("Failed to play favorite %s: %s", favorite_id, err)
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="sl_favorite_failed",

@@ -55,6 +55,20 @@ SOUND_LIGHT_LOCAL_MDNS_PREFIX = "Nanit-"
 SOUND_LIGHT_LOCAL_WS_PORT = 442
 
 
+def _clean_favorite_name(value: object, max_len: int = 64) -> str | None:
+    """Keep a user-typed favourite name, dropping only non-printable characters.
+
+    Unlike _clean_device_string, a joiner such as the one inside an emoji
+    sequence does not discard the whole name. Other device strings keep the
+    stricter check.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(ch for ch in value if ch.isprintable()).strip()
+    cleaned = cleaned[:max_len]
+    return cleaned or None
+
+
 def _clean_device_string(value: object, max_len: int = 64) -> str | None:
     """Clamp and filter an untrusted device-provided string for safe display.
 
@@ -1590,10 +1604,10 @@ class SoundLightTransport:
                 if favorite_id in seen_ids:
                     continue
                 seen_ids.add(favorite_id)
-                name = _clean_device_string(favorite.name) if favorite.HasField("name") else None
+                name = _clean_favorite_name(favorite.name) if favorite.HasField("name") else None
                 item: dict[str, Any] = {
                     "id": favorite_id,
-                    "name": name or f"Favourite {favorite_id}",
+                    "name": name or f"Favorite {favorite_id}",
                 }
                 if favorite.HasField("sound") and favorite.sound.HasField("track"):
                     item["sound_name"] = _clean_device_string(favorite.sound.track)
@@ -1604,9 +1618,9 @@ class SoundLightTransport:
                 favorites.append(item)
             device_state["favorites"] = favorites
             _LOGGER.debug(
-                "Settings[%s] favourites: %s",
+                "Settings[%s] favourites: %d",
                 source,
-                [f["name"] for f in favorites],
+                len(favorites),
             )
         if settings.HasField("currentFavorite"):
             current = settings.currentFavorite

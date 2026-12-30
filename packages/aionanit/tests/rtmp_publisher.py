@@ -62,6 +62,8 @@ class Publisher:
         self.chunk_size = 128
         self.reader: asyncio.StreamReader | None = None
         self.writer: asyncio.StreamWriter | None = None
+        # For a test to set once the first media is sent.
+        self.started = asyncio.Event()
 
     async def connect(self) -> None:
         """Open the socket and run the handshake."""

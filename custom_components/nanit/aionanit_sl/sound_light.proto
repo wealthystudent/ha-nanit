@@ -61,6 +61,8 @@ message GetSettings {
     optional bool savedSounds = 7;          // Get saved sounds
     optional bool temperature = 8;          // Get temperature
     optional bool humidity = 9;             // Get humidity
+    optional bool favorites = 10;           // Get stored favourites (Sound + Light app 1.13.0)
+    optional bool currentFavorite = 11;     // Get the active favourite id (Sound + Light app 1.13.0)
     optional bool clock = 12;               // Clock display (Sound & Light app 1.11.0)
 }
 
@@ -74,6 +76,8 @@ message Settings {
     optional SoundList soundList = 6;       // Available sounds list
     optional float temperature = 7;         // Temperature sensor
     optional float humidity = 8;            // Humidity sensor
+    optional FavoritesList favorites = 9;   // Stored favourites (Sound + Light app 1.13.0)
+    optional FavoriteId currentFavorite = 10; // Active favourite (Sound + Light app 1.13.0)
     optional Clock clock = 11;              // Independent clock display settings
 }
 
@@ -167,4 +171,30 @@ message AccessPointInfo {
     optional string bssid = 2;              // BSSID
     optional int32 rssi = 5;                // Signal strength (dBm)
     optional int32 primaryChannel = 6;      // WiFi channel
+}
+
+// ── Favourites ──────────────────────────────────────────────────────────────
+// Field numbers and types from the Nanit Sound + Light app 1.13.0
+// (nanit.mobile.core.connect.units.proto.nanitlite.domain.model). A favourite
+// is a named sound + light combination stored on the machine. The app plays
+// one by writing Settings.currentFavorite with that favourite's id.
+
+// Favourite identifier.
+message FavoriteId {
+    optional int32 id = 1;
+}
+
+// One stored favourite.
+message Favorite {
+    optional FavoriteId id = 1;
+    optional string name = 2;
+    optional Color color = 3;
+    optional float brightness = 4;
+    optional Sound sound = 5;
+    optional float volume = 6;
+}
+
+// The favourites stored on the machine, in the order the app shows them.
+message FavoritesList {
+    repeated Favorite favorites = 1;
 }

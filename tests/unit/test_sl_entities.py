@@ -425,7 +425,7 @@ async def test_select_async_setup_entry_adds_entities_for_sound_light_coordinato
     await select_platform.async_setup_entry(MagicMock(), entry, async_add_entities)
 
     entities = async_add_entities.call_args.args[0]
-    assert len(entities) == 1
+    assert len(entities) == 2
     assert sum(isinstance(e, NanitSoundSelect) for e in entities) == 1
 
 

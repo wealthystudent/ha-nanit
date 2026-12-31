@@ -75,31 +75,62 @@ class ViewerSession:
     woken: bool = False
 
 
-class TrackedProvider:
+class _NotingProvider:
+    """A wrapped provider that keeps the tasks inside a call to it in ``tasks``.
+
+    A call can read the source long after it began, by when the camera may
+    have moved to the cloud or been rotated. stream_source() looks the task up
+    before it gives out the cloud URL. A task that the provider starts itself
+    is not covered.
+
+    Everything not named here goes to the provider itself.
+    """
+
+    def __init__(
+        self, provider: CameraWebRTCProvider, tasks: set[asyncio.Task[Any] | None]
+    ) -> None:
+        """Wrap ``provider``."""
+        self.provider = provider
+        self.tasks = tasks
+
+    def __getattr__(self, name: str) -> Any:
+        """Hand out the provider's own attribute, with its coroutines noted."""
+        attribute = getattr(self.provider, name)
+        if not inspect.iscoroutinefunction(attribute):
+            return attribute
+        return partial(self._async_call, attribute)
+
+    async def _async_call(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        task = asyncio.current_task()
+        self.tasks.add(task)
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            self.tasks.discard(task)
+
+
+class TrackedProvider(_NotingProvider):
     """Home Assistant's go2rtc provider, keeping track of one camera's viewers.
 
     Unregistering a camera closes only Home Assistant's connection to go2rtc.
     go2rtc keeps sending the old stream and the browser is told nothing, so a
     viewer stays on a source that may be gone. Nor does go2rtc list every
     viewer: when an offer adds the source again, those before it are left out.
-
-    Everything not named here goes to the provider itself.
     """
 
     def __init__(
-        self, provider: CameraWebRTCProvider, sessions: dict[str, ViewerSession] | None = None
+        self,
+        provider: CameraWebRTCProvider,
+        tasks: set[asyncio.Task[Any] | None],
+        sessions: dict[str, ViewerSession] | None = None,
     ) -> None:
         """Wrap ``provider``, taking over the views opened through an earlier one."""
-        self.provider = provider
+        super().__init__(provider, tasks)
         self.sessions: dict[str, ViewerSession] = {} if sessions is None else sessions
         # A register or unregister failed, so a Preload may be off or on an
         # old source. Home Assistant only logs that when it ran the step. The
         # camera then has go2rtc registered again later, on either route.
         self.failed = False
-
-    def __getattr__(self, name: str) -> Any:
-        """Hand out the provider's own attribute."""
-        return getattr(self.provider, name)
 
     async def async_register_camera(self, camera: Camera) -> None:
         """Register the camera, and remember if that failed."""
@@ -113,7 +144,7 @@ class TrackedProvider:
         self, step: Callable[[Camera], Coroutine[Any, Any, None]], camera: Camera
     ) -> None:
         try:
-            await step(camera)
+            await self._async_call(step, camera)
         except Exception:
             self.failed = True
             raise
@@ -141,7 +172,8 @@ class TrackedProvider:
             send_message(_redacted(message))
 
         try:
-            await self.provider.async_handle_async_webrtc_offer(camera, offer_sdp, session_id, send)
+            offer = self.provider.async_handle_async_webrtc_offer
+            await self._async_call(offer, camera, offer_sdp, session_id, send)
         except BaseException:
             self.sessions.pop(session_id, None)
             raise
@@ -188,36 +220,8 @@ class TrackedProvider:
                 )
 
 
-class LocalOnlyProvider:
-    """A provider that must not be given the cloud URL.
-
-    A camera can fall back to the cloud while a call to its provider still
-    waits, and the call reads the source only after that. So the tasks inside
-    a call are kept in ``tasks``, and stream_source() refuses them the cloud.
-    A task that the provider starts itself is not covered.
-    """
-
-    def __init__(
-        self, provider: CameraWebRTCProvider, tasks: set[asyncio.Task[Any] | None]
-    ) -> None:
-        """Wrap ``provider``, noting in ``tasks`` who is inside a call to it."""
-        self.provider = provider
-        self.tasks = tasks
-
-    def __getattr__(self, name: str) -> Any:
-        """Hand out the provider's own attribute, with its coroutines noted."""
-        attribute = getattr(self.provider, name)
-        if not inspect.iscoroutinefunction(attribute):
-            return attribute
-        return partial(self._async_call, attribute)
-
-    async def _async_call(self, method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        task = asyncio.current_task()
-        self.tasks.add(task)
-        try:
-            return await method(*args, **kwargs)
-        finally:
-            self.tasks.discard(task)
+class LocalOnlyProvider(_NotingProvider):
+    """A provider that must not be given the cloud URL."""
 
     async def async_handle_async_webrtc_offer(
         self, camera: Camera, offer_sdp: str, session_id: str, send_message: WebRTCSendMessage

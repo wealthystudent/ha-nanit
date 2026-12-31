@@ -15,9 +15,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.components.camera.const import DOMAIN as CAMERA_DOMAIN
+from homeassistant.components.camera.const import PREF_ORIENTATION
 from homeassistant.components.camera.webrtc import CameraWebRTCProvider
 from homeassistant.components.ffmpeg import async_get_image as ffmpeg_get_image
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
+from homeassistant.components.stream import Orientation
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
@@ -296,18 +299,23 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._settled_route: str | None = None
         self._published_route: str | None = None
         # Whether Home Assistant's go2rtc can play the cloud stream, as of the
-        # last refresh. go2rtc then stays attached across route changes, and
-        # _registered_route is the route it was last registered on. None asks
-        # for a new register. _rebind_requests counts what a refresh under way
-        # may have missed (such an ask, a wake or a route change), so the
-        # route task refreshes once more.
+        # last refresh. While set, go2rtc stays attached across route changes,
+        # and _registered_route is the route it was last registered on. None
+        # asks for a new register. Never set for a camera rotated in Home
+        # Assistant, which _rotated says (see async_registry_entry_updated).
+        # _rebind_requests counts what a refresh under way may have missed
+        # (such an ask, a wake, a rotation or a route change), so the route
+        # task refreshes once more.
         self._cloud_webrtc = False
+        self._rotated = False
         self._registered_route: str | None = None
         self._rebind_requests = 0
         # go2rtc's provider as this camera hands it out while _cloud_webrtc is
         # set, with the views opened through it. Made once and kept, since
         # Home Assistant registers a provider again when it isn't the same one.
         self._tracked_provider: TrackedProvider | None = None
+        # The tasks inside a call to it (see stream_source).
+        self._tracked_tasks: set[asyncio.Task[Any] | None] = set()
         # Any other provider as handed out, kept for the same reason, and the
         # tasks inside a call to one (see stream_source).
         self._local_only_provider: LocalOnlyProvider | None = None
@@ -387,7 +395,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         """
         async with self._provider_lock:
             if self._native_provider is None:
-                self._cloud_webrtc = await async_go2rtc_plays_cloud(self.hass)
+                plays_cloud = await async_go2rtc_plays_cloud(self.hass)
+                # Here for a start with a rotated camera, which has no update.
+                self._rotated = self._is_rotated()
+                self._cloud_webrtc = plays_cloud and not self._rotated
                 if self._cloud_webrtc:
                     # A flip before go2rtc answered may have taken it off. Told
                     # after a new register, it would turn a Preload off again.
@@ -452,6 +463,37 @@ class NanitCameraEntity(NanitEntity, Camera):
                 self._ensure_route_task()
         if write_state and changed:
             self.async_write_ha_state()
+
+    def _is_rotated(self) -> bool:
+        """Return whether the camera's picture is rotated or mirrored in Home Assistant."""
+        entry = self.registry_entry
+        options: Mapping[str, Any] = (
+            entry.options.get(CAMERA_DOMAIN, {}) if entry is not None else {}
+        )
+        orientation = options.get(PREF_ORIENTATION, Orientation.NO_TRANSFORM)
+        return bool(orientation != Orientation.NO_TRANSFORM)
+
+    @callback
+    def async_registry_entry_updated(self) -> None:
+        """Take cloud WebRTC off a camera that was rotated, or offer it again.
+
+        go2rtc plays a rotated camera through ffmpeg, which would get the cloud
+        URL and its token on the command line. Home Assistant runs this inside
+        the settings update, before it tells the provider.
+        """
+        super().async_registry_entry_updated()
+        rotated = self._is_rotated()
+        if rotated == self._rotated or self._native_provider is not None:
+            return
+        self._rotated = rotated
+        if rotated:
+            # Told first, since nobody is once this is off.
+            self._tell_viewers(lambda session: session.route == "cloud")
+            self._cloud_webrtc = False
+        # Also for a refresh under way, which read the old setting.
+        self._settled_route = None
+        self._rebind_requests += 1
+        self._write_route_state()
 
     def _go2rtc_plays_cloud(self) -> bool:
         """Return whether the attached provider is a go2rtc that can play the cloud stream."""
@@ -696,7 +738,7 @@ class NanitCameraEntity(NanitEntity, Camera):
             # go2rtc itself keeps running when its integration is reloaded, and
             # so do the views, so they stay tracked.
             tracked = self._tracked_provider = TrackedProvider(
-                provider, None if tracked is None else tracked.sessions
+                provider, self._tracked_tasks, None if tracked is None else tracked.sessions
             )
         return tracked
 
@@ -744,9 +786,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         else:
             self._invalidate_stream_if_expired()
         self._update_local_accepting()
-        if prev_on is False and cur_on and self._cloud_webrtc:
+        if prev_on is False and cur_on and (self._cloud_webrtc or self._rotated):
             # The sleep dropped the source, and a refresh while asleep found
-            # none and took the provider off. Pick it and register it again.
+            # none and took the provider off. Pick it and register it again. A
+            # rotated camera needs the pick for its local route.
             # go2rtc's viewers are told then, since it can wait up to a minute
             # before it tries a camera that slept for long again. On the local
             # route starting over doesn't always shorten that: if a Preload or
@@ -1179,9 +1222,14 @@ class NanitCameraEntity(NanitEntity, Camera):
         from a failed stream is the absence of this line.
         """
         source = await self._async_stream_source()
+        if source is None:
+            return None
+        local = self._local is not None and source == self._local.flv_url()
+        if not local and self._must_not_get_cloud():
+            _LOGGER.debug("No cloud stream for go2rtc from camera %s any more", self._camera.uid)
+            return None
         tracked = self._tracked_provider
-        if tracked is not None and source is not None:
-            local = self._local is not None and source == self._local.flv_url()
+        if tracked is not None:
             noted = tracked.async_note_source("local" if local else "cloud", source)
             if noted and self._cached_stream_source is not None:
                 # It can have been replaced while the camera was asked.
@@ -1192,6 +1240,27 @@ class NanitCameraEntity(NanitEntity, Camera):
                 self._cache_cloud_source(source)
                 self._schedule_renewal_retry(_RENEWAL_RETRY_DELAY)
         return source
+
+    def _must_not_get_cloud(self) -> bool:
+        """Return whether the current task is a provider's that may not have the cloud URL.
+
+        A call to a provider can read the source only after its REST calls, a
+        trial or the camera's answer, by when a fallback may have moved the
+        route to cloud, or the camera may have been rotated. _local_only_tasks
+        covers every call to a provider that may never have the cloud URL,
+        which panics go2rtc before 1.10.0, and _tracked_tasks those to a go2rtc
+        that may have it unless the camera is rotated. _local_register_task
+        covers a refresh for the local route on any setup: the pick, and the
+        register of a go2rtc that may have it, which is registered again for
+        cloud anyway. Only those tasks are refused, so HLS and every other
+        caller still get the cloud.
+        """
+        task = asyncio.current_task()
+        return (
+            task in self._local_only_tasks
+            or (task in self._tracked_tasks and not self._cloud_webrtc)
+            or (self._local_register_task is not None and task is self._local_register_task)
+        )
 
     async def _async_stream_source(self) -> str | None:
         """Return the source for stream_source(), which says who is given it."""
@@ -1215,18 +1284,7 @@ class NanitCameraEntity(NanitEntity, Camera):
             return None
         if (url := self._local_stream_source()) is not None:
             return url
-        # A call to a provider can read the source only after its REST calls or
-        # the wait above, by when a fallback may have moved the route to cloud.
-        # _local_only_tasks covers every call to a provider that may not have
-        # the cloud URL, which panics go2rtc before 1.10.0. _local_register_task
-        # covers a refresh for the local route on any setup: the pick, and the
-        # register of a go2rtc that may have it, which is registered again for
-        # cloud anyway. Only those tasks are refused, so HLS and every other
-        # caller still get the cloud.
-        task = asyncio.current_task()
-        if task in self._local_only_tasks or (
-            self._local_register_task is not None and task is self._local_register_task
-        ):
+        if self._must_not_get_cloud():
             _LOGGER.debug("No local stream for camera %s to give go2rtc", self._camera.uid)
             return None
 

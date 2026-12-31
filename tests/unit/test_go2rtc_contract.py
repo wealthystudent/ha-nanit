@@ -25,7 +25,9 @@ from aiohttp.test_utils import TestServer
 # Camera imports pull in turbojpeg; stub it like test_entities.py does.
 _ = sys.modules.setdefault("turbojpeg", MagicMock(TurboJPEG=MagicMock()))
 
+from homeassistant.components.camera.const import DATA_CAMERA_PREFS
 from homeassistant.components.camera.webrtc import WebRTCClientConfiguration, WebRTCError
+from homeassistant.components.stream import Orientation
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
@@ -41,6 +43,7 @@ from .test_cloud_webrtc import (  # noqa: F401  (fixtures used by name)
     _move,
     _renew_to,
     _Rig,
+    _rotate,
     _set_preload,
     _Viewer,
     rig_patches,
@@ -250,7 +253,8 @@ async def test_unregistering_tells_the_browser_nothing(world: _World) -> None:
 
 
 async def test_what_ffmpeg_printed_is_shown_without_the_token(world: _World) -> None:
-    # A rotated or flipped camera is played through ffmpeg.
+    # A rotated camera is played through ffmpeg. That gets only the local URL,
+    # and this is in case it ever has the cloud one.
     url = "rtmps://media-secured.nanit.com/nanit/baby1."
     world.go2rtc.error = f"webrtc: streams: ffmpeg:{url}eyJhbGci.TOKEN: I/O error"
     viewer = await world.view("one")
@@ -466,3 +470,67 @@ async def test_a_view_told_before_its_offer_went_out_leaves_nothing_open(world: 
     assert world.provider._sessions == {}
     assert world.go2rtc.sockets == 0
     assert len(viewer.messages) == 1
+
+
+async def _rotate_in_core(world: _World, orientation: Orientation) -> None:
+    """Rotate the camera. Core's provider then plays it through ffmpeg."""
+    _rotate(world.rig, orientation)
+    prefs: Any = world.rig.hass.data[DATA_CAMERA_PREFS]
+    (await prefs.get_dynamic_stream_settings()).orientation = orientation
+
+
+@pytest.mark.parametrize("call", ["offer", "preload"])
+async def test_a_rotation_during_a_call_keeps_the_cloud_url_from_ffmpeg(
+    world: _World, call: str
+) -> None:
+    rig, go2rtc = world.rig, world.go2rtc
+    _move(rig, "cloud")
+    await world.settle()
+    release = asyncio.Event()
+
+    async def slow(**_kwargs: Any) -> None:
+        await release.wait()
+
+    rig.camera.async_start_streaming = AsyncMock(side_effect=slow)
+    viewer = _Viewer("one")
+    if call == "preload":
+        # Switched on right before the rotation, as core does it.
+        _set_preload(rig, True)
+        task = rig.entity.webrtc_provider.async_on_camera_prefs_update(rig.entity)
+    else:
+        task = rig.entity.async_handle_async_webrtc_offer("one", "one", viewer.messages.append)
+    running = rig.hass.async_create_task(task)
+    async with asyncio.timeout(5):
+        while not rig.camera.async_start_streaming.await_count:
+            await asyncio.sleep(0.005)
+    await _rotate_in_core(world, Orientation.ROTATE_180)
+    release.set()
+    if call == "preload":
+        with pytest.raises(HomeAssistantError, match="no stream source"):
+            await running
+    else:
+        await running
+        assert viewer.errors == ["go2rtc_webrtc_offer_failed"]
+    await world.settle()
+    assert go2rtc.streams == {}
+    assert go2rtc.preloads == {}
+
+
+async def test_a_rotated_camera_has_no_preload_on_the_cloud(world: _World) -> None:
+    rig, go2rtc = world.rig, world.go2rtc
+    _set_preload(rig, True)
+    await _rotate_in_core(world, Orientation.ROTATE_180)
+    await world.settle()
+    # WebRTC stays on the local stream.
+    rotated = f"ffmpeg:{FLV_URL}#video=h264#audio=copy#rotate=180"
+    assert go2rtc.preloads[STREAM].source == rotated
+    assert (await world.view("local")).sources == [rotated]
+    _move(rig, "cloud")
+    await world.settle()
+    assert rig.entity._webrtc_provider is None
+    assert go2rtc.preloads == {}
+    assert CLOUD_URL not in go2rtc.streams[STREAM].source
+    await _rotate_in_core(world, Orientation.NO_TRANSFORM)
+    await world.settle()
+    assert go2rtc.preloads[STREAM].source == CLOUD_URL
+    assert (await world.view("one")).sources == [CLOUD_URL]

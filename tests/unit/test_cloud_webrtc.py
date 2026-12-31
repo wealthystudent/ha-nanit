@@ -2124,6 +2124,14 @@ def _set_preload(rig: _Rig, preload: bool | None) -> AsyncMock:
     return read
 
 
+def _rotate(rig: _Rig, orientation: Orientation) -> None:
+    """Rotate the picture as Home Assistant's settings update does."""
+    rig.entity.registry_entry = SimpleNamespace(  # type: ignore[assignment]
+        options={"camera": {"orientation": orientation}}
+    )
+    rig.entity.async_registry_entry_updated()
+
+
 async def _waiting(rig: _Rig, session_id: str = "waiting") -> _Viewer:
     """Open a view that has its source and no answer yet."""
 
@@ -2193,12 +2201,14 @@ async def test_the_wrapper_passes_everything_else_on_and_stays_the_same(
     tracked = rig.entity._webrtc_provider
     assert isinstance(tracked, TrackedProvider)
     assert tracked.domain == "go2rtc"
-    assert tracked.async_on_webrtc_candidate is rig.provider.async_on_webrtc_candidate
+    rig.provider.async_on_webrtc_candidate.reset_mock()
+    await tracked.async_on_webrtc_candidate("one", "candidate")
+    rig.provider.async_on_webrtc_candidate.assert_awaited_once_with("one", "candidate")
     with pytest.raises(AttributeError):
         _ = tracked.no_such_thing
     same: Any = tracked
     assert tracked == same
-    assert tracked != TrackedProvider(rig.provider)
+    assert tracked != TrackedProvider(rig.provider, set())
     await _open(rig)
     tracked.async_close_session("one")
     assert tracked.sessions == {}
@@ -3336,6 +3346,95 @@ async def test_a_reset_whose_read_failed_is_made_up_for(
     rig.entity._handle_stream_keepalive()
     await hass.async_block_till_done()
     assert rig.entity._cached_stream_source == CLOUD_URL
+    assert viewer.errors == []
+
+
+# ----------------------------------------------------------------------
+# A camera that is rotated or mirrored in Home Assistant
+# ----------------------------------------------------------------------
+
+
+async def test_a_rotation_takes_cloud_views_off_go2rtc_at_once(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = await _attached(rig_patches, hass)
+    viewer = await _open(rig)
+    rig.events.clear()
+    _rotate(rig, Orientation.MIRROR)
+    # Before Home Assistant goes on to tell the provider of the new setting.
+    assert viewer.errors == MOVED
+    assert rig.entity._webrtc_provider is None
+    assert StreamType.WEB_RTC not in rig.entity.camera_capabilities.frontend_stream_types
+    await hass.async_block_till_done()
+    assert rig.binds == [("unregister",)]
+    assert rig.entity._webrtc_provider is None
+    # HLS still gets it.
+    assert await rig.entity.stream_source() == CLOUD_URL
+    # And WebRTC is back without the rotation.
+    _rotate(rig, Orientation.NO_TRANSFORM)
+    await hass.async_block_till_done()
+    assert (await _open(rig, "again")).sources == [CLOUD_URL]
+    assert viewer.errors == MOVED
+
+
+async def test_a_start_with_a_rotated_camera_gives_go2rtc_no_cloud(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = rig_patches["rig"] = _Rig(hass, preload=True)
+    # As Home Assistant loads it from disk, with no update to hear of.
+    rig.entity.registry_entry = SimpleNamespace(  # type: ignore[assignment]
+        options={"camera": {"orientation": 3}}
+    )
+    await rig.entity.async_refresh_providers()
+    await hass.async_block_till_done()
+    assert rig.entity._webrtc_provider is None
+    assert rig.binds == []
+    assert await rig.entity.stream_source() == CLOUD_URL
+
+
+async def test_a_rotation_while_go2rtc_is_still_being_told(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = await _attached(rig_patches, hass, preload=True)
+    rig.provider.unregister_gate.clear()
+    _rotate(rig, Orientation.MIRROR)
+    assert rig.entity._webrtc_provider is None
+    rig.provider.unregister_gate.set()
+    await hass.async_block_till_done()
+    rig.provider.register_gate.clear()
+    rig.events.clear()
+    _rotate(rig, Orientation.NO_TRANSFORM)
+    async with asyncio.timeout(5):
+        while ("register", "cloud") not in rig.events:
+            await asyncio.sleep(0)
+    _rotate(rig, Orientation.MIRROR)
+    rig.provider.register_gate.set()
+    await hass.async_block_till_done()
+    assert ("preload", CLOUD_URL) not in rig.events
+    assert rig.entity._webrtc_provider is None
+
+
+async def test_a_rotated_camera_has_local_webrtc_after_a_sleep(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = await _attached(rig_patches, hass, route="local")
+    _set_on(rig, False)
+    _rotate(rig, Orientation.MIRROR)
+    await hass.async_block_till_done()
+    # The pick found no source.
+    assert rig.entity._webrtc_provider is None
+    _set_on(rig, True)
+    await hass.async_block_till_done()
+    assert (await _open(rig)).sources == [FLV_URL]
+
+
+async def test_another_registry_change_moves_nobody(hass: HomeAssistant, rig_patches: Any) -> None:
+    rig = await _attached(rig_patches, hass)
+    viewer = await _open(rig)
+    rig.events.clear()
+    _rotate(rig, Orientation.NO_TRANSFORM)
+    await hass.async_block_till_done()
+    assert rig.events == []
     assert viewer.errors == []
 
 

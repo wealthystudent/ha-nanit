@@ -927,22 +927,17 @@ export class NanitCard extends LitElement {
             ? html`<span class="track-name">${this._formatSourceName(currentSource)}</span>`
             : nothing}
           <div class="slider-row">
-            <div
-              class="nanit-slider ${isPlaying ? "" : "disabled"}"
-              style="--slider-pct: ${volumePercent}%"
-            >
+            <div class="nanit-slider" style="--slider-pct: ${volumePercent}%">
               <input
                 type="range"
                 min="0"
                 max="100"
                 .value=${String(volumePercent)}
-                ?disabled=${!isPlaying}
                 @input=${(ev: Event) => {
                   const slider = (ev.target as HTMLInputElement).closest(".nanit-slider") as HTMLElement;
                   if (slider) slider.style.setProperty("--slider-pct", `${(ev.target as HTMLInputElement).value}%`);
                 }}
                 @change=${(ev: Event) => {
-                  if (!isPlaying) return;
                   const val = Number((ev.target as HTMLInputElement).value);
                   this.hass.callService("media_player", "volume_set", {
                     entity_id: entityId,

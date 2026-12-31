@@ -549,7 +549,7 @@ export const cardStyles = css`
     transition: box-shadow 0.2s ease;
   }
 
-  /* Locked while the device is off, so a stray touch can't turn it on. */
+  /* Locked while the night light is off, so a stray touch can't turn it on. */
   .nanit-slider.disabled {
     opacity: 0.4;
     pointer-events: none;

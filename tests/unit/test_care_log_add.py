@@ -855,6 +855,31 @@ async def test_a_throttled_read_holds_entries_for_as_long_as_nanit_asks(
     await asyncio.gather(*reads, return_exceptions=True)
 
 
+async def test_a_throttled_entry_after_a_refused_read_waits_only_as_long_as_nanit_asks(
+    hass: HomeAssistant, client: Any, nanit: FakeNanit, freezer: FrozenDateTimeFactory
+) -> None:
+    """The next entry doesn't wait for the rest of the refused read's hour."""
+    entry = await _set_up(hass, client, nanit)
+    reader, calendar = _reader(entry), _calendar_of(hass, entry)
+    nanit.read_error = NanitRequestRefused("Calendar fetch", 403)
+    await reader.async_refresh()
+    nanit.send_error = NanitRateLimited("Care log entry", 600)
+    with pytest.raises(HomeAssistantError):
+        await _wet_diaper(hass, calendar)
+    nanit.send_error = None
+
+    freezer.tick(timedelta(seconds=599))
+    with pytest.raises(HomeAssistantError) as err:
+        await _wet_diaper(hass, calendar)
+    assert err.value.translation_key == "care_log_add_held"
+    assert len(nanit.sent) == 1
+
+    freezer.tick(timedelta(seconds=2))
+    assert reader.requests_held
+    await _wet_diaper(hass, calendar)
+    assert len(nanit.sent) == 2
+
+
 @pytest.mark.parametrize("error", [NanitAuthError("expired"), NanitConnectionError("dns")])
 async def test_a_failed_renewal_sends_nothing(
     hass: HomeAssistant, client: Any, nanit: FakeNanit, error: Exception

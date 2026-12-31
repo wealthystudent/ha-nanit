@@ -23,7 +23,8 @@ import pytest
 import voluptuous as vol
 import yaml
 from freezegun.api import FrozenDateTimeFactory
-from homeassistant.auth.permissions.const import POLICY_READ
+from homeassistant.auth.const import GROUP_ID_ADMIN
+from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, Platform
 from homeassistant.core import Context, CoreState, HomeAssistant, State
@@ -686,6 +687,27 @@ async def test_only_someone_who_may_control_the_calendar_can_add(
     assert len(nanit.sent) == 1
 
 
+async def test_a_deactivated_user_cannot_add(
+    hass: HomeAssistant, client: Any, nanit: FakeNanit
+) -> None:
+    """Deactivating an account leaves its groups, and so its permissions, in place."""
+    entry = await _set_up(hass, client, nanit)
+    calendar = _calendar_of(hass, entry)
+    admins = await hass.auth.async_get_group(GROUP_ID_ADMIN)
+    user = MockUser(groups=[admins]).add_to_hass(hass)
+    await hass.auth.async_deactivate_user(user)
+    assert user.permissions.check_entity(calendar, POLICY_CONTROL)
+
+    with pytest.raises(Unauthorized):
+        await _wet_diaper(hass, calendar, context=Context(user_id=user.id))
+    assert nanit.sent == []
+    client.async_get_access_token.assert_not_awaited()
+
+    await hass.auth.async_activate_user(user)
+    await _wet_diaper(hass, calendar, context=Context(user_id=user.id))
+    assert len(nanit.sent) == 1
+
+
 # ---------------------------------------------------------------------------
 # What Nanit answers
 # ---------------------------------------------------------------------------
@@ -914,24 +936,26 @@ async def test_a_reader_gone_by_the_end_of_the_renewal_stops_the_entry(
     assert nanit.sent == []
 
 
-@pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.parametrize("how", ["taken away", "deactivated", "removed"])
 async def test_a_permission_gone_by_the_end_of_the_renewal_stops_the_entry(
-    hass: HomeAssistant, client: Any, nanit: FakeNanit, removed: bool
+    hass: HomeAssistant, client: Any, nanit: FakeNanit, how: str
 ) -> None:
     entry = await _set_up(hass, client, nanit)
     calendar = _calendar_of(hass, entry)
-    user = MockUser(groups=[]).add_to_hass(hass)
-    user.mock_policy({"entities": {"entity_ids": {calendar: True}}})
+    admins = await hass.auth.async_get_group(GROUP_ID_ADMIN)
+    user = MockUser(groups=[admins]).add_to_hass(hass)
 
     async def gone() -> None:
-        if removed:
+        if how == "removed":
             await hass.auth.async_remove_user(user)
+        elif how == "deactivated":
+            await hass.auth.async_deactivate_user(user)
         else:
             user.mock_policy({"entities": {"entity_ids": {calendar: {POLICY_READ: True}}}})
 
     _during_renewal(client, gone)
 
-    with pytest.raises(UnknownUser if removed else Unauthorized):
+    with pytest.raises(UnknownUser if how == "removed" else Unauthorized):
         await _wet_diaper(hass, calendar, context=Context(user_id=user.id))
 
     assert nanit.sent == []

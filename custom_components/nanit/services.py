@@ -264,6 +264,8 @@ async def _async_check_permission(call: ServiceCall, calendar: str) -> None:
     user = await call.hass.auth.async_get_user(call.context.user_id)
     if user is None:
         raise UnknownUser(context=call.context, entity_id=calendar, permission=POLICY_CONTROL)
+    if not user.is_active:
+        raise Unauthorized(context=call.context, entity_id=calendar, permission=POLICY_CONTROL)
     if not user.permissions.check_entity(calendar, POLICY_CONTROL):
         raise Unauthorized(context=call.context, entity_id=calendar, permission=POLICY_CONTROL)
 

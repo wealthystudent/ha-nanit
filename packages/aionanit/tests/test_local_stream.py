@@ -332,6 +332,7 @@ def _wire_start(
         pub.media(9, BASE_TS, KEYFRAME)
         pub.media(8, BASE_TS + 23, AAC_FRAME)
         pub.media(9, BASE_TS + 100, INTERFRAME)
+        pub.started.set()
         return await ch.wait_for_publish(5)
 
     ch.start_callback = start
@@ -1054,7 +1055,9 @@ class TestServerLimits:
 def _demux(url: str, packets: int) -> tuple[list[str], list[tuple[str, int]]]:
     import av
 
-    container = av.open(url, timeout=10)
+    # FFmpeg wants far more media than the tests send before it opens, so without
+    # this it waits for its timeout each time.
+    container = av.open(url, timeout=10, options={"analyzeduration": "500000"})
     try:
         codecs = sorted(stream.codec_context.name for stream in container.streams)
         seen: list[tuple[str, int]] = []
@@ -1084,6 +1087,8 @@ class TestRealDemuxer:
                 while not publishers:
                     await asyncio.sleep(0.01)
                 pub = publishers[0]
+                # It is listed before it has connected, and sends nothing until then.
+                await pub.started.wait()
                 for i in range(1, 40):
                     pub.media(8, BASE_TS + 23 * i, AAC_FRAME)
                     if i % 4 == 0:
@@ -1091,9 +1096,10 @@ class TestRealDemuxer:
                     await asyncio.sleep(0.02)
 
             feeder = asyncio.ensure_future(feed())
-            codecs, seen = await loop.run_in_executor(None, _demux, url, 6)
+            codecs, seen = await loop.run_in_executor(None, _demux, url, 12)
             assert codecs == ["aac", "h264"]
             video = [dts for kind, dts in seen if kind == "video"]
+            assert len(video) > 1
             assert video == sorted(video)
             # A second reader joins live, primed from the GOP cache.
             codecs, seen = await loop.run_in_executor(None, _demux, url, 3)

@@ -84,6 +84,7 @@ If a machine still isn't found, add it by hand under **Settings → Devices & Se
 **Sound & Light Machine** (works standalone or paired with a camera):
 - Power, sound, and light switches
 - Sound track selector, volume & brightness controls
+- Favorite selector for the light and sound combinations saved in the Nanit Sound + Light app
 - Temperature & humidity sensors
 - Battery level & charging status
 - Firmware version (diagnostic)

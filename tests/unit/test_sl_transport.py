@@ -485,5 +485,80 @@ async def test_state_query_includes_clock_and_existing_sensor_selectors(
     raw = api._send_no_wait.call_args.args[1]
     # all=true, temperature=true, humidity=true and clock=true (tag 12).
     assert pb2.Message.FromString(raw).request.getSettings.SerializeToString() == bytes.fromhex(
-        "0801400148016001"
+        "080140014801500158016001"
     )
+
+
+async def _apply_settings(api: SoundLightTransport, settings: pb2.Settings) -> dict:
+    message = pb2.Message(response=pb2.Response(requestId=1, settings=settings))
+    await api._process_protobuf_message(api._conn_key(UID, "remote"), message.SerializeToString())
+    return dict(api.get_device_state(UID))
+
+
+async def test_color_with_saturation_but_no_hue_is_red(api):
+    """A color that reports saturation and leaves hue out means hue 0 (red).
+
+    Seen on firmware 1.3.1: after a blue light, selecting the red favorite
+    saturation in Home Assistant moved from 50% to 100% while hue stayed at 240, and the lamp itself turned red.
+    """
+    blue = pb2.Settings(color=pb2.Color(noColor=False, hue=2 / 3, saturation=0.5))
+    state = await _apply_settings(api, blue)
+    assert state["hue"] == pytest.approx(2 / 3)
+    assert state["saturation"] == pytest.approx(0.5)
+
+    red = pb2.Settings()
+    red.color.saturation = 1.0
+    assert not red.color.HasField("hue")
+    state = await _apply_settings(api, red)
+    assert state["hue"] == 0.0
+    assert state["saturation"] == pytest.approx(1.0)
+    assert state["no_color"] is False
+
+
+async def test_color_with_only_no_color_keeps_previous_hue(api):
+    """A color with neither hue nor saturation leaves the stored color alone."""
+    blue = pb2.Settings(color=pb2.Color(noColor=False, hue=2 / 3, saturation=0.5))
+    await _apply_settings(api, blue)
+
+    partial = pb2.Settings()
+    partial.color.noColor = False
+    state = await _apply_settings(api, partial)
+    assert state["hue"] == pytest.approx(2 / 3)
+    assert state["saturation"] == pytest.approx(0.5)
+
+
+async def test_empty_color_keeps_previous_hue(api):
+    """An empty color message leaves the stored color alone."""
+    blue = pb2.Settings(color=pb2.Color(noColor=False, hue=2 / 3, saturation=0.5))
+    await _apply_settings(api, blue)
+
+    empty = pb2.Settings()
+    empty.color.SetInParent()
+    assert empty.HasField("color")
+    assert not empty.color.HasField("hue")
+    assert not empty.color.HasField("saturation")
+    state = await _apply_settings(api, empty)
+    assert state["hue"] == pytest.approx(2 / 3)
+    assert state["saturation"] == pytest.approx(0.5)
+
+
+async def test_settings_without_color_keeps_previous_hue(api):
+    """A settings frame with no color leaves the stored color alone."""
+    blue = pb2.Settings(color=pb2.Color(noColor=False, hue=2 / 3, saturation=0.5))
+    await _apply_settings(api, blue)
+
+    state = await _apply_settings(api, pb2.Settings(brightness=0.2))
+    assert state["hue"] == pytest.approx(2 / 3)
+    assert state["saturation"] == pytest.approx(0.5)
+
+
+async def test_hue_only_color_keeps_previous_saturation(api):
+    """A color that reports hue and leaves saturation out keeps saturation."""
+    blue = pb2.Settings(color=pb2.Color(noColor=False, hue=2 / 3, saturation=0.5))
+    await _apply_settings(api, blue)
+
+    hue_only = pb2.Settings()
+    hue_only.color.hue = 1 / 3
+    state = await _apply_settings(api, hue_only)
+    assert state["hue"] == pytest.approx(1 / 3)
+    assert state["saturation"] == pytest.approx(0.5)

@@ -308,9 +308,13 @@ class NanitCameraEntity(NanitEntity, Camera):
         # task refreshes once more.
         self._cloud_webrtc = False
         self._rotated = False
+        # Whether that go2rtc can play the cloud stream, rotated or not. While
+        # set, its views are tracked and can be told to start over. A rotated
+        # camera has them on the local stream only.
+        self._tracks_views = False
         self._registered_route: str | None = None
         self._rebind_requests = 0
-        # go2rtc's provider as this camera hands it out while _cloud_webrtc is
+        # go2rtc's provider as this camera hands it out while _tracks_views is
         # set, with the views opened through it. Made once and kept, since
         # Home Assistant registers a provider again when it isn't the same one.
         self._tracked_provider: TrackedProvider | None = None
@@ -399,6 +403,7 @@ class NanitCameraEntity(NanitEntity, Camera):
                 # Here for a start with a rotated camera, which has no update.
                 self._rotated = self._is_rotated()
                 self._cloud_webrtc = plays_cloud and not self._rotated
+                self._tracks_views = plays_cloud
                 if self._cloud_webrtc:
                     # A flip before go2rtc answered may have taken it off. Told
                     # after a new register, it would turn a Preload off again.
@@ -487,8 +492,6 @@ class NanitCameraEntity(NanitEntity, Camera):
             return
         self._rotated = rotated
         if rotated:
-            # Told first, since nobody is once this is off.
-            self._tell_viewers(lambda session: session.route == "cloud")
             self._cloud_webrtc = False
         # Also for a refresh under way, which read the old setting.
         self._settled_route = None
@@ -578,7 +581,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Have the players of the WebRTC views that ``moved`` start over."""
         if (
             self._tracked_provider is not None
-            and self._cloud_webrtc
+            and self._tracks_views
             and not self._removed
             and not self._shutting_down
         ):
@@ -659,6 +662,8 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._webrtc_provider = None
             self._detach(provider)
             self._invalidate_capabilities()
+            # They get HLS now. One still waiting for its source gets an error.
+            self._tell_viewers(lambda session: session.route is not None)
             # Also reached from a refresh core started, with no route task about.
             self._ensure_route_task()
 
@@ -726,7 +731,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         """
         if provider is None:
             return None
-        if not self._cloud_webrtc or not _is_go2rtc(provider):
+        if not self._tracks_views or not _is_go2rtc(provider):
             local_only = self._local_only_provider
             if local_only is None or local_only.provider is not provider:
                 local_only = self._local_only_provider = LocalOnlyProvider(
@@ -2269,8 +2274,9 @@ class NanitCameraEntity(NanitEntity, Camera):
                     # A cooldown can run out by the clock before its timer
                     # fires, and a view opened then is on a route that was
                     # never moved to. A camera asleep refuses new offers, so
-                    # its viewers are told when it wakes.
-                    if self.is_on and self._go2rtc_plays_cloud():
+                    # its viewers are told when it wakes. A rotated camera's
+                    # are told only here then, since its refresh tells nobody.
+                    if self.is_on and (self._go2rtc_plays_cloud() or self._rotated):
                         self._tell_moved_viewers(unregistered=False)
                     return
                 await self.async_refresh_providers()

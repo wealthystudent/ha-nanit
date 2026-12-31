@@ -516,21 +516,28 @@ async def test_a_rotation_during_a_call_keeps_the_cloud_url_from_ffmpeg(
     assert go2rtc.preloads == {}
 
 
-async def test_a_rotated_camera_has_no_preload_on_the_cloud(world: _World) -> None:
+async def test_a_rotated_camera_uses_go2rtc_on_the_local_stream_only(world: _World) -> None:
     rig, go2rtc = world.rig, world.go2rtc
-    _set_preload(rig, True)
     await _rotate_in_core(world, Orientation.ROTATE_180)
-    await world.settle()
-    # WebRTC stays on the local stream.
-    rotated = f"ffmpeg:{FLV_URL}#video=h264#audio=copy#rotate=180"
-    assert go2rtc.preloads[STREAM].source == rotated
-    assert (await world.view("local")).sources == [rotated]
+    _set_preload(rig, True, Orientation.ROTATE_180)
     _move(rig, "cloud")
     await world.settle()
     assert rig.entity._webrtc_provider is None
+    assert go2rtc.streams == {}
+    _move(rig, "local")
+    await world.settle()
+    rotated = f"ffmpeg:{FLV_URL}#video=h264#audio=copy#rotate=180"
+    assert go2rtc.preloads[STREAM].source == rotated
+    viewer = await world.view("one")
+    assert viewer.sources == [rotated]
+    # A fall back tells the view, whose player then gets HLS.
+    _move(rig, "cloud")
+    assert viewer.errors == MOVED
+    await world.settle()
     assert go2rtc.preloads == {}
     assert CLOUD_URL not in go2rtc.streams[STREAM].source
     await _rotate_in_core(world, Orientation.NO_TRANSFORM)
     await world.settle()
     assert go2rtc.preloads[STREAM].source == CLOUD_URL
-    assert (await world.view("one")).sources == [CLOUD_URL]
+    assert (await world.view("two")).sources == [CLOUD_URL]
+    assert viewer.errors == MOVED

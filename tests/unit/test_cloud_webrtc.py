@@ -2111,10 +2111,12 @@ class _Viewer:
 MOVED = ["nanit_webrtc_moved"]
 
 
-def _set_preload(rig: _Rig, preload: bool | None) -> AsyncMock:
+def _set_preload(
+    rig: _Rig, preload: bool | None, orientation: Orientation = Orientation.NO_TRANSFORM
+) -> AsyncMock:
     """Set the camera's preload preference, or have reading it fail with None."""
     rig.provider.preload = bool(preload)
-    settings = SimpleNamespace(preload_stream=preload, orientation=Orientation.NO_TRANSFORM)
+    settings = SimpleNamespace(preload_stream=preload, orientation=orientation)
     read = AsyncMock(return_value=settings)
     if preload is None:
         read.side_effect = RuntimeError("secret-token")
@@ -2412,7 +2414,7 @@ async def test_nobody_is_told_without_a_reason(
         entity._request_rebind()
     else:
         if why == "gate off":
-            entity._cloud_webrtc = False
+            entity._cloud_webrtc = entity._tracks_views = False
         elif why == "removal":
             await entity.async_will_remove_from_hass()
         else:
@@ -3418,6 +3420,7 @@ async def test_a_rotated_camera_has_local_webrtc_after_a_sleep(
     hass: HomeAssistant, rig_patches: Any
 ) -> None:
     rig = await _attached(rig_patches, hass, route="local")
+    viewer = await _open(rig, "before")
     _set_on(rig, False)
     _rotate(rig, Orientation.MIRROR)
     await hass.async_block_till_done()
@@ -3425,6 +3428,7 @@ async def test_a_rotated_camera_has_local_webrtc_after_a_sleep(
     assert rig.entity._webrtc_provider is None
     _set_on(rig, True)
     await hass.async_block_till_done()
+    assert viewer.errors == MOVED
     assert (await _open(rig)).sources == [FLV_URL]
 
 

@@ -2957,10 +2957,12 @@ async def test_an_offer_while_the_preference_is_read_is_not_cut_off_silently(
     read.side_effect = slow
     rig.entity._request_rebind()
     await asyncio.sleep(0)
-    waiting = await _waiting(rig)
-    assert rig.binds[-1] != ("unregister",)
-    release.set()
-    await hass.async_block_till_done()
+    # Each source given out reads them too, which isn't what this is about.
+    with patch.object(camera_module, "async_go2rtc_rotates", AsyncMock(return_value=False)):
+        waiting = await _waiting(rig)
+        assert rig.binds[-1] != ("unregister",)
+        release.set()
+        await hass.async_block_till_done()
     assert waiting.errors == MOVED
     # Read again after telling, it would leave room for another such offer.
     read.assert_awaited_once()
@@ -3430,6 +3432,23 @@ async def test_a_rotated_camera_has_local_webrtc_after_a_sleep(
     await hass.async_block_till_done()
     assert viewer.errors == MOVED
     assert (await _open(rig)).sources == [FLV_URL]
+
+
+async def test_a_rotated_camera_that_falls_back_asleep_tells_its_view_at_the_wake(
+    hass: HomeAssistant, rig_patches: Any
+) -> None:
+    rig = await _attached(rig_patches, hass, route="local")
+    _rotate(rig, Orientation.MIRROR)
+    await hass.async_block_till_done()
+    viewer = await _open(rig)
+    _set_on(rig, True)
+    _set_on(rig, False)
+    _move(rig, "cloud")
+    await hass.async_block_till_done()
+    assert viewer.errors == []
+    _set_on(rig, True)
+    await hass.async_block_till_done()
+    assert viewer.errors == MOVED
 
 
 async def test_another_registry_change_moves_nobody(hass: HomeAssistant, rig_patches: Any) -> None:

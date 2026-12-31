@@ -28,6 +28,7 @@ from homeassistant.components.camera.webrtc import (
     WebRTCMessage,
     WebRTCSendMessage,
 )
+from homeassistant.components.stream import Orientation
 from homeassistant.const import __version__ as HA_VERSION  # noqa: N812
 from homeassistant.core import HomeAssistant, callback
 from yarl import URL
@@ -316,6 +317,25 @@ async def async_go2rtc_preloads(hass: HomeAssistant, camera: Camera) -> bool:
     except Exception as err:  # noqa: BLE001
         _LOGGER.debug("Could not read the camera's preload setting: %s", type(err).__name__)
         return True
+
+
+async def async_go2rtc_rotates(hass: HomeAssistant, camera: Camera) -> bool:
+    """Return whether go2rtc's provider will have ``camera``'s picture rotated by ffmpeg.
+
+    It is the setting the provider reads right after the source, with nothing
+    awaited in between. Home Assistant keeps it by entity ID, apart from the
+    entity, so it can be ahead of a camera that is being removed, whose
+    registry hook no longer runs (a reload with a call still waiting). False
+    if it can't be read, as then the provider can't read it either.
+    """
+    try:
+        from homeassistant.components.camera.prefs import get_dynamic_camera_stream_settings
+
+        settings = await get_dynamic_camera_stream_settings(hass, camera.entity_id)
+        return bool(settings.orientation != Orientation.NO_TRANSFORM)
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.debug("Could not read the camera's orientation: %s", type(err).__name__)
+        return False
 
 
 async def async_go2rtc_watched(hass: HomeAssistant, camera: Camera) -> bool | None:

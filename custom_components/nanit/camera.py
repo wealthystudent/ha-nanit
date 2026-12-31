@@ -45,6 +45,7 @@ from .go2rtc import (
     ViewerSession,
     async_go2rtc_plays_cloud,
     async_go2rtc_preloads,
+    async_go2rtc_rotates,
     async_go2rtc_watched,
 )
 from .hub import StreamStillInfo
@@ -663,7 +664,9 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._detach(provider)
             self._invalidate_capabilities()
             # They get HLS now. One still waiting for its source gets an error.
-            self._tell_viewers(lambda session: session.route is not None)
+            # A camera asleep refuses new offers, so then they're told at the wake.
+            if self.is_on:
+                self._tell_viewers(lambda session: session.route is not None)
             # Also reached from a refresh core started, with no route task about.
             self._ensure_route_task()
 
@@ -1230,7 +1233,14 @@ class NanitCameraEntity(NanitEntity, Camera):
         if source is None:
             return None
         local = self._local is not None and source == self._local.flv_url()
-        if not local and self._must_not_get_cloud():
+        # Also asks what Home Assistant itself is about to read.
+        if not local and (
+            self._must_not_get_cloud()
+            or (
+                asyncio.current_task() in self._tracked_tasks
+                and await async_go2rtc_rotates(self.hass, self)
+            )
+        ):
             _LOGGER.debug("No cloud stream for go2rtc from camera %s any more", self._camera.uid)
             return None
         tracked = self._tracked_provider

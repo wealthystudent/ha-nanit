@@ -541,3 +541,15 @@ async def test_a_rotated_camera_uses_go2rtc_on_the_local_stream_only(world: _Wor
     assert go2rtc.preloads[STREAM].source == CLOUD_URL
     assert (await world.view("two")).sources == [CLOUD_URL]
     assert viewer.errors == MOVED
+
+
+async def test_core_rotating_by_a_setting_the_registry_lacks_gets_no_cloud(world: _World) -> None:
+    """Core reads its own setting, which a camera being removed no longer hears of."""
+    rig, go2rtc = world.rig, world.go2rtc
+    _move(rig, "cloud")
+    await world.settle()
+    _set_preload(rig, False, Orientation.ROTATE_180)
+    assert (await world.view("one")).errors == ["go2rtc_webrtc_offer_failed"]
+    assert go2rtc.streams == {}
+    # HLS still gets it.
+    assert await rig.entity.stream_source() == CLOUD_URL

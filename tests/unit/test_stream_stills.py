@@ -1098,7 +1098,10 @@ async def test_cloud_snapshot_success_ends_the_failure_streak(hass: HomeAssistan
     assert entity._stream_still_failures == 0
 
 
-async def test_turn_on_cancels_a_running_grab(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize("asleep", [True, False])
+async def test_turn_on_cancels_a_running_grab_only_when_asleep(
+    hass: HomeAssistant, asleep: bool
+) -> None:
     entity, camera, _ = _entity(hass)
     camera.async_set_settings = AsyncMock()
     release = asyncio.Event()
@@ -1116,13 +1119,22 @@ async def test_turn_on_cancels_a_running_grab(hass: HomeAssistant) -> None:
         task = entity._stream_still_task
         assert task is not None
 
+        if asleep:
+            entity.coordinator.data = _camera_state(sleep_mode=True)
+            entity._cached_stream_source = URL
         await entity.async_turn_on()
+        if asleep:
+            # Waking drops the stream from before the sleep.
+            assert entity._cached_stream_source is None
         release.set()
         await _settle(hass, entity)
 
-    assert task.cancelled()
-    camera.async_start_streaming.assert_not_awaited()
-    grab.assert_not_awaited()
+    assert task.cancelled() is asleep
+    if asleep:
+        camera.async_start_streaming.assert_not_awaited()
+        grab.assert_not_awaited()
+    else:
+        grab.assert_awaited_once()
 
 
 async def test_asleep_when_the_task_runs_is_not_a_failure(hass: HomeAssistant) -> None:

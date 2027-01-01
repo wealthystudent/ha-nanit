@@ -33,6 +33,9 @@ MAX_GOP_MILLIS = 10_000
 # A subscriber this far behind is dropped rather than buffered.
 MAX_SUBSCRIBER_BYTES = 8 * 1024 * 1024
 
+# An AAC sequence header with no AudioSpecificConfig.
+_NO_AAC_CONFIG = b"\xaf\x00"
+
 StartCallback = Callable[[], Awaitable[bool]]
 
 
@@ -43,10 +46,13 @@ class Subscription:
     ``get()`` means the subscription was closed.
     """
 
-    def __init__(self, channel: StreamChannel, *, audio_only: bool) -> None:
+    def __init__(
+        self, channel: StreamChannel, *, audio_only: bool, max_bytes: int | None = None
+    ) -> None:
         """Initialize the subscription."""
         self._channel = channel
         self.audio_only = audio_only
+        self._max_bytes = MAX_SUBSCRIBER_BYTES if max_bytes is None else max_bytes
         self._queue: deque[Tag] = deque()
         self._bytes = 0
         self._wakeup = asyncio.Event()
@@ -66,15 +72,16 @@ class Subscription:
         self._queue.append(tag)
         self._bytes += len(tag.body)
         self._wakeup.set()
-        return self._bytes <= MAX_SUBSCRIBER_BYTES
+        return self._bytes <= self._max_bytes
 
-    def _offer_header(self, tag: Tag) -> None:
+    def _offer_header(self, tag: Tag) -> bool:
         """Queue a codec configuration change, ahead of any keyframe gate."""
         if self.closed or (self.audio_only and tag.kind != TAG_AUDIO):
-            return
+            return True
         self._queue.append(tag)
         self._bytes += len(tag.body)
         self._wakeup.set()
+        return self._bytes <= self._max_bytes
 
     def _close(self) -> None:
         self.closed = True
@@ -170,8 +177,15 @@ class StreamChannel:
             self._grace_handle.cancel()
             self._grace_handle = None
         # A new publisher restarts timestamps and may change codec headers,
-        # so anyone reading the old one has to start over.
-        self.close_subscribers()
+        # so video readers have to start over. Audio readers stay: they get
+        # the new AAC header ahead of its frames, and ADTS has no timestamps.
+        self.close_subscribers(audio=False)
+        # An empty AAC header marks where the old push ends, so its config is
+        # not applied to the new push's frames before that push sends its own.
+        for sub in list(self._subscribers):
+            if not sub._offer_header(Tag(TAG_AUDIO, 0, _NO_AAC_CONFIG)):
+                _LOGGER.debug("Dropping slow subscriber on %s", self.camera_uid)
+                self.unsubscribe(sub)
         self._publisher_id = publisher_id
         self._abort_publisher = abort
         self.publisher_peer = peer
@@ -226,7 +240,9 @@ class StreamChannel:
                 # A late or changed configuration has to reach readers that
                 # already got their head, or their decoder never sees it.
                 for sub in list(self._subscribers):
-                    sub._offer_header(tag)
+                    if not sub._offer_header(tag):
+                        _LOGGER.debug("Dropping slow subscriber on %s", self.camera_uid)
+                        self.unsubscribe(sub)
             return
         if tag.kind not in (TAG_AUDIO, TAG_VIDEO):
             return
@@ -259,11 +275,23 @@ class StreamChannel:
         """Return how many subscribers are attached."""
         return len(self._subscribers)
 
-    def subscribe(self, *, audio_only: bool = False) -> Subscription:
-        """Attach a subscriber, primed with the cached GOP when there is one."""
-        sub = Subscription(self, audio_only=audio_only)
-        for tag in self._gop:
-            sub._offer(tag)
+    def subscribe(
+        self, *, audio_only: bool = False, replay_gop: bool = True, max_bytes: int | None = None
+    ) -> Subscription:
+        """Attach a subscriber, primed with the cached GOP when ``replay_gop`` is True.
+
+        ``max_bytes`` caps how far behind it may fall before it is dropped,
+        ``MAX_SUBSCRIBER_BYTES`` by default.
+        """
+        sub = Subscription(self, audio_only=audio_only, max_bytes=max_bytes)
+        if replay_gop:
+            for tag in self._gop:
+                if not sub._offer(tag):
+                    # Behind before it starts: never attached, so it reads None.
+                    sub._queue.clear()
+                    sub._bytes = 0
+                    sub._close()
+                    return sub
         self._subscribers.add(sub)
         self._notify_consumers()
         return sub
@@ -275,10 +303,11 @@ class StreamChannel:
             self._subscribers.discard(sub)
             self._notify_consumers()
 
-    def close_subscribers(self) -> None:
-        """Close every subscriber, so consumers reconnect and start fresh."""
+    def close_subscribers(self, *, audio: bool = True, video: bool = True) -> None:
+        """Close audio only and/or video subscribers, so they reconnect and start fresh."""
         for sub in list(self._subscribers):
-            self.unsubscribe(sub)
+            if audio if sub.audio_only else video:
+                self.unsubscribe(sub)
 
     def _notify_consumers(self) -> None:
         if self.on_consumers_changed is not None:

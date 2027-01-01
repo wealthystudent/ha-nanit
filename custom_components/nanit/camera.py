@@ -31,6 +31,7 @@ from aionanit.exceptions import NanitRequestTimeout, NanitTransportError
 from aionanit.models import ConnectionState
 
 from . import NanitConfigEntry
+from .audio import async_register_audio_view
 from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_native_webrtc, is_read_only, is_stream_stills
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity
@@ -47,6 +48,8 @@ from .webrtc import NanitWebRTCProvider
 
 if TYPE_CHECKING:
     from homeassistant.components.stream import Stream
+
+    from aionanit.local_stream import StreamChannel
 
 PARALLEL_UPDATES = 0
 
@@ -152,6 +155,7 @@ async def async_setup_entry(
             {},
             "async_reset_stream",
         )
+    async_register_audio_view(hass)
     read_only = is_read_only(entry)
     local_stream = entry.runtime_data.local_stream
     if local_stream is not None:
@@ -737,8 +741,18 @@ class NanitCameraEntity(NanitEntity, Camera):
             self.stream = None
         self._cached_stream_source = None
         self._stream_source_started_at = 0.0
-        self._cancel_stream_timers()
-        self._close_local_subscribers()
+        # Audio listeners stay: a stalled picture says nothing about the sound,
+        # and a speaker would not start again by itself.
+        self._close_local_subscribers(audio=False)
+        if self._local is not None and (count := self._local.channel.consumer_count):
+            # Their keepalive keeps its deadline, or resets that keep coming
+            # could put it off until the camera's push lapses.
+            if self._cancel_stream_expiry_timer is not None:
+                self._cancel_stream_expiry_timer()
+                self._cancel_stream_expiry_timer = None
+            self._handle_local_consumers(count)
+        else:
+            self._cancel_stream_timers()
         if old_stream is not None:
             await self._stop_discarded_stream(old_stream)
 
@@ -927,6 +941,19 @@ class NanitCameraEntity(NanitEntity, Camera):
     def _sleep_requested(self) -> bool:
         """Return whether a turn_off is waiting for the camera to sleep."""
         return self._turn_offs > 0
+
+    def local_audio_channel(self) -> StreamChannel | None:
+        """Return the receiver channel for the audio view, on the local route only."""
+        if (
+            self._removed
+            or self._shutting_down
+            or self._sleep_requested
+            or self._local is None
+            or not self.is_on
+            or not self._local.active
+        ):
+            return None
+        return self._local.channel
 
     def _local_stream_source(self) -> str | None:
         """Return the receiver's FLV URL while local streaming is active.
@@ -1428,10 +1455,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             local.channel.close_subscribers()
 
     @callback
-    def _close_local_subscribers(self) -> None:
+    def _close_local_subscribers(self, *, audio: bool = True) -> None:
         """Make local consumers reconnect, as a fresh cloud URL would."""
         if self._local is not None:
-            self._local.channel.close_subscribers()
+            self._local.channel.close_subscribers(audio=audio)
 
     async def _async_local_start(self) -> bool:
         """Start the camera's push for the receiver's first subscriber.
@@ -1670,6 +1697,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         A changed route refreshes the WebRTC provider first, and the state is
         written when that is done.
         """
+        if self._local is not None and not self._local.active:
+            self._local.channel.close_subscribers(video=False)
         if getattr(self, "hass", None) is None or not self.entity_id or not self.platform:
             return
         route = self._stream_route()
@@ -2308,8 +2337,10 @@ class NanitCameraEntity(NanitEntity, Camera):
         """Turn the camera on (disable sleep/standby mode)."""
         self._raise_if_read_only()
         async with self._power_lock:
-            self._cancel_stream_still()
-            self._invalidate_stream()
+            if not self.is_on:
+                # Already on, a running grab and open viewers and listeners keep playing.
+                self._cancel_stream_still()
+                self._invalidate_stream()
             await self._camera.async_set_settings(sleep_mode=False)
 
     async def async_turn_off(self) -> None:

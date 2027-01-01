@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import importlib
 import logging
+import logging.handlers
 import sys
 import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import quote
 
 import av
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.script import Script
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -23,10 +27,13 @@ from custom_components.nanit.camera import NanitCameraEntity
 from custom_components.nanit.const import DOMAIN
 from custom_components.nanit.log_redaction import (
     STREAM_LOGGERS,
+    AudioUrlFilter,
     StreamTokenFilter,
     async_attach_to_camera_stream,
     async_install_stream_token_filter,
+    async_mask_audio_urls,
     async_remove_stream_token_filter,
+    redact_audio_url,
     redact_stream_token,
 )
 
@@ -50,7 +57,7 @@ CAMERA = "camera.nursery"
 CAMERA_STREAM_LOGGER = f"homeassistant.components.stream.stream.{CAMERA}"
 
 
-def _filters_on(name: str) -> list[StreamTokenFilter]:
+def _filters_on(name: str) -> list[logging.Filter]:
     return [f for f in logging.getLogger(name).filters if isinstance(f, StreamTokenFilter)]
 
 
@@ -59,9 +66,16 @@ def _clean_loggers():
     """Loggers outlive each test's hass, so start and end every test without the filter."""
 
     def strip() -> None:
-        for name in (*EXPECTED_LOGGERS, CAMERA_STREAM_LOGGER):
+        for name in (
+            *EXPECTED_LOGGERS,
+            CAMERA_STREAM_LOGGER,
+        ):
             for f in _filters_on(name):
                 logging.getLogger(name).removeFilter(f)
+        for handler in logging.getLogger().handlers:
+            for f in list(handler.filters):
+                if isinstance(f, AudioUrlFilter):
+                    handler.removeFilter(f)
 
     strip()
     yield
@@ -158,6 +172,173 @@ def test_redact_masks_only_the_token(message: str) -> None:
 )
 def test_redact_handles_other_url_spellings(url: str, masked: str) -> None:
     assert redact_stream_token(f"Error opening input: {url}") == f"Error opening input: {masked}"
+
+
+def _quoted(text: str, *, times: int) -> str:
+    for _ in range(times):
+        text = quote(text, safe="")
+    return text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"http://ha.local/page?next=/api/nanit/audio/camera.nursery?token={TOKEN}",
+        f"http://ha.local/page?next=%2Fapi%2Fnanit%2Faudio%2Fcamera.nursery%3Ftoken%3D{TOKEN}",
+        f"http://ha.local/page?next=%2Fapi%2Fnanit%2F%2561udio%2Fcamera.nursery%3Ftoken%3D{TOKEN}",
+        "http://ha.local/page?next="
+        + _quoted(f"/api/nanit/audio/camera.nursery?token={TOKEN}", times=3),
+    ],
+)
+def test_redact_masks_an_audio_url_inside_another_query(url: str) -> None:
+    redacted = redact_audio_url(f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"')
+    assert TOKEN not in redacted
+    assert '"http://ha.local/page?***" "speaker"' in redacted
+
+
+def test_redact_leaves_deeply_encoded_unrelated_queries_alone() -> None:
+    url = "http://ha.local/page?next=" + _quoted(f"/other/path?token={TOKEN}", times=5)
+    line = f'"GET /x HTTP/1.1" 200 5 "{url}" "speaker"'
+    assert redact_audio_url(line) == line
+
+
+@pytest.mark.parametrize(
+    ("encoded", "expected_prefix"),
+    [
+        (
+            _quoted(f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}", times=1),
+            _quoted(f"http://ha.local:8123/api/nanit/audio/{CAMERA}?", times=1),
+        ),
+        (
+            _quoted(f"/api/nanit/audio/{CAMERA}?token={TOKEN}", times=2),
+            _quoted(f"/api/nanit/audio/{CAMERA}?", times=2),
+        ),
+    ],
+)
+def test_redact_masks_standalone_percent_encoded_audio_urls(
+    encoded: str, expected_prefix: str
+) -> None:
+    redacted = redact_audio_url(f"Failed to load {encoded}")
+    assert TOKEN not in redacted
+    assert redacted == f"Failed to load {expected_prefix}***"
+
+
+def test_redact_leaves_standalone_percent_encoded_unrelated_urls_alone() -> None:
+    encoded = _quoted(f"http://example.com/other/path?token={TOKEN}", times=1)
+    line = f"Failed to load {encoded}"
+    assert redact_audio_url(line) == line
+
+
+async def test_audio_log_redaction_covers_cast_failure_in_automation_action(
+    hass: HomeAssistant, caplog: pytest.LogCaptureFixture
+) -> None:
+    async_mask_audio_urls()
+    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
+
+    async def fail_cast(call: ServiceCall) -> None:
+        raise HomeAssistantError(
+            f"Failed to cast media {signed} from internal_url (http://ha.local:8123)."
+        )
+
+    hass.services.async_register("media_player", "play_media", fail_cast)
+
+    for domain, logger_name in (
+        ("automation", "homeassistant.components.automation.nursery_audio"),
+        ("script", "homeassistant.components.script.nursery_audio"),
+    ):
+        caplog.clear()
+        caplog.set_level(logging.ERROR, logger=logger_name)
+        script = Script(
+            hass,
+            [
+                {
+                    "action": "media_player.play_media",
+                    "target": {"entity_id": "media_player.bedroom_speaker"},
+                    "data": {
+                        "media_content_id": f"/api/nanit/audio/{CAMERA}",
+                        "media_content_type": "audio/aac",
+                    },
+                }
+            ],
+            "Nursery audio",
+            domain,
+            logger=logging.getLogger(logger_name),
+        )
+        with pytest.raises(HomeAssistantError):
+            await script.async_run(context=None)
+
+        assert TOKEN not in caplog.text
+        assert f"http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+
+
+def test_audio_log_redaction_covers_cast_and_sonos_players(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async_mask_audio_urls()
+    signed = f"http://ha.local:8123/api/nanit/audio/{CAMERA}?authSig={TOKEN}"
+    for name in (
+        "homeassistant.core",
+        "homeassistant.components.websocket_api.http.connection",
+        "homeassistant.components.cast.media_player",
+        "pychromecast.socket_client",
+        "pychromecast.controllers",
+        "homeassistant.components.sonos.media_player",
+        "soco.services",
+        "soco.events_asyncio",
+    ):
+        caplog.set_level(logging.DEBUG, logger=name)
+
+    logging.getLogger("homeassistant.core").debug(
+        "Bus:Handling <Event state_changed[L]: entity_id=media_player.bedroom_speaker, "
+        "new_state=<state media_player.bedroom_speaker=playing; media_content_id=%s, "
+        "media_content_type=audio/aac>>",
+        signed,
+    )
+    logging.getLogger("homeassistant.components.websocket_api.http.connection").debug(
+        'Sending {"id":1,"type":"event","event":{"a":{"media_player.bedroom_speaker":'
+        '{"+":{"a":{"media_content_id":"%s"}}}}}}',
+        signed,
+    )
+
+    logging.getLogger("homeassistant.components.cast.media_player").debug(
+        "[%s %s] Playing %s with default_media_receiver",
+        "media_player.bedroom_speaker",
+        "Bedroom",
+        {"media_id": signed, "media_type": "audio/aac"},
+    )
+    logging.getLogger("pychromecast.socket_client").debug(
+        'Sending: Message {"type":"LOAD","media":{"contentId":"%s","contentType":"audio/aac"}}',
+        signed,
+    )
+    logging.getLogger("pychromecast.controllers").debug(
+        "Media:Updated status <MediaStatus {'content_id': '%s', 'content_type': 'audio/aac'}>",
+        signed,
+    )
+    logging.getLogger("homeassistant.components.sonos.media_player").debug(
+        "_play_media media_type %s media_id %s", "music", signed
+    )
+    logging.getLogger("soco.services").debug(
+        "Sending %s %s",
+        "SetAVTransportURI",
+        [("InstanceID", 0), ("CurrentURI", signed), ("CurrentURIMetaData", "")],
+    )
+    logging.getLogger("soco.services").debug(
+        "Sending <CurrentURI>%s</CurrentURI>",
+        signed,
+    )
+    logging.getLogger("soco.events_asyncio").debug(
+        "Event content: <LastChange>&lt;CurrentTrackURI val=&quot;%s&quot;/&gt;</LastChange>",
+        signed,
+    )
+
+    assert TOKEN not in caplog.text
+    assert f"media_content_id=http://ha.local:8123/api/nanit/audio/{CAMERA}?***," in caplog.text
+    assert f'"media_content_id":"http://ha.local:8123/api/nanit/audio/{CAMERA}?***' in caplog.text
+    assert f"'http://ha.local:8123/api/nanit/audio/{CAMERA}?***'," in caplog.text
+    assert f"media_id http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+    assert f"'http://ha.local:8123/api/nanit/audio/{CAMERA}?***')," in caplog.text
+    assert f"<CurrentURI>http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
+    assert f"val=&quot;http://ha.local:8123/api/nanit/audio/{CAMERA}?***" in caplog.text
 
 
 def test_redact_leaves_other_text_alone() -> None:

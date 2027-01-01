@@ -861,7 +861,14 @@ class TestReconnectSafety:
         new_ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
         new_ws.closed = False
         new_ws.close = AsyncMock()
-        new_ws.__aiter__ = MagicMock(return_value=iter([]))
+        hold_new = asyncio.Event()
+
+        async def _hold_open(_self: object = None):
+            await hold_new.wait()
+            if False:
+                yield None
+
+        new_ws.__aiter__ = _hold_open
         session.ws_connect = AsyncMock(return_value=new_ws)
 
         close_task = asyncio.create_task(t.async_close())
@@ -877,6 +884,55 @@ class TestReconnectSafety:
             TransportKind.CLOUD,
             None,
         )
+        hold_new.set()
+        await t.async_close()
+
+    async def test_stale_close_waiting_on_old_task_does_not_close_newer_socket(self) -> None:
+        """An older async_close() awaiting task cancellation must not close a newer connect's socket."""
+        t, session, _, _ = _make_transport()
+        in_task_cleanup = asyncio.Event()
+        release_task_cleanup = asyncio.Event()
+
+        old_ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+        old_ws.closed = False
+        old_ws.close = AsyncMock()
+        t._ws = old_ws
+
+        async def _slow_cancelled_task() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                in_task_cleanup.set()
+                await release_task_cleanup.wait()
+                raise
+
+        t._recv_task = asyncio.create_task(_slow_cancelled_task())
+        await asyncio.sleep(0)
+
+        new_ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+        new_ws.closed = False
+        new_ws.close = AsyncMock()
+        hold_new = asyncio.Event()
+
+        async def _hold_open(_self: object = None):
+            await hold_new.wait()
+            if False:
+                yield None
+
+        new_ws.__aiter__ = _hold_open
+        session.ws_connect = AsyncMock(return_value=new_ws)
+
+        close_task = asyncio.create_task(t.async_close())
+        await in_task_cleanup.wait()
+        await t.async_connect_cloud("cam1", "tok1")
+        release_task_cleanup.set()
+        await close_task
+
+        assert t.connected is True
+        assert t._ws is new_ws
+        old_ws.close.assert_awaited_once()
+        new_ws.close.assert_not_awaited()
+        hold_new.set()
         await t.async_close()
 
     async def test_failed_handshake_after_close_does_not_overwrite_close_state(self) -> None:

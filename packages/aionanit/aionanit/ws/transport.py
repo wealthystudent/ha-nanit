@@ -250,6 +250,8 @@ class WsTransport:
     async def _async_close_ws(self) -> None:
         """Close WebSocket and cancel background tasks."""
         current_task = asyncio.current_task()
+        ws = self._ws
+        self._ws = None
         tasks_to_cancel: list[asyncio.Task[None]] = []
         if self._recv_task is not current_task:
             if self._recv_task is not None and not self._recv_task.done():
@@ -271,8 +273,6 @@ class WsTransport:
             except asyncio.CancelledError:
                 pass
 
-        ws = self._ws
-        self._ws = None
         if ws is not None and not ws.closed:
             await ws.close()
 

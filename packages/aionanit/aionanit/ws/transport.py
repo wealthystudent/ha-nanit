@@ -25,7 +25,14 @@ _INITIAL_BACKOFF: float = 1.85
 _BACKOFF_FACTOR: float = 1.618  # golden ratio
 _MAX_BACKOFF: float = 60.0
 _JITTER_MAX: float = 1.0
+_STABLE_CONNECTION_SECONDS: float = 30.0
 _MAX_MSG_SIZE: int = 1_048_576  # 1 MiB
+
+
+def _format_error(err: BaseException) -> str:
+    """Return a non-empty error description (e.g. for bare TimeoutError)."""
+    text = str(err)
+    return text if text else type(err).__name__
 
 
 class WsTransport:
@@ -61,7 +68,11 @@ class WsTransport:
         self._ssl_context: ssl.SSLContext | None = None
         self._closed: bool = False
         self._connect_lock: asyncio.Lock = asyncio.Lock()
+        self._generation: int = 0
+        self._close_count: int = 0
         self._last_received_at: float = 0.0
+        self._connected_at: float | None = None
+        self._quick_drop_backoff: float = _INITIAL_BACKOFF
 
     # ------------------------------------------------------------------
     # Properties
@@ -140,7 +151,12 @@ class WsTransport:
     async def async_close(self) -> None:
         """Close connection and cancel background tasks. Idempotent."""
         self._closed = True
+        self._close_count += 1
+        self._generation += 1
+        gen = self._generation
         await self._async_close_ws()
+        if self._generation != gen:
+            return
         self._transport_kind = TransportKind.NONE
         self._on_connection_change(ConnectionState.DISCONNECTED, TransportKind.NONE, None)
 
@@ -167,7 +183,7 @@ class WsTransport:
 
     def _ensure_reconnect_task(self) -> None:
         """Schedule exactly one reconnect loop for concurrent failure signals."""
-        if self._closed:
+        if self._closed or self._connect_lock.locked():
             return
         if self._reconnect_task is not None and not self._reconnect_task.done():
             return
@@ -184,31 +200,49 @@ class WsTransport:
         kind: TransportKind,
         ssl_context: ssl.SSLContext | None,
     ) -> None:
+        close_count = self._close_count
         async with self._connect_lock:
+            if self._close_count != close_count:
+                raise NanitConnectionError("Transport closed during connect")
+            self._generation += 1
+            gen = self._generation
+            self._closed = False
             await self._async_close_ws()
+            if self._closed or self._generation != gen:
+                raise NanitConnectionError("Transport closed during connect")
             self._url = url
             self._headers = headers
             self._ssl_context = ssl_context
             self._transport_kind = kind
-            self._closed = False
 
-            ssl_param: ssl.SSLContext | bool | None = ssl_context
+            ssl_param: ssl.SSLContext | bool = ssl_context if ssl_context is not None else True
             self._on_connection_change(ConnectionState.CONNECTING, kind, None)
             try:
-                self._ws = await self._session.ws_connect(
-                    url,
-                    headers=headers,
-                    heartbeat=_HEARTBEAT_INTERVAL,
-                    timeout=aiohttp.ClientWSTimeout(ws_close=_HANDSHAKE_TIMEOUT),
-                    ssl=ssl_param,  # type: ignore[arg-type]
-                    max_msg_size=_MAX_MSG_SIZE,
-                )
+                async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+                    ws = await self._session.ws_connect(
+                        url,
+                        headers=headers,
+                        heartbeat=_HEARTBEAT_INTERVAL,
+                        timeout=aiohttp.ClientWSTimeout(ws_close=_HANDSHAKE_TIMEOUT),
+                        ssl=ssl_param,
+                        max_msg_size=_MAX_MSG_SIZE,
+                    )
             except Exception as err:
-                self._on_connection_change(ConnectionState.DISCONNECTED, kind, str(err))
-                raise NanitConnectionError(str(err)) from err
+                msg = _format_error(err)
+                if not self._closed and self._generation == gen:
+                    self._on_connection_change(ConnectionState.DISCONNECTED, kind, msg)
+                raise NanitConnectionError(msg) from err
+
+            if self._closed or self._generation != gen:
+                await ws.close()
+                raise NanitConnectionError("Transport closed during connect")
 
             loop = asyncio.get_running_loop()
-            self._last_received_at = loop.time()
+            now = loop.time()
+            self._ws = ws
+            self._last_received_at = now
+            self._connected_at = now
+            self._quick_drop_backoff = _INITIAL_BACKOFF
             self._recv_task = loop.create_task(self._recv_loop())
             self._keepalive_task = loop.create_task(self._keepalive_loop())
             self._on_connection_change(ConnectionState.CONNECTED, kind, None)
@@ -216,24 +250,31 @@ class WsTransport:
     async def _async_close_ws(self) -> None:
         """Close WebSocket and cancel background tasks."""
         current_task = asyncio.current_task()
-        for task in (self._recv_task, self._keepalive_task, self._reconnect_task):
-            if task is None or task.done() or task is current_task:
-                continue
+        ws = self._ws
+        self._ws = None
+        tasks_to_cancel: list[asyncio.Task[None]] = []
+        if self._recv_task is not current_task:
+            if self._recv_task is not None and not self._recv_task.done():
+                tasks_to_cancel.append(self._recv_task)
+            self._recv_task = None
+        if self._keepalive_task is not current_task:
+            if self._keepalive_task is not None and not self._keepalive_task.done():
+                tasks_to_cancel.append(self._keepalive_task)
+            self._keepalive_task = None
+        if self._reconnect_task is not current_task:
+            if self._reconnect_task is not None and not self._reconnect_task.done():
+                tasks_to_cancel.append(self._reconnect_task)
+            self._reconnect_task = None
+        for task in tasks_to_cancel:
             task.cancel()
+        for task in tasks_to_cancel:
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-        if self._recv_task is not current_task:
-            self._recv_task = None
-        if self._keepalive_task is not current_task:
-            self._keepalive_task = None
-        if self._reconnect_task is not current_task:
-            self._reconnect_task = None
 
-        if self._ws is not None and not self._ws.closed:
-            await self._ws.close()
-        self._ws = None
+        if ws is not None and not ws.closed:
+            await ws.close()
 
     # ------------------------------------------------------------------
     # Internal — background loops
@@ -265,7 +306,7 @@ class WsTransport:
         except asyncio.CancelledError:
             return
         except Exception as err:
-            _LOGGER.error("Recv loop error: %s", err)
+            _LOGGER.error("Recv loop error: %s", _format_error(err))
 
         # If we weren't explicitly closed, attempt to reconnect.
         if not self._closed:
@@ -294,16 +335,34 @@ class WsTransport:
         if self._closed:
             return
 
+        loop = asyncio.get_running_loop()
+        gen = self._generation
         backoff = _INITIAL_BACKOFF
+        short_lived = (
+            self._connected_at is not None
+            and (loop.time() - self._connected_at) < _STABLE_CONNECTION_SECONDS
+        )
+        if not short_lived:
+            self._quick_drop_backoff = _INITIAL_BACKOFF
 
         while not self._closed:
-            # Bail out if this loop was superseded (an inline connect replaced
-            # or disowned it). Closing the WebSocket here would tear down a
-            # session another caller just established.
-            if self._reconnect_task is not asyncio.current_task():
-                return
             await self._async_close_ws()
+            if (
+                self._closed
+                or self._reconnect_task is not asyncio.current_task()
+                or self._generation != gen
+            ):
+                return
             self._on_connection_change(ConnectionState.RECONNECTING, self._transport_kind, None)
+
+            if short_lived:
+                short_lived = False
+                wait_time = self._quick_drop_backoff + random.random() * _JITTER_MAX
+                self._quick_drop_backoff = min(
+                    self._quick_drop_backoff * _BACKOFF_FACTOR, _MAX_BACKOFF
+                )
+                _LOGGER.info("Connection dropped quickly, reconnecting in %.1fs", wait_time)
+                await asyncio.sleep(wait_time)
 
             try:
                 # Fetch fresh headers if callback is available.
@@ -311,26 +370,32 @@ class WsTransport:
                     try:
                         self._headers = await self._get_headers()
                     except Exception as hdr_err:
-                        _LOGGER.warning("Failed to refresh headers: %s", hdr_err)
+                        _LOGGER.warning("Failed to refresh headers: %s", _format_error(hdr_err))
                 assert self._url is not None
-                self._ws = await self._session.ws_connect(
-                    self._url,
-                    headers=self._headers,
-                    heartbeat=_HEARTBEAT_INTERVAL,
-                    timeout=aiohttp.ClientWSTimeout(ws_close=_HANDSHAKE_TIMEOUT),
-                    ssl=self._ssl_context,  # type: ignore[arg-type]
-                    max_msg_size=_MAX_MSG_SIZE,
+                ssl_param: ssl.SSLContext | bool = (
+                    self._ssl_context if self._ssl_context is not None else True
                 )
-                loop = asyncio.get_running_loop()
-                self._last_received_at = loop.time()
+                async with asyncio.timeout(_HANDSHAKE_TIMEOUT):
+                    ws = await self._session.ws_connect(
+                        self._url,
+                        headers=self._headers,
+                        heartbeat=_HEARTBEAT_INTERVAL,
+                        timeout=aiohttp.ClientWSTimeout(ws_close=_HANDSHAKE_TIMEOUT),
+                        ssl=ssl_param,
+                        max_msg_size=_MAX_MSG_SIZE,
+                    )
+                now = loop.time()
+                self._ws = ws
+                self._last_received_at = now
+                self._connected_at = now
                 self._recv_task = loop.create_task(self._recv_loop())
                 self._keepalive_task = loop.create_task(self._keepalive_loop())
                 self._on_connection_change(ConnectionState.CONNECTED, self._transport_kind, None)
                 _LOGGER.info("Reconnected successfully")
                 return
             except Exception as err:
-                _LOGGER.warning("Reconnect failed: %s", err)
-                backoff = min(backoff * _BACKOFF_FACTOR, _MAX_BACKOFF)
+                _LOGGER.warning("Reconnect failed: %s", _format_error(err))
                 wait_time = backoff + random.random() * _JITTER_MAX
+                backoff = min(backoff * _BACKOFF_FACTOR, _MAX_BACKOFF)
                 _LOGGER.info("Reconnecting in %.1fs", wait_time)
                 await asyncio.sleep(wait_time)

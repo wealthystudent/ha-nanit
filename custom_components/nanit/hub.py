@@ -992,9 +992,10 @@ class NanitHub:
             cause = refused.__cause__ if refused is not None else None
             if isinstance(cause, NanitRequestRefused) and not isinstance(cause, NanitRateLimited):
                 # An account Nanit refuses the timeline to (HTTP 403) gets no
-                # sleep sensors.
+                # sleep state or cry sensors.
                 _LOGGER.warning(
-                    "Nanit refused the activity timeline for baby %s; no sleep sensors (%s)",
+                    "Nanit refused the activity timeline for baby %s; no sleep state or cry "
+                    "sensors (%s)",
                     baby_code(baby.uid),
                     err,
                 )

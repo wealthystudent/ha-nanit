@@ -10,7 +10,7 @@ import traceback
 from datetime import UTC, date, datetime, timedelta
 from email.utils import format_datetime
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from aiohttp import (
@@ -1027,6 +1027,35 @@ class TestGetActivityEvents:
 FEED_URL = f"{DEFAULT_BASE_URL}/babies/baby123/feed?start=1700000000&end=1700003600"
 
 
+@pytest.mark.parametrize(
+    ("method", "args", "url", "payload", "version"),
+    [
+        ("async_get_activity_feed", (1700000000, 1700003600), FEED_URL, {"feed": []}, "5"),
+        ("async_get_activity_events", (), ACTIVITY_URL, {"events": []}, "1"),
+        ("async_get_events", (), EVENTS_URL, {"messages": []}, "1"),
+        ("async_get_calendar", (1700000000, 1700086400), CALENDAR_URL, {"calendar": []}, "1"),
+    ],
+)
+async def test_only_the_activity_feed_asks_for_version_5(
+    client: NanitRestClient,
+    session: FakeSession,
+    method: str,
+    args: tuple[int, ...],
+    url: str,
+    payload: dict[str, Any],
+    version: str,
+) -> None:
+    """Version 1 leaves cries out of the feed; everything else stays on it."""
+    with mock_api() as m, patch.object(session, "get", wraps=session.get) as get:
+        m.get(url, payload=payload)
+        await getattr(client, method)("token123", "baby123", *args)
+
+    headers = get.call_args.kwargs["headers"]
+    assert headers["nanit-api-version"] == version
+    assert headers["User-Agent"] == rest_module.NANIT_API_HEADERS["User-Agent"]
+    assert headers["Authorization"] == "token123"
+
+
 class TestGetActivityFeed:
     async def test_parses_a_range_oldest_first(self, client: NanitRestClient) -> None:
         # Live /feed answers come newest first.
@@ -1045,6 +1074,35 @@ class TestGetActivityFeed:
         # The withdrawn row is skipped but still counted.
         assert feed.rows == 3
         assert "SECRET" not in repr(feed)
+
+    async def test_cries_and_coughs_are_events_and_care_logs_are_not(
+        self, client: NanitRestClient
+    ) -> None:
+        """What version 5 adds to the feed, shaped like the live answers."""
+        rows = [
+            _activity_row("s1", "CRY", 1700000300.0, kind="audio_session", title="CRY"),
+            _activity_row("s2", "COUGH", 1700000200.0, kind="audio_session", title="COUGH"),
+            {
+                "uid": "d1",
+                "kind": "diary_log",
+                "type": "bottle_feed",
+                "time": 1700000100.0,
+                "comment": "SECRET note",
+                "feed_amount": 987,
+                "user": {"name": "SECRET name", "relation": "SECRET relation"},
+            },
+        ]
+        with mock_api() as m:
+            m.get(FEED_URL, payload={"feed": rows})
+            feed = await client.async_get_activity_feed(
+                "token123", "baby123", 1700000000, 1700003600
+            )
+
+        assert [(event.uid, event.key) for event in feed.events] == [("s2", "COUGH"), ("s1", "CRY")]
+        # The care log is only counted: nothing of it is kept.
+        assert feed.rows == 3
+        assert "SECRET" not in repr(feed)
+        assert "987" not in repr(feed)
 
     async def test_counts_every_row_nanit_sent(self, client: NanitRestClient) -> None:
         rows: list[Any] = [

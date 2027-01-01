@@ -543,6 +543,19 @@
 # name: TestEntityRegistration.test_sensor[full]
   list([
     dict({
+      'class': 'NanitCriesTodaySensor',
+      'device_class': None,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': None,
+      'translation_key': 'cries_today',
+      'unique_id': 'cam_1_cries_today',
+    }),
+    dict({
       'class': 'NanitSensor',
       'device_class': <SensorDeviceClass.HUMIDITY: 'humidity'>,
       'device_identifiers': list([
@@ -554,6 +567,19 @@
       'entity_category': None,
       'translation_key': None,
       'unique_id': 'cam_1_humidity',
+    }),
+    dict({
+      'class': 'NanitLastCrySensor',
+      'device_class': <SensorDeviceClass.TIMESTAMP: 'timestamp'>,
+      'device_identifiers': list([
+        tuple(
+          'nanit',
+          'cam_1',
+        ),
+      ]),
+      'entity_category': None,
+      'translation_key': 'last_cry',
+      'unique_id': 'cam_1_last_cry',
     }),
     dict({
       'class': 'NanitSensor',

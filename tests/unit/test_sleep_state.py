@@ -1,4 +1,4 @@
-"""Sleep state from the activity timeline: the coordinator, its summary and its sensors."""
+"""Sleep state and cries from the activity timeline: the coordinator, its logs and its sensors."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
@@ -35,6 +36,7 @@ from custom_components.nanit.const import (
     ACTIVITY_PLAN_RECHECK,
     ACTIVITY_PLAN_RECHECK_LAPSED,
     ACTIVITY_POLL_INTERVAL,
+    ACTIVITY_RANGE_REQUESTS,
     ACTIVITY_RESEED_INTERVAL,
     ACTIVITY_SEED_LIMIT,
     DOMAIN,
@@ -42,12 +44,18 @@ from custom_components.nanit.const import (
 from custom_components.nanit.coordinator import NanitActivityCoordinator, NanitNetworkCoordinator
 from custom_components.nanit.diagnostics import async_get_config_entry_diagnostics
 from custom_components.nanit.hub import NanitHub
-from custom_components.nanit.sensor import NanitSleepStateSensor, NanitSleepStateSinceSensor
+from custom_components.nanit.sensor import (
+    NanitCriesTodaySensor,
+    NanitLastCrySensor,
+    NanitSleepStateSensor,
+    NanitSleepStateSinceSensor,
+)
 from custom_components.nanit.sleep_state import (
     SLEEP_STATE_ASLEEP,
     SLEEP_STATE_AWAKE,
     SLEEP_STATE_OUT_OF_BED,
     SleepStatus,
+    order_event,
     sleep_state_of,
     sleep_status,
     update_sleep_log,
@@ -63,6 +71,8 @@ Baby = _models.Baby
 
 def _feed(events: list[Any], rows: int | None = None) -> Any:
     """A /feed answer: these events, from ``rows`` rows (default: one each)."""
+    # Oldest first, as the library gives them.
+    events = sorted(events, key=order_event)
     return ActivityFeed(events=events, rows=len(events) if rows is None else rows)
 
 
@@ -155,10 +165,21 @@ def _planned(
     feed: AsyncMock | None = None,
     days: int | None = None,
 ) -> tuple[NanitActivityCoordinator, _Plan]:
+    """A coordinator, with ``fetch`` for /events and ``feed`` for the polls' last hour.
+
+    The first read's look at the last day, for the cries, finds nothing here.
+    """
     plan = _Plan(days, hass)
+    hour = feed or AsyncMock(return_value=_feed([]))
+
+    async def either(uid: str, start: int, end: int) -> Any:
+        if start < dt_util.utcnow().timestamp() - ACTIVITY_FEED_WINDOW - 60:
+            return _feed([])
+        return await hour(uid, start, end)
+
     hub = MagicMock()
     hub.client.async_get_activity_events = fetch
-    hub.client.async_get_activity_feed = feed or AsyncMock(return_value=_feed([]))
+    hub.client.async_get_activity_feed = either
     hub.sleep_window_days = plan.sleep_window_days
     hub.async_sleep_window_days = plan.async_sleep_window_days
     hub.subscription = plan.subscription
@@ -409,39 +430,38 @@ async def test_an_event_withdrawn_after_its_hour_is_dropped_at_the_reread(
     assert coordinator.data.state == SLEEP_STATE_ASLEEP
 
 
-async def test_a_full_range_reads_the_newest_entries_instead(hass: HomeAssistant) -> None:
+async def test_a_full_range_reads_the_rest_of_the_hour(hass: HomeAssistant) -> None:
     full = [_event(f"m{i}", "MOTION", _ts(50 - i * 0.5)) for i in range(ACTIVITY_FEED_MAX_ROWS)]
-    fetch = AsyncMock(
-        side_effect=[
-            [_event("a", "FELL_ASLEEP", _ts(120))],
-            [_event("a", "FELL_ASLEEP", _ts(120)), _event("w", "WOKE_UP", _ts(55))],
-        ]
-    )
-    coordinator = _coordinator(hass, fetch, AsyncMock(return_value=_feed(full)))
+    fetch = AsyncMock(return_value=[_event("a", "FELL_ASLEEP", _ts(120))])
+    feed = AsyncMock(side_effect=[_feed(full), _feed([_event("w", "WOKE_UP", _ts(55))])])
+    coordinator = _coordinator(hass, fetch, feed)
 
     await coordinator.async_refresh()
     await coordinator.async_refresh()
 
-    assert fetch.await_count == 2
+    assert (fetch.await_count, feed.await_count) == (1, 2)
+    first, rest = (call.args for call in feed.await_args_list)
+    assert rest[1] == first[1]
+    # A second past the oldest event of the first answer.
+    assert rest[2] == int(full[0].timestamp) + 1
     assert coordinator.data.state == SLEEP_STATE_AWAKE
 
 
-async def test_a_range_full_of_rows_some_withdrawn_reads_the_newest_entries(
+async def test_a_range_full_of_rows_some_withdrawn_reads_the_rest_too(
     hass: HomeAssistant,
 ) -> None:
     """Nanit sent its 50 rows, one withdrawn: still a cut range, not a complete one."""
     rows = [_event(f"m{i}", "MOTION", _ts(10 + i * 0.5)) for i in range(ACTIVITY_FEED_MAX_ROWS - 1)]
     # Logged 40 minutes ago, in the part of the hour the full answer left out.
     asleep = _event("a", "FELL_ASLEEP", _ts(40))
-    fetch = AsyncMock(side_effect=[[asleep], [asleep]])
-    coordinator = _coordinator(
-        hass, fetch, AsyncMock(return_value=_feed(rows, rows=ACTIVITY_FEED_MAX_ROWS))
-    )
+    fetch = AsyncMock(return_value=[asleep])
+    feed = AsyncMock(side_effect=[_feed(rows, rows=ACTIVITY_FEED_MAX_ROWS), _feed([asleep])])
+    coordinator = _coordinator(hass, fetch, feed)
 
     await coordinator.async_refresh()
     await coordinator.async_refresh()
 
-    assert fetch.await_count == 2
+    assert (fetch.await_count, feed.await_count) == (1, 2)
     assert coordinator.data.state == SLEEP_STATE_ASLEEP
 
 
@@ -686,6 +706,13 @@ async def test_auth_failure_at_setup_propagates(
             ("active", "INSIGHTS_BASIC"),
         ),
         (SleepStatus(), False, 0, (None, None)),
+        # Cries aren't in it, and aren't a state.
+        (
+            SleepStatus(last_cry=datetime(2026, 6, 10, tzinfo=UTC), cries_today=3),
+            False,
+            2,
+            ("active", "INSIGHTS_BASIC"),
+        ),
         (None, False, None, (None, None)),
     ],
 )
@@ -1243,7 +1270,8 @@ async def test_requests_over_an_hour(
             assert act.last_update_success, repr(act.last_exception)
 
     assert reads.await_count - base - net_reads == own_reads
-    assert events.await_count + feed.await_count - (1 if days else 0) == timeline
+    # The first poll makes two: the newest entries, and the last day's cries.
+    assert events.await_count + feed.await_count - (2 if days else 0) == timeline
     await hub.async_close()
 
 
@@ -1677,3 +1705,468 @@ async def test_an_active_row_without_the_window_keeps_the_plan_read(
     assert reads.await_count == base + 1
     assert activity.sleep_tracking_off
     await hub.async_close()
+
+
+# --- cries ----------------------------------------------------------------------
+
+# A plain Wednesday in the tests' time zone, which has clock changes.
+_NOON = "2026-06-10T12:00:00-07:00"
+
+
+def _at(text: str) -> float:
+    return datetime.fromisoformat(text).timestamp()
+
+
+def _cry(uid: str, when: str) -> Any:
+    return _event(uid, "CRY", _at(when))
+
+
+class _Nanit:
+    """Nanit's timeline: a list of rows, asked for the two ways the coordinator does.
+
+    The newest entries (/events) are the camera's own events, never cries or
+    care logs. A range (/feed) has everything, and at most its newest 50 rows.
+    A care log here is an event with the key DIARY, which the library counts
+    as a row and leaves out.
+    """
+
+    def __init__(self, *rows: Any) -> None:
+        self.rows = list(rows)
+        # What was asked: "newest", or how many hours back a range starts.
+        self.asked: list[Any] = []
+        # Raised by the /feed request with this number (from 0).
+        self.fails: dict[int, Exception] = {}
+        self._ranges = 0
+
+    async def newest(self, uid: str, limit: int) -> list[Any]:
+        self.asked.append("newest")
+        own = [r for r in self.rows if r.key not in ("CRY", "COUGH", "DIARY")]
+        return sorted(own, key=order_event)[-limit:]
+
+    async def range(self, uid: str, start: int, end: int) -> Any:
+        number, self._ranges = self._ranges, self._ranges + 1
+        self.asked.append(round((dt_util.utcnow().timestamp() - start) / 3600))
+        if number in self.fails:
+            raise self.fails[number]
+        # Without the end itself: the stricter reading of what Nanit means by it.
+        inside = [r for r in self.rows if start <= r.timestamp < end]
+        sent = sorted(inside, key=order_event)[-ACTIVITY_FEED_MAX_ROWS:]
+        return _feed([r for r in sent if r.key != "DIARY"], rows=len(sent))
+
+
+async def _reader(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    nanit: _Nanit,
+    now: str = _NOON,
+    days: int | None = None,
+) -> tuple[NanitActivityCoordinator, _Plan]:
+    await hass.config.async_set_time_zone("America/Los_Angeles")
+    freezer.move_to(datetime.fromisoformat(now))
+    coordinator, plan = _planned(hass, AsyncMock(), days=days)
+    client = coordinator._hub.client
+    client.async_get_activity_events = nanit.newest
+    client.async_get_activity_feed = nanit.range
+    return coordinator, plan
+
+
+def _reread(coordinator: NanitActivityCoordinator) -> None:
+    """Make the next poll a first read again, as every 3 hours."""
+    coordinator._last_seed = _ts(ACTIVITY_RESEED_INTERVAL / 60 + 1)
+
+
+async def test_cries_are_counted_beside_an_unchanged_sleep_state(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Only cries count, and Sleep state is as without them, at the start and at a poll."""
+    sleep = [
+        _event("a", "FELL_ASLEEP", _at("2026-06-10T09:00:00-07:00")),
+        _event("m", "MOTION", _at("2026-06-10T09:30:00-07:00")),
+        _event("s", "SOUND", _at("2026-06-10T11:20:00-07:00")),
+    ]
+    others = [
+        _cry("c1", "2026-06-09T22:00:00-07:00"),
+        _cry("c2", "2026-06-10T08:00:00-07:00"),
+        _cry("c3", "2026-06-10T11:10:00-07:00"),
+        _event("k", "COUGH", _at("2026-06-10T11:30:00-07:00")),
+        _event("d", "DIARY", _at("2026-06-10T11:35:00-07:00")),
+        _event("n", "SOMETHING_NEW", _at("2026-06-10T11:40:00-07:00")),
+    ]
+    without, _ = await _reader(hass, freezer, _Nanit(*sleep))
+    nanit = _Nanit(*sleep, *others)
+    coordinator, _ = await _reader(hass, freezer, nanit)
+
+    for asked in (["newest", 25], ["newest", 25, 1]):
+        await without.async_refresh()
+        await coordinator.async_refresh()
+
+        assert nanit.asked == asked
+        assert coordinator.data.event == without.data.event
+        assert coordinator.data.state == SLEEP_STATE_ASLEEP
+        assert coordinator.data.last_cry == datetime.fromisoformat("2026-06-10T11:10:00-07:00")
+        assert coordinator.data.cries_today == 2
+        assert (without.data.last_cry, without.data.cries_today) == (None, 0)
+
+
+async def test_a_new_cry_counts_at_the_next_poll(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    nanit = _Nanit()
+    coordinator, _ = await _reader(hass, freezer, nanit)
+    await coordinator.async_refresh()
+    assert (coordinator.data.last_cry, coordinator.data.cries_today) == (None, 0)
+
+    nanit.rows.append(_cry("c1", "2026-06-10T11:58:00-07:00"))
+    freezer.tick(timedelta(minutes=5))
+    await coordinator.async_refresh()
+
+    assert coordinator.data.last_cry == datetime.fromisoformat("2026-06-10T11:58:00-07:00")
+    assert coordinator.data.cries_today == 1
+    assert nanit.asked == ["newest", 25, 1]
+
+
+async def test_a_cry_recorded_late_is_found_at_the_reread(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Nanit wrote a cry down hours after it: too late for the hourly range."""
+    nanit = _Nanit(_cry("c1", "2026-06-10T11:30:00-07:00"))
+    coordinator, _ = await _reader(hass, freezer, nanit)
+    await coordinator.async_refresh()
+    nanit.rows.append(_cry("late", "2026-06-10T09:00:00-07:00"))
+    await coordinator.async_refresh()
+    assert coordinator.data.cries_today == 1
+
+    _reread(coordinator)
+    await coordinator.async_refresh()
+
+    assert coordinator.data.cries_today == 2
+    # The newest by when it happened, not by when Nanit wrote it down.
+    assert coordinator.data.last_cry == datetime.fromisoformat("2026-06-10T11:30:00-07:00")
+
+
+async def test_a_cry_nanit_removed_stops_counting(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """A recent one at the next poll, an older one at the reread, even if none is left."""
+    old = _cry("c1", "2026-06-10T08:00:00-07:00")
+    recent = _cry("c2", "2026-06-10T11:45:00-07:00")
+    nanit = _Nanit(old, recent)
+    coordinator, _ = await _reader(hass, freezer, nanit)
+    await coordinator.async_refresh()
+    assert coordinator.data.cries_today == 2
+
+    nanit.rows = [old]
+    await coordinator.async_refresh()
+    assert coordinator.data.cries_today == 1
+    assert coordinator.data.last_cry == datetime.fromisoformat("2026-06-10T08:00:00-07:00")
+
+    nanit.rows = []
+    await coordinator.async_refresh()
+    assert coordinator.data.cries_today == 1
+    _reread(coordinator)
+    await coordinator.async_refresh()
+    assert (coordinator.data.last_cry, coordinator.data.cries_today) == (None, 0)
+
+
+@pytest.mark.parametrize(
+    ("now", "inside", "outside"),
+    [
+        # A plain day.
+        (
+            _NOON,
+            ["2026-06-10T00:00:00-07:00", "2026-06-10T11:59:59-07:00"],
+            ["2026-06-09T23:59:59-07:00"],
+        ),
+        # A poll a few seconds before midnight already holds a cry of tomorrow.
+        (
+            "2026-06-10T23:59:58-07:00",
+            ["2026-06-10T00:00:00-07:00", "2026-06-10T23:59:57-07:00"],
+            ["2026-06-11T00:00:01-07:00"],
+        ),
+        # The 23 hour day: midnight is 22 hours before 23:00.
+        (
+            "2026-03-08T23:00:00-07:00",
+            ["2026-03-08T00:00:00-08:00", "2026-03-08T22:00:00-07:00"],
+            ["2026-03-07T23:59:59-08:00"],
+        ),
+        # The end of the 25 hour day: still read back to its midnight.
+        (
+            "2026-11-01T23:59:58-08:00",
+            ["2026-11-01T00:00:00-07:00", "2026-11-01T01:30:00-08:00"],
+            ["2026-10-31T23:59:59-07:00", "2026-11-02T00:00:00-08:00"],
+        ),
+    ],
+)
+async def test_today_is_the_local_day(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    now: str,
+    inside: list[str],
+    outside: list[str],
+) -> None:
+    cries = [_cry(f"c{i}", when) for i, when in enumerate([*inside, *outside])]
+    coordinator, _ = await _reader(hass, freezer, _Nanit(*cries), now)
+
+    await coordinator.async_refresh()
+
+    assert coordinator.data.cries_today == len(inside)
+
+
+async def test_the_count_starts_again_at_midnight_without_a_new_cry(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    nanit = _Nanit(_cry("c1", "2026-06-10T23:30:00-07:00"))
+    coordinator, _ = await _reader(hass, freezer, nanit, "2026-06-10T23:58:00-07:00")
+    await coordinator.async_refresh()
+    assert coordinator.data.cries_today == 1
+
+    freezer.move_to(datetime.fromisoformat("2026-06-11T00:03:00-07:00"))
+    await coordinator.async_refresh()
+
+    assert coordinator.data.cries_today == 0
+    assert coordinator.data.last_cry == datetime.fromisoformat("2026-06-10T23:30:00-07:00")
+
+
+async def test_cries_are_unknown_while_the_plan_has_no_sleep_tracking(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Unknown, not 0; once it is back the morning's cries count, its sleep events don't."""
+    nanit = _Nanit(
+        _event("a", "FELL_ASLEEP", _at("2026-06-10T08:00:00-07:00")),
+        _cry("c1", "2026-06-10T09:00:00-07:00"),
+    )
+    coordinator, plan = await _reader(hass, freezer, nanit, days=2)
+    await coordinator.async_refresh()
+    assert (coordinator.data.state, coordinator.data.cries_today) == (SLEEP_STATE_ASLEEP, 1)
+
+    plan.days = 0
+    freezer.tick(timedelta(minutes=5))
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is True
+    assert (coordinator.data.last_cry, coordinator.data.cries_today) == (None, None)
+    assert nanit.asked == ["newest", 25]
+
+    plan.days = 2
+    freezer.tick(timedelta(seconds=ACTIVITY_LAPSE_FORGIVEN + 600))
+    await coordinator.async_refresh()
+
+    assert coordinator.data.state is None
+    assert coordinator.data.cries_today == 1
+    assert coordinator.data.last_cry == datetime.fromisoformat("2026-06-10T09:00:00-07:00")
+
+
+async def test_a_cry_from_before_a_long_lapse_is_not_the_last_one(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Nanit recorded none meanwhile, so when the last one was isn't known."""
+    nanit = _Nanit(_cry("c1", "2026-06-10T09:00:00-07:00"))
+    coordinator, plan = await _reader(hass, freezer, nanit, days=2)
+    await coordinator.async_refresh()
+    plan.days = 0
+    await coordinator.async_refresh()
+
+    plan.days = 2
+    freezer.tick(timedelta(days=5))
+    await coordinator.async_refresh()
+
+    assert (coordinator.data.last_cry, coordinator.data.cries_today) == (None, 0)
+
+
+# --- cries: reading a whole day, 50 rows at a time ------------------------------
+
+
+def _busy(first: str, count: int, every: float, key: str = "MOTION") -> list[Any]:
+    """``count`` rows from ``first`` on, ``every`` seconds apart."""
+    return [_event(f"{key}{i}", key, _at(first) + i * every) for i in range(count)]
+
+
+async def test_a_day_of_more_rows_than_one_answer_is_read_in_parts(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Every cry counts once, also where one answer ends and the next begins."""
+    # 142 rows since midnight, every third one a cry. Where the first answer is
+    # cut, four rows share a second.
+    rows = _busy("2026-06-10T00:00:00-07:00", 142, 300)
+    rows = [
+        _event(f"r{i}", "CRY" if i % 3 == 0 else "DIARY" if i % 3 == 1 else "MOTION", r.timestamp)
+        for i, r in enumerate(rows)
+    ]
+    cut = rows[-ACTIVITY_FEED_MAX_ROWS].timestamp
+    rows += [_event(f"x{i}", "CRY", cut + i / 4) for i in range(1, 4)]
+    nanit = _Nanit(*rows)
+    coordinator, _ = await _reader(hass, freezer, nanit)
+
+    await coordinator.async_refresh()
+
+    assert nanit.asked == ["newest", 25, 25, 25]
+    assert coordinator.data.cries_today == sum(r.key == "CRY" for r in rows)
+
+
+async def test_a_day_too_long_to_read_keeps_the_older_cries(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """The reading gives up after some requests: what it didn't reach isn't taken as removed."""
+    morning = _cry("c1", "2026-06-10T01:00:00-07:00")
+    gone = _cry("c2", "2026-06-10T11:30:00-07:00")
+    nanit = _Nanit(morning, gone)
+    coordinator, _ = await _reader(hass, freezer, nanit)
+    await coordinator.async_refresh()
+    assert coordinator.data.cries_today == 2
+    nanit.asked.clear()
+
+    # A row every 20 seconds since 2 AM. The recent cry is gone.
+    nanit.rows = [morning, *_busy("2026-06-10T02:00:00-07:00", 1800, 20)]
+    _reread(coordinator)
+    await coordinator.async_refresh()
+
+    assert nanit.asked == ["newest", *[25] * ACTIVITY_RANGE_REQUESTS]
+    assert coordinator.data.cries_today == 1
+    assert coordinator.data.last_cry == datetime.fromisoformat("2026-06-10T01:00:00-07:00")
+
+
+@pytest.mark.parametrize(
+    ("rows", "requests"),
+    [
+        # Nothing but care logs, which say nothing about how far back it got.
+        (_busy("2026-06-10T09:00:00-07:00", 60, 60, "DIARY"), 1),
+        # All in the same second: the next answer is the same one.
+        (_busy("2026-06-10T09:00:00-07:00", 60, 0), 2),
+    ],
+)
+async def test_a_full_answer_that_leads_nowhere_ends_the_reading(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, rows: list[Any], requests: int
+) -> None:
+    morning = _cry("c1", "2026-06-10T01:00:00-07:00")
+    nanit = _Nanit(morning)
+    coordinator, _ = await _reader(hass, freezer, nanit)
+    await coordinator.async_refresh()
+    nanit.asked.clear()
+
+    nanit.rows += rows
+    _reread(coordinator)
+    await coordinator.async_refresh()
+
+    assert nanit.asked == ["newest", *[25] * requests]
+    assert coordinator.last_update_success is True
+    assert coordinator.data.cries_today == 1
+
+
+async def test_a_full_answer_that_reaches_the_start_is_the_whole_range(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """No request for a range that ends before it starts, and a cry not in it is gone."""
+    coordinator, _ = await _reader(hass, freezer, _Nanit(_cry("gone", "2026-06-10T01:00:00-07:00")))
+    await coordinator.async_refresh()
+    assert coordinator.data.cries_today == 1
+    start = int(dt_util.utcnow().timestamp()) - 25 * 3600
+    rows = [_event(f"m{i}", "MOTION", start - 1 + i * 60) for i in range(ACTIVITY_FEED_MAX_ROWS)]
+    day = AsyncMock(return_value=_feed(rows))
+    coordinator._hub.client.async_get_activity_feed = day
+
+    _reread(coordinator)
+    await coordinator.async_refresh()
+
+    assert day.await_count == 1
+    assert coordinator.data.cries_today == 0
+
+
+async def test_a_busy_hour_reads_only_the_rest_of_that_hour(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    nanit = _Nanit(_cry("c1", "2026-06-10T08:00:00-07:00"))
+    coordinator, _ = await _reader(hass, freezer, nanit)
+    await coordinator.async_refresh()
+    nanit.asked.clear()
+
+    nanit.rows += [
+        _cry("c2", "2026-06-10T11:05:00-07:00"),
+        _event("a", "FELL_ASLEEP", _at("2026-06-10T11:06:00-07:00")),
+        *_busy("2026-06-10T11:10:00-07:00", 60, 45),
+    ]
+    await coordinator.async_refresh()
+
+    assert nanit.asked == [1, 1]
+    assert coordinator.data.cries_today == 2
+    assert coordinator.data.state == SLEEP_STATE_ASLEEP
+
+
+async def test_a_first_read_that_fails_halfway_is_done_again_in_full(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    rows = [_cry("c1", "2026-06-10T01:00:00-07:00"), *_busy("2026-06-10T06:00:00-07:00", 60, 60)]
+    nanit = _Nanit()
+    coordinator, _ = await _reader(hass, freezer, nanit)
+    await coordinator.async_refresh()
+    nanit.rows, nanit.fails = rows, dict.fromkeys((2, 3, 4), NanitConnectionError("x"))
+    nanit.asked.clear()
+
+    _reread(coordinator)
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+    # One good part, then the next one three times.
+    assert nanit.asked == ["newest", 25, 25, 25, 25]
+
+    nanit.asked.clear()
+    await coordinator.async_refresh()
+
+    assert nanit.asked == ["newest", 25, 25]
+    assert coordinator.data.cries_today == 1
+
+
+async def test_a_refusal_halfway_through_the_day_waits_as_any_other(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    nanit = _Nanit(*_busy("2026-06-10T06:00:00-07:00", 60, 60))
+    nanit.fails = {1: NanitRateLimited("Activity feed fetch", 1800)}
+    coordinator, _ = await _reader(hass, freezer, nanit)
+
+    await coordinator.async_refresh()
+    await coordinator.async_refresh()
+
+    assert nanit.asked == ["newest", 25, 25]
+    assert coordinator.last_update_success is False
+    assert coordinator.update_interval == timedelta(seconds=1800)
+
+
+def test_cry_sensors_show_the_last_cry_and_the_count() -> None:
+    cried = datetime.fromtimestamp(1700000000.0, UTC)
+    coordinator = _sensor_coordinator(SleepStatus(last_cry=cried, cries_today=3))
+
+    last, today = NanitLastCrySensor(coordinator), NanitCriesTodaySensor(coordinator)
+
+    assert (last.unique_id, today.unique_id) == ("cam_1_last_cry", "cam_1_cries_today")
+    assert (last.native_value, today.native_value) == (cried, 3)
+
+
+@pytest.mark.parametrize(
+    ("status", "today"), [(None, None), (SleepStatus(), None), (SleepStatus(cries_today=0), 0)]
+)
+def test_cry_sensors_without_a_cry(status: SleepStatus | None, today: int | None) -> None:
+    """None recorded is 0; not known (no data, or no sleep tracking) is unknown."""
+    coordinator = _sensor_coordinator(status)
+
+    assert NanitLastCrySensor(coordinator).native_value is None
+    assert NanitCriesTodaySensor(coordinator).native_value == today
+
+
+@pytest.mark.parametrize(
+    ("status", "sleep", "cry"),
+    [
+        # A cry shows the camera records cries, not that it tracks sleep.
+        (SleepStatus(last_cry=datetime.fromtimestamp(1.0, UTC), cries_today=0), False, True),
+        # A quiet day on a camera that tracks sleep.
+        (SleepStatus(event=_event("a", "WOKE_UP", 1.0), cries_today=0), True, True),
+        (SleepStatus(cries_today=0), False, False),
+        # The first fetch failed: nothing is known about the camera yet.
+        (None, True, True),
+    ],
+)
+def test_cry_sensors_are_enabled_by_a_cry_or_a_sleep_event(
+    status: SleepStatus | None, sleep: bool, cry: bool
+) -> None:
+    coordinator = _sensor_coordinator(status)
+
+    for sensor in (NanitSleepStateSensor, NanitSleepStateSinceSensor):
+        assert sensor(coordinator).entity_registry_enabled_default is sleep
+    for sensor in (NanitLastCrySensor, NanitCriesTodaySensor):
+        assert sensor(coordinator).entity_registry_enabled_default is cry

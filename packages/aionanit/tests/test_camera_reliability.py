@@ -524,10 +524,15 @@ async def test_stop_fails_pending_send_with_camera_unavailable() -> None:
     camera, _ = _make_camera()
     camera._stopped = False
 
+    sent = asyncio.Event()
+
+    async def _send(*_args: object, **_kwargs: object) -> None:
+        sent.set()
+
     transport = MagicMock()
     transport.connected = True
     transport.idle_seconds = 0.0
-    transport.async_send = AsyncMock()
+    transport.async_send = AsyncMock(side_effect=_send)
     transport.async_close = AsyncMock()
     camera._transport = transport
 
@@ -538,8 +543,9 @@ async def test_stop_fails_pending_send_with_camera_unavailable() -> None:
             get_status=GetStatus(all=True),
         )
     )
-    while camera._pending.pending_count == 0:
-        await asyncio.sleep(0)
+    # Wait for the request to be on the wire instead of spinning: if _send_request
+    # raises before it is tracked, the timeout fails the test rather than hanging it.
+    await asyncio.wait_for(sent.wait(), timeout=1.0)
 
     await camera.async_stop()
 

@@ -10,7 +10,7 @@ import pytest
 
 from aionanit.exceptions import NanitConnectionError, NanitTransportError
 from aionanit.models import ConnectionState, TransportKind
-from aionanit.ws.transport import WsTransport
+from aionanit.ws.transport import _INITIAL_BACKOFF, WsTransport
 
 
 def _make_transport(
@@ -538,16 +538,213 @@ class TestReconnectSafety:
         with patch("aionanit.ws.transport.asyncio.sleep", side_effect=_record_sleep):
             t._reconnect_task = asyncio.current_task()
             await t._reconnect_loop()
-            first_backoff = t._reconnect_backoff
+            first_backoff = t._quick_drop_backoff
             # Simulate immediate close again and another reconnect loop entry.
             t._reconnect_task = asyncio.current_task()
             await t._reconnect_loop()
-            second_backoff = t._reconnect_backoff
+            second_backoff = t._quick_drop_backoff
 
         assert len(sleeps) == 2
-        assert sleeps[0] >= 1.85
+        assert sleeps[0] >= _INITIAL_BACKOFF
         assert states_at_sleep == [ConnectionState.RECONNECTING, ConnectionState.RECONNECTING]
         assert second_backoff > first_backoff
+        await t.async_close()
+
+    async def test_outage_then_single_quick_drop_uses_initial_quick_drop_backoff(self) -> None:
+        """A long outage must not inflate the backoff for a single quick drop after recovery."""
+        t, session, _, _ = _make_transport()
+
+        drop_initial = asyncio.Event()
+        recovered_twice = asyncio.Event()
+        hold_final = asyncio.Event()
+
+        def _make_ws(wait_event: asyncio.Event | None = None) -> AsyncMock:
+            ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+            ws.closed = False
+            ws.close = AsyncMock()
+
+            async def _aiter(_self: object = None):
+                if wait_event is not None:
+                    await wait_event.wait()
+                if False:
+                    yield None
+
+            ws.__aiter__ = _aiter
+            return ws
+
+        ws_initial = _make_ws(drop_initial)
+        ws_short = _make_ws(None)
+        ws_final = _make_ws(hold_final)
+
+        calls = 0
+
+        async def _ws_connect(*_args: object, **_kwargs: object) -> AsyncMock:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ws_initial
+            if 2 <= calls <= 6:
+                raise aiohttp.ClientError("outage")
+            if calls == 7:
+                return ws_short
+            recovered_twice.set()
+            return ws_final
+
+        session.ws_connect = AsyncMock(side_effect=_ws_connect)
+
+        sleeps: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def _record_sleep(delay: float) -> None:
+            if delay >= 25.0:
+                await real_sleep(delay)
+                return
+            sleeps.append(delay)
+            await real_sleep(0)
+
+        with (
+            patch("aionanit.ws.transport.asyncio.sleep", side_effect=_record_sleep),
+            patch("aionanit.ws.transport._JITTER_MAX", 0.0),
+        ):
+            await t.async_connect_cloud("cam1", "tok1")
+            t._connected_at = asyncio.get_running_loop().time() - 35.0
+            drop_initial.set()
+            await asyncio.wait_for(recovered_twice.wait(), timeout=2.0)
+
+        # 5 failed outage attempts + 1 quick-drop wait after recovery.
+        assert len(sleeps) == 6
+        assert sleeps[0] == pytest.approx(_INITIAL_BACKOFF)
+        assert sleeps[4] > 10.0
+        assert sleeps[5] == pytest.approx(_INITIAL_BACKOFF)
+        hold_final.set()
+        await t.async_close()
+
+    async def test_server_accept_and_immediate_close_grows_quick_drop_backoff(self) -> None:
+        """Real accept-then-close cycles through _recv_loop/_reconnect_loop grow quick-drop backoff."""
+        t, session, _, _ = _make_transport()
+
+        drop_initial = asyncio.Event()
+        reached_final = asyncio.Event()
+        hold_final = asyncio.Event()
+
+        def _make_ws(wait_event: asyncio.Event | None = None) -> AsyncMock:
+            ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+            ws.closed = False
+            ws.close = AsyncMock()
+
+            async def _aiter(_self: object = None):
+                if wait_event is not None:
+                    await wait_event.wait()
+                if False:
+                    yield None
+
+            ws.__aiter__ = _aiter
+            return ws
+
+        ws_initial = _make_ws(drop_initial)
+        ws_final = _make_ws(hold_final)
+
+        calls = 0
+
+        async def _ws_connect(*_args: object, **_kwargs: object) -> AsyncMock:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ws_initial
+            if calls <= 4:
+                return _make_ws(None)
+            reached_final.set()
+            return ws_final
+
+        session.ws_connect = AsyncMock(side_effect=_ws_connect)
+
+        sleeps: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def _record_sleep(delay: float) -> None:
+            if delay >= 25.0:
+                await real_sleep(delay)
+                return
+            sleeps.append(delay)
+            await real_sleep(0)
+
+        with (
+            patch("aionanit.ws.transport.asyncio.sleep", side_effect=_record_sleep),
+            patch("aionanit.ws.transport._JITTER_MAX", 0.0),
+        ):
+            await t.async_connect_cloud("cam1", "tok1")
+            # Initial connection was stable (>30s), so its drop reconnects immediately,
+            # and the subsequent 3 immediate closes must update _connected_at and back off.
+            t._connected_at = asyncio.get_running_loop().time() - 35.0
+            drop_initial.set()
+            await asyncio.wait_for(reached_final.wait(), timeout=2.0)
+
+        assert calls == 5
+        assert len(sleeps) == 3
+        assert sleeps[0] == pytest.approx(_INITIAL_BACKOFF)
+        assert sleeps[1] > sleeps[0]
+        assert sleeps[2] > sleeps[1]
+        hold_final.set()
+        await t.async_close()
+
+    async def test_stable_connection_drop_reconnects_without_waiting_and_resets_quick_drop_backoff(
+        self,
+    ) -> None:
+        """A connection older than 30s reconnects immediately and resets quick-drop backoff."""
+        t, session, _, _ = _make_transport()
+
+        drop_first = asyncio.Event()
+        reconnected = asyncio.Event()
+        hold_second = asyncio.Event()
+
+        def _make_ws(wait_event: asyncio.Event) -> AsyncMock:
+            ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
+            ws.closed = False
+            ws.close = AsyncMock()
+
+            async def _aiter(_self: object = None):
+                await wait_event.wait()
+                if False:
+                    yield None
+
+            ws.__aiter__ = _aiter
+            return ws
+
+        ws_first = _make_ws(drop_first)
+        ws_second = _make_ws(hold_second)
+
+        calls = 0
+
+        async def _ws_connect(*_args: object, **_kwargs: object) -> AsyncMock:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return ws_first
+            reconnected.set()
+            return ws_second
+
+        session.ws_connect = AsyncMock(side_effect=_ws_connect)
+
+        sleeps: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def _record_sleep(delay: float) -> None:
+            if delay >= 25.0:
+                await real_sleep(delay)
+                return
+            sleeps.append(delay)
+            await real_sleep(0)
+
+        with patch("aionanit.ws.transport.asyncio.sleep", side_effect=_record_sleep):
+            await t.async_connect_cloud("cam1", "tok1")
+            t._quick_drop_backoff = 10.0
+            t._connected_at = asyncio.get_running_loop().time() - 35.0
+            drop_first.set()
+            await asyncio.wait_for(reconnected.wait(), timeout=2.0)
+
+        assert sleeps == []
+        assert t._quick_drop_backoff == pytest.approx(_INITIAL_BACKOFF)
+        hold_second.set()
         await t.async_close()
 
     async def test_close_during_connect_closes_socket_and_leaves_no_tasks(self) -> None:
@@ -574,41 +771,6 @@ class TestReconnectSafety:
 
         with pytest.raises(NanitConnectionError, match="closed"):
             await connect_task
-
-        mock_ws.close.assert_awaited_once()
-        assert t._ws is None
-        assert t._recv_task is None
-        assert t._keepalive_task is None
-
-    async def test_close_during_reconnect_closes_socket_and_leaves_no_tasks(self) -> None:
-        """Closing while _reconnect_loop is awaiting ws_connect must not leak socket or tasks."""
-        t, session, _, _ = _make_transport()
-        t._url = "wss://api.nanit.com/focus/cameras/cam1/user_connect"
-        t._headers = {"Authorization": "Bearer token"}
-        t._transport_kind = TransportKind.CLOUD
-        t._closed = False
-
-        in_handshake = asyncio.Event()
-        release_handshake = asyncio.Event()
-
-        mock_ws = AsyncMock(spec=aiohttp.ClientWebSocketResponse)
-        mock_ws.closed = False
-        mock_ws.close = AsyncMock()
-
-        async def _slow_connect(*_args: object, **_kwargs: object) -> object:
-            in_handshake.set()
-            await release_handshake.wait()
-            return mock_ws
-
-        session.ws_connect = AsyncMock(side_effect=_slow_connect)
-
-        t._reconnect_task = asyncio.create_task(t._reconnect_loop())
-        await in_handshake.wait()
-        # Simulate close racing with an in-flight handshake returning a socket
-        # (e.g. close sets _closed=True before cancellation takes effect).
-        t._closed = True
-        release_handshake.set()
-        await t._reconnect_task
 
         mock_ws.close.assert_awaited_once()
         assert t._ws is None

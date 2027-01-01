@@ -72,7 +72,7 @@ class WsTransport:
         self._close_count: int = 0
         self._last_received_at: float = 0.0
         self._connected_at: float | None = None
-        self._reconnect_backoff: float = _INITIAL_BACKOFF
+        self._quick_drop_backoff: float = _INITIAL_BACKOFF
 
     # ------------------------------------------------------------------
     # Properties
@@ -242,7 +242,7 @@ class WsTransport:
             self._ws = ws
             self._last_received_at = now
             self._connected_at = now
-            self._reconnect_backoff = _INITIAL_BACKOFF
+            self._quick_drop_backoff = _INITIAL_BACKOFF
             self._recv_task = loop.create_task(self._recv_loop())
             self._keepalive_task = loop.create_task(self._keepalive_loop())
             self._on_connection_change(ConnectionState.CONNECTED, kind, None)
@@ -250,20 +250,26 @@ class WsTransport:
     async def _async_close_ws(self) -> None:
         """Close WebSocket and cancel background tasks."""
         current_task = asyncio.current_task()
-        for task in (self._recv_task, self._keepalive_task, self._reconnect_task):
-            if task is None or task.done() or task is current_task:
-                continue
+        tasks_to_cancel: list[asyncio.Task[None]] = []
+        if self._recv_task is not current_task:
+            if self._recv_task is not None and not self._recv_task.done():
+                tasks_to_cancel.append(self._recv_task)
+            self._recv_task = None
+        if self._keepalive_task is not current_task:
+            if self._keepalive_task is not None and not self._keepalive_task.done():
+                tasks_to_cancel.append(self._keepalive_task)
+            self._keepalive_task = None
+        if self._reconnect_task is not current_task:
+            if self._reconnect_task is not None and not self._reconnect_task.done():
+                tasks_to_cancel.append(self._reconnect_task)
+            self._reconnect_task = None
+        for task in tasks_to_cancel:
             task.cancel()
+        for task in tasks_to_cancel:
             try:
                 await task
             except asyncio.CancelledError:
                 pass
-        if self._recv_task is not current_task:
-            self._recv_task = None
-        if self._keepalive_task is not current_task:
-            self._keepalive_task = None
-        if self._reconnect_task is not current_task:
-            self._reconnect_task = None
 
         ws = self._ws
         self._ws = None
@@ -331,19 +337,15 @@ class WsTransport:
 
         loop = asyncio.get_running_loop()
         gen = self._generation
+        backoff = _INITIAL_BACKOFF
         short_lived = (
             self._connected_at is not None
             and (loop.time() - self._connected_at) < _STABLE_CONNECTION_SECONDS
         )
         if not short_lived:
-            self._reconnect_backoff = _INITIAL_BACKOFF
+            self._quick_drop_backoff = _INITIAL_BACKOFF
 
         while not self._closed:
-            # Bail out if this loop was superseded (an inline connect or close
-            # replaced or disowned it). Closing the WebSocket here would tear
-            # down a session another caller just established.
-            if self._reconnect_task is not asyncio.current_task() or self._generation != gen:
-                return
             await self._async_close_ws()
             if (
                 self._closed
@@ -355,18 +357,12 @@ class WsTransport:
 
             if short_lived:
                 short_lived = False
-                wait_time = self._reconnect_backoff + random.random() * _JITTER_MAX
-                self._reconnect_backoff = min(
-                    self._reconnect_backoff * _BACKOFF_FACTOR, _MAX_BACKOFF
+                wait_time = self._quick_drop_backoff + random.random() * _JITTER_MAX
+                self._quick_drop_backoff = min(
+                    self._quick_drop_backoff * _BACKOFF_FACTOR, _MAX_BACKOFF
                 )
                 _LOGGER.info("Connection dropped quickly, reconnecting in %.1fs", wait_time)
                 await asyncio.sleep(wait_time)
-                if (
-                    self._closed
-                    or self._reconnect_task is not asyncio.current_task()
-                    or self._generation != gen
-                ):
-                    return
 
             try:
                 # Fetch fresh headers if callback is available.
@@ -375,12 +371,6 @@ class WsTransport:
                         self._headers = await self._get_headers()
                     except Exception as hdr_err:
                         _LOGGER.warning("Failed to refresh headers: %s", _format_error(hdr_err))
-                if (
-                    self._closed
-                    or self._reconnect_task is not asyncio.current_task()
-                    or self._generation != gen
-                ):
-                    return
                 assert self._url is not None
                 ssl_param: ssl.SSLContext | bool = (
                     self._ssl_context if self._ssl_context is not None else True
@@ -394,13 +384,6 @@ class WsTransport:
                         ssl=ssl_param,
                         max_msg_size=_MAX_MSG_SIZE,
                     )
-                if (
-                    self._closed
-                    or self._reconnect_task is not asyncio.current_task()
-                    or self._generation != gen
-                ):
-                    await ws.close()
-                    return
                 now = loop.time()
                 self._ws = ws
                 self._last_received_at = now
@@ -412,15 +395,7 @@ class WsTransport:
                 return
             except Exception as err:
                 _LOGGER.warning("Reconnect failed: %s", _format_error(err))
-                if (
-                    self._closed
-                    or self._reconnect_task is not asyncio.current_task()
-                    or self._generation != gen
-                ):
-                    return
-                wait_time = self._reconnect_backoff + random.random() * _JITTER_MAX
-                self._reconnect_backoff = min(
-                    self._reconnect_backoff * _BACKOFF_FACTOR, _MAX_BACKOFF
-                )
+                wait_time = backoff + random.random() * _JITTER_MAX
+                backoff = min(backoff * _BACKOFF_FACTOR, _MAX_BACKOFF)
                 _LOGGER.info("Reconnecting in %.1fs", wait_time)
                 await asyncio.sleep(wait_time)

@@ -347,6 +347,16 @@ async def test_token_refresh_callback(hass: HomeAssistant, mock_nanit_client) ->
     assert entry.data[CONF_ACCESS_TOKEN] == "new_access"
     assert entry.data[CONF_REFRESH_TOKEN] == "new_refresh"
 
+    callback("newer_access", "newer_refresh")
+    assert entry.data[CONF_REFRESH_TOKEN] == "newer_refresh"
+
+    # Someone signs in again while a renewal of the old sign-in is under way.
+    signed_in = {CONF_ACCESS_TOKEN: "sign_in_access", CONF_REFRESH_TOKEN: "sign_in_refresh"}
+    hass.config_entries.async_update_entry(entry, data={**entry.data, **signed_in})
+    callback("late_access", "late_refresh")
+    assert entry.data[CONF_ACCESS_TOKEN] == "sign_in_access"
+    assert entry.data[CONF_REFRESH_TOKEN] == "sign_in_refresh"
+
 
 async def test_setup_camera_timeout_treated_as_connection_failure(
     hass: HomeAssistant, mock_nanit_client

@@ -15,6 +15,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 from custom_components.nanit import _make_options_update_listener
 from custom_components.nanit import config_flow as nanit_config_flow
 from custom_components.nanit.const import (
+    CONF_CARE_LOG_SOURCE_NOTE,
     CONF_CARE_LOG_STATISTICS,
     CONF_MFA_CODE,
     CONF_READ_ONLY,
@@ -284,6 +285,7 @@ async def _open_care_logs(hass: HomeAssistant, entry: MockConfigEntry) -> Any:
         ({CONF_SHOW_CARE_LOG_NOTES: True}, False, True),
         ({CONF_CARE_LOG_STATISTICS: True}, True, False),
         ({_LEFTOVER: True, CONF_SHOW_CARE_LOG_NOTES: False}, False, False),
+        ({CONF_CARE_LOG_SOURCE_NOTE: True}, False, False),
     ],
 )
 async def test_options_page_shows_the_current_choices(
@@ -296,12 +298,16 @@ async def test_options_page_shows_the_current_choices(
     assert _schema_defaults(result) == {
         CONF_CARE_LOG_STATISTICS: statistics,
         CONF_SHOW_CARE_LOG_NOTES: notes,
+        CONF_CARE_LOG_SOURCE_NOTE: options.get(CONF_CARE_LOG_SOURCE_NOTE, False),
     }
 
 
-@pytest.mark.parametrize(("statistics", "show_notes"), [(True, False), (False, True)])
+@pytest.mark.parametrize(
+    ("statistics", "show_notes", "source_note"),
+    [(True, False, False), (False, True, False), (False, False, True)],
+)
 async def test_options_page_saves_the_choices_explicitly_and_keeps_other_options(
-    hass: HomeAssistant, statistics: bool, show_notes: bool
+    hass: HomeAssistant, statistics: bool, show_notes: bool, source_note: bool
 ) -> None:
     other = {
         CONF_READ_ONLY: True,
@@ -314,7 +320,11 @@ async def test_options_page_saves_the_choices_explicitly_and_keeps_other_options
     result = await _open_care_logs(hass, entry)
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
-        {CONF_CARE_LOG_STATISTICS: statistics, CONF_SHOW_CARE_LOG_NOTES: show_notes},
+        {
+            CONF_CARE_LOG_STATISTICS: statistics,
+            CONF_SHOW_CARE_LOG_NOTES: show_notes,
+            CONF_CARE_LOG_SOURCE_NOTE: source_note,
+        },
     )
 
     result_data = _as_dict(result)
@@ -323,6 +333,7 @@ async def test_options_page_saves_the_choices_explicitly_and_keeps_other_options
         **other,
         CONF_CARE_LOG_STATISTICS: statistics,
         CONF_SHOW_CARE_LOG_NOTES: show_notes,
+        CONF_CARE_LOG_SOURCE_NOTE: source_note,
     }
     assert result_data["data"] == expected
     assert dict(entry.options) == expected

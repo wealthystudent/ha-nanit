@@ -187,6 +187,39 @@ class TestForceRefresh:
         assert mock_rest.async_refresh_token.call_count == 2
 
 
+class TestReject:
+    async def test_the_next_caller_renews_a_rejected_token(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        token_manager.reject("initial_access")
+        mock_rest.async_refresh_token.assert_not_called()
+
+        assert await token_manager.async_get_access_token() == "new_access"
+        assert await token_manager.async_get_access_token() == "new_access"
+        mock_rest.async_refresh_token.assert_called_once()
+
+    async def test_a_token_replaced_meanwhile_is_kept(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        token_manager.reject("stale_access")
+
+        assert await token_manager.async_get_access_token() == "initial_access"
+        mock_rest.async_refresh_token.assert_not_called()
+
+    async def test_a_renewal_under_way_is_not_repeated(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        async def slow_refresh(*args: object) -> dict[str, str]:
+            token_manager.reject("initial_access")
+            return {"access_token": "new_access", "refresh_token": "new_refresh"}
+
+        mock_rest.async_refresh_token.side_effect = slow_refresh
+        await token_manager.async_force_refresh(failed_token="initial_access")
+
+        assert await token_manager.async_get_access_token() == "new_access"
+        assert mock_rest.async_refresh_token.call_count == 1
+
+
 class TestUpdateTokens:
     async def test_update_tokens_sets_new_values(self, token_manager: TokenManager) -> None:
         await token_manager.update_tokens("manual_access", "manual_refresh", 1800.0)
@@ -320,6 +353,62 @@ class TestRefreshFailure:
 
         assert token_manager.access_token == "initial_access"
         assert token_manager.refresh_token == "initial_refresh"
+
+
+class TestClose:
+    @pytest.mark.parametrize("renewed", [True, False])
+    async def test_only_the_renewal_under_way_is_waited_for(
+        self, token_manager: TokenManager, mock_rest: MagicMock, renewed: bool
+    ) -> None:
+        """Whoever waited for a turn uses the new token, or gives up if there is none."""
+        token_manager._expires_at = time.monotonic() - 1
+        answered = asyncio.Event()
+
+        async def refresh(_access: str, _refresh: str) -> dict[str, str]:
+            await answered.wait()
+            if not renewed:
+                raise NanitConnectionError("dns down")
+            return {"access_token": "new_access", "refresh_token": "new_refresh"}
+
+        mock_rest.async_refresh_token.side_effect = refresh
+        published: list[tuple[str, str]] = []
+        token_manager.on_tokens_refreshed(lambda *tokens: published.append(tokens))
+        callers = [
+            *(asyncio.create_task(token_manager.async_get_access_token()) for _ in range(3)),
+            *(
+                asyncio.create_task(token_manager.async_force_refresh("initial_access"))
+                for _ in range(3)
+            ),
+        ]
+        await asyncio.sleep(0)
+
+        closing = asyncio.create_task(token_manager.async_close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        answered.set()
+        await closing
+
+        assert mock_rest.async_refresh_token.call_count == 1
+        assert published == ([("new_access", "new_refresh")] if renewed else [])
+        results = await asyncio.gather(*callers, return_exceptions=True)
+        if renewed:
+            assert results == ["new_access"] * 3 + [None] * 3
+        else:
+            assert all(isinstance(result, NanitConnectionError) for result in results)
+
+    async def test_no_renewal_starts_after_it(
+        self, token_manager: TokenManager, mock_rest: MagicMock
+    ) -> None:
+        """Nobody would save its tokens. A token that is still valid can be used."""
+        await token_manager.async_close()
+
+        assert await token_manager.async_get_access_token() == "initial_access"
+        with pytest.raises(NanitConnectionError):
+            await token_manager.async_force_refresh("initial_access")
+        token_manager.reject("initial_access")
+        with pytest.raises(NanitConnectionError):
+            await token_manager.async_get_access_token()
+        mock_rest.async_refresh_token.assert_not_called()
 
 
 class TestProactiveBuffer:

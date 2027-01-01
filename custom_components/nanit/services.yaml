@@ -5,3 +5,140 @@ reset_stream:
     entity:
       domain: camera
       integration: nanit
+add_diaper_change:
+  fields:
+    calendar:
+      required: true
+      selector:
+        entity:
+          filter:
+            integration: nanit
+            domain: calendar
+    kind:
+      required: true
+      selector:
+        select:
+          translation_key: care_log_diaper
+          options:
+            - pee
+            - poo
+            - mixed
+            - dry
+    time:
+      selector:
+        datetime:
+    note:
+      selector:
+        text:
+add_bottle_feed:
+  fields:
+    calendar:
+      required: true
+      selector:
+        entity:
+          filter:
+            integration: nanit
+            domain: calendar
+    amount:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 1000
+          step: any
+          mode: box
+    unit:
+      required: true
+      selector:
+        select:
+          translation_key: care_log_unit
+          options:
+            - ml
+            - fl_oz
+    time:
+      selector:
+        datetime:
+    note:
+      selector:
+        text:
+add_nursing:
+  fields:
+    calendar:
+      required: true
+      selector:
+        entity:
+          filter:
+            integration: nanit
+            domain: calendar
+    left_minutes:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 180
+          step: any
+          mode: box
+          unit_of_measurement: min
+    right_minutes:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 180
+          step: any
+          mode: box
+          unit_of_measurement: min
+    start:
+      selector:
+        datetime:
+    note:
+      selector:
+        text:
+add_pumping:
+  fields:
+    calendar:
+      required: true
+      selector:
+        entity:
+          filter:
+            integration: nanit
+            domain: calendar
+    left_amount:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 1000
+          step: any
+          mode: box
+    right_amount:
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 1000
+          step: any
+          mode: box
+    unit:
+      required: true
+      selector:
+        select:
+          translation_key: care_log_unit
+          options:
+            - ml
+            - fl_oz
+    minutes:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 180
+          step: any
+          mode: box
+          unit_of_measurement: min
+    start:
+      selector:
+        datetime:
+    note:
+      selector:
+        text:

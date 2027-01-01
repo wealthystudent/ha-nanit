@@ -13,9 +13,11 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
 
 from aionanit.exceptions import NanitAuthError, NanitConnectionError
 
@@ -46,6 +48,9 @@ from .hub import CameraData, NanitHub, SpeakerData, _clean_uid
 from .local_stream import LocalStreamEntry, async_setup_local_stream, async_unload_local_stream
 from .log_redaction import async_install_stream_token_filter, async_remove_stream_token_filter
 from .sanitize import display_name
+from .services import async_setup_services
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 @dataclass
@@ -90,6 +95,31 @@ async def _async_shutdown_hub(hub: NanitHub) -> None:
     """
     with contextlib.suppress(Exception):
         await asyncio.shield(hub.async_close())
+
+
+async def _async_close_hub(hass: HomeAssistant, hub: NanitHub) -> None:
+    """Close the hub, also when whoever asked for the unload gives up on it.
+
+    Closing can wait for an entry or a token renewal on its way. Home
+    Assistant can't finish an unload cut short there, nor start another.
+    While it stops it doesn't have to: the stop closes the hub too, without
+    waiting for an entry, and the entry must not be set up again.
+    """
+    closing = hass.async_create_task(hub.async_close())
+    while not closing.done():
+        try:
+            await asyncio.wait([closing])
+        except asyncio.CancelledError:
+            if hass.is_stopping:
+                closing.cancel()
+                raise
+    await closing
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Set up what every Nanit sign-in shares: the care log actions."""
+    async_setup_services(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> bool:
@@ -233,7 +263,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> bo
         # included, while the client it reads Nanit with still works.
         if (importer := entry.runtime_data.care_log_importer) is not None:
             await importer.async_stop()
-        await entry.runtime_data.hub.async_close()
+        await _async_close_hub(hass, entry.runtime_data.hub)
     return unload_ok
 
 

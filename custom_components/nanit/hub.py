@@ -182,6 +182,8 @@ class NanitHub:
         self._babies_fetched_at: float | None = None
         self._babies_refresh_lock = asyncio.Lock()
         self._unsubscribe_tokens: Callable[[], None] | None = None
+        # The refresh token this hub took from the config entry, or last put there.
+        self._saved_refresh_token = entry.data.get(CONF_REFRESH_TOKEN)
         self._unsubscribe_failed_check: Callable[[], None] | None = None
 
     @property
@@ -1087,7 +1089,14 @@ class NanitHub:
 
     @callback
     def _on_tokens_refreshed(self, new_access: str, new_refresh: str) -> None:
-        """Persist refreshed tokens to the config entry."""
+        """Persist refreshed tokens to the config entry.
+
+        Unless someone signed in again meanwhile: that replaces the tokens and
+        reloads, and the reload waits for a renewal of the old ones under way.
+        """
+        if self._entry.data.get(CONF_REFRESH_TOKEN) != self._saved_refresh_token:
+            return
+        self._saved_refresh_token = new_refresh
         self._hass.config_entries.async_update_entry(
             self._entry,
             data={

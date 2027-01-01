@@ -37,6 +37,11 @@ def baby_code(uid: str) -> str:
     return digest.hexdigest()[:BABY_CODE_LENGTH]
 
 
+def care_log_calendar_id(entry_id: str, baby_uid: str) -> str:
+    """Return the unique id of a baby's care log calendar under one config entry."""
+    return f"{entry_id}_{baby_code(baby_uid)}_care_log_calendar"
+
+
 def baby_display_name(name: str | None, uid: str) -> str:
     """Return the baby's sanitized name, or for an unnamed baby one built on its code.
 

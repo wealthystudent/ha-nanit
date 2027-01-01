@@ -35,6 +35,7 @@ Run through the full checklist against all changes since the last release tag.
 | `coordinator.py` | [5. Network](#5-network-security), [8. Privilege Escalation](#8-privilege-escalation-within-ha-runtime), [16. Async Safety](#16-async--concurrency-safety), [20. aiohttp Traps](#20-aiohttp-api-migration-traps) |
 | `camera.py` (HA entity) | [5. Network](#5-network-security), [7. XSS](#7-cross-site-scripting-xss), [13. Media/Streaming](#13-media--streaming-security), [21. Subprocess Injection](#21-subprocess-argument-injection-media-pipelines) |
 | `sensor.py`, `binary_sensor.py`, `switch.py`, `number.py`, `light.py`, `select.py` | [7. XSS](#7-cross-site-scripting-xss), [8. Privilege Escalation](#8-privilege-escalation-within-ha-runtime) |
+| `services.py` | [3. Input Validation](#3-input-validation--injection), [8. Privilege Escalation](#8-privilege-escalation-within-ha-runtime), [12. Info Disclosure](#12-information-disclosure) |
 | `sanitize.py` | [3. Input Validation](#3-input-validation--injection), [7. XSS](#7-cross-site-scripting-xss) |
 | `entity.py` | [7. XSS](#7-cross-site-scripting-xss), [8. Privilege Escalation](#8-privilege-escalation-within-ha-runtime) |
 | `diagnostics.py` | [2. Credentials](#2-credential-storage--leakage) |
@@ -257,7 +258,7 @@ Run through the full checklist against all changes since the last release tag.
 - [ ] No overwriting of existing services from other integrations
 
 ### 8.5 — Direct Access to HA Internals
-- [ ] No access to `hass.auth`, `hass.auth._store`, or internal auth APIs
+- [ ] No access to `hass.auth`, `hass.auth._store`, or internal auth APIs. One exception: `hass.auth.async_get_user` in `services.py`, to check that the user who called an action may control the calendar it names, as Home Assistant does for entity actions
 - [ ] No direct reading of `.storage/` files or `secrets.yaml`
 - [ ] No access to other integrations' config entry data
 

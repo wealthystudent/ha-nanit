@@ -48,6 +48,7 @@ class TokenManager:
         self._expires_at: float = _expires_at_from_jwt(access_token, expires_in)
         self._lock: asyncio.Lock = asyncio.Lock()
         self._callbacks: list[Callable[[str, str], None]] = []
+        self._closed = False
 
     @property
     def access_token(self) -> str:
@@ -113,7 +114,29 @@ class TokenManager:
         for callback in self._callbacks:
             callback(self._access_token, self._refresh_token)
 
+    def reject(self, token: str) -> None:
+        """Have the next caller renew ``token``, which the API just refused.
+
+        For a request that must not be sent twice, and so can't renew and
+        try again. Nothing changes when the token was replaced meanwhile.
+        """
+        if self._access_token == token:
+            self._expires_at = time.monotonic()
+
+    async def async_close(self) -> None:
+        """Let a renewal under way finish, with its callbacks, and start no other.
+
+        Nobody would save the tokens of one that finishes later. Callers
+        waiting for their turn use the token that renewal got, or give up
+        when it failed, so they add nothing to the wait.
+        """
+        self._closed = True
+        async with self._lock:
+            pass
+
     async def _async_refresh(self) -> None:
+        if self._closed:
+            raise NanitConnectionError("Token not renewed: the client is closed")
         try:
             tokens = await self._rest.async_refresh_token(self._access_token, self._refresh_token)
         except (NanitAuthError, NanitConnectionError):

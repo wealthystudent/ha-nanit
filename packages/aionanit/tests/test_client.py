@@ -9,8 +9,20 @@ import aiohttp
 import pytest
 
 from aionanit.client import NanitClient
-from aionanit.exceptions import NanitAuthError, NanitConnectionError, NanitMfaRequiredError
-from aionanit.models import Baby, CareLog, CareLogDetailFetch, CareLogFetch, CloudEvent
+from aionanit.exceptions import (
+    NanitAuthError,
+    NanitConnectionError,
+    NanitMfaRequiredError,
+    NanitRequestRefused,
+)
+from aionanit.models import (
+    Baby,
+    CareLog,
+    CareLogDetailFetch,
+    CareLogFetch,
+    CloudEvent,
+    NewDiaperChange,
+)
 
 
 def _make_client() -> tuple[NanitClient, MagicMock]:
@@ -237,6 +249,32 @@ class TestAsyncClose:
         ):
             # Should not raise
             await client.async_close()
+
+    async def test_waits_for_a_token_renewal_under_way(self) -> None:
+        """Its callbacks have run by then, so the caller can stop listening."""
+        client, _ = _make_client()
+        client.restore_tokens("old_at", "old_rt")
+        assert client.token_manager is not None
+        published: list[tuple[str, str]] = []
+        client.token_manager.on_tokens_refreshed(lambda *tokens: published.append(tokens))
+        answered = asyncio.Event()
+
+        async def refresh(_access: str, _refresh: str) -> dict[str, str]:
+            await answered.wait()
+            return {"access_token": "new_at", "refresh_token": "new_rt"}
+
+        with patch.object(client.rest_client, "async_refresh_token", refresh):
+            renewal = asyncio.create_task(client.async_get_access_token())
+            await asyncio.sleep(0)
+            closing = asyncio.create_task(client.async_close())
+            await asyncio.sleep(0)
+            assert not closing.done()
+
+            answered.set()
+            await closing
+
+        assert published == [("new_at", "new_rt")]
+        assert await renewal == "new_at"
 
     async def test_idempotent(self) -> None:
         client, _ = _make_client()
@@ -526,3 +564,77 @@ class TestRetryOn401:
 
         assert all(r == expected for r in results)
         mock_refresh.assert_awaited_once()
+
+
+class TestAddCareLog:
+    """Adding an entry is never retried: a second request could add it twice."""
+
+    _ENTRY = NewDiaperChange(time=1700000000, change_type="pee")
+
+    async def test_the_token_is_renewed_before_the_request_when_it_is_due(self) -> None:
+        client, _ = _make_client()
+        client.restore_tokens("old_at", "old_rt")
+        with patch.object(
+            client.rest_client,
+            "async_refresh_token",
+            new_callable=AsyncMock,
+            return_value={"access_token": "fresh_at", "refresh_token": "fresh_rt"},
+        ):
+            assert await client.async_get_access_token() == "fresh_at"
+
+    async def test_no_token_when_not_authenticated(self) -> None:
+        client, _ = _make_client()
+        with pytest.raises(NanitAuthError, match="Not authenticated"):
+            await client.async_get_access_token()
+
+    async def test_returns_what_nanit_saved(self) -> None:
+        client = _make_authenticated_client()
+        saved = CareLog(uid="d1", log_type="diaper_change", timestamp=1.0, baby_uid="b1")
+        with patch.object(
+            client.rest_client, "async_add_care_log", new_callable=AsyncMock, return_value=saved
+        ) as mock_add:
+            assert await client.async_add_care_log("at", "b1", self._ENTRY) is saved
+
+        mock_add.assert_awaited_once_with("at", "b1", self._ENTRY)
+
+    async def test_a_rejected_token_is_renewed_by_the_next_request(self) -> None:
+        client = _make_authenticated_client()
+        with (
+            patch.object(
+                client.rest_client,
+                "async_add_care_log",
+                new_callable=AsyncMock,
+                side_effect=NanitAuthError("Access token invalid"),
+            ) as mock_add,
+            patch.object(
+                client.rest_client,
+                "async_refresh_token",
+                new_callable=AsyncMock,
+                return_value={"access_token": "fresh_at", "refresh_token": "fresh_rt"},
+            ) as mock_refresh,
+        ):
+            with pytest.raises(NanitAuthError):
+                await client.async_add_care_log("at", "b1", self._ENTRY)
+
+            mock_add.assert_awaited_once()
+            mock_refresh.assert_not_awaited()
+            assert await client.async_get_access_token() == "fresh_at"
+
+    @pytest.mark.parametrize(
+        "error", [NanitConnectionError("cut"), NanitRequestRefused("Care log entry", 403)]
+    )
+    async def test_no_other_error_costs_the_token(self, error: Exception) -> None:
+        client = _make_authenticated_client()
+        with (
+            patch.object(
+                client.rest_client,
+                "async_add_care_log",
+                new_callable=AsyncMock,
+                side_effect=error,
+            ) as mock_add,
+            pytest.raises(type(error)),
+        ):
+            await client.async_add_care_log("at", "b1", self._ENTRY)
+
+        mock_add.assert_awaited_once()
+        assert await client.async_get_access_token() == "at"

@@ -20,6 +20,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from aionanit import NanitAuthError, NanitClient, NanitConnectionError, NanitMfaRequiredError
 
 from .const import (
+    CONF_CARE_LOG_SOURCE_NOTE,
     CONF_CARE_LOG_STATISTICS,
     CONF_LOCAL_STREAM,
     CONF_LOCAL_STREAM_HOST,
@@ -39,6 +40,7 @@ from .const import (
     DEFAULT_LOCAL_STREAM_PORT,
     DOMAIN,
     LOGGER,
+    is_care_log_source_note,
     is_care_log_statistics_enabled,
     is_native_webrtc,
     is_read_only,
@@ -595,13 +597,14 @@ class NanitOptionsFlow(OptionsFlow):
     async def async_step_care_logs(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Choose whether care log statistics are imported and the calendar shows notes."""
+        """Choose what is done with care logs: statistics, notes shown, and a note added."""
         if user_input is not None:
-            # Merge over the existing options. Both choices are stored
+            # Merge over the existing options. Every choice is stored
             # explicitly, on or off.
             new_options: dict[str, Any] = {**self.config_entry.options}
             new_options[CONF_CARE_LOG_STATISTICS] = bool(user_input[CONF_CARE_LOG_STATISTICS])
             new_options[CONF_SHOW_CARE_LOG_NOTES] = bool(user_input[CONF_SHOW_CARE_LOG_NOTES])
+            new_options[CONF_CARE_LOG_SOURCE_NOTE] = bool(user_input[CONF_CARE_LOG_SOURCE_NOTE])
             return self.async_create_entry(title="", data=new_options)
 
         return self.async_show_form(
@@ -615,6 +618,10 @@ class NanitOptionsFlow(OptionsFlow):
                     vol.Required(
                         CONF_SHOW_CARE_LOG_NOTES,
                         default=is_show_care_log_notes(self.config_entry),
+                    ): cv.boolean,
+                    vol.Required(
+                        CONF_CARE_LOG_SOURCE_NOTE,
+                        default=is_care_log_source_note(self.config_entry),
                     ): cv.boolean,
                 }
             ),

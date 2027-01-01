@@ -1,4 +1,4 @@
-"""The care log choices: the statistics import, and whether the calendar shows notes."""
+"""The care log choices: the statistics import, camera sleep, and the calendar's notes."""
 
 from __future__ import annotations
 
@@ -19,10 +19,12 @@ from custom_components.nanit.const import (
     CONF_MFA_CODE,
     CONF_READ_ONLY,
     CONF_REFRESH_TOKEN,
+    CONF_SAVE_CAMERA_SLEEP,
     CONF_SHOW_CARE_LOG_NOTES,
     CONF_SPEAKER_IPS,
     DOMAIN,
     is_care_log_statistics_enabled,
+    is_save_camera_sleep,
     is_show_care_log_notes,
 )
 from custom_components.nanit.hub import NanitHub
@@ -104,6 +106,22 @@ def test_only_the_new_key_set_to_true_turns_the_import_on(
     assert is_care_log_statistics_enabled(entry) is expected
 
 
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({}, False),
+        ({CONF_SAVE_CAMERA_SLEEP: True}, True),
+        ({CONF_SAVE_CAMERA_SLEEP: False}, False),
+        ({CONF_SAVE_CAMERA_SLEEP: "true"}, False),
+        ({CONF_SAVE_CAMERA_SLEEP: 1}, False),
+    ],
+)
+def test_camera_sleep_is_saved_only_once_switched_on(
+    options: dict[str, Any], expected: bool
+) -> None:
+    assert is_save_camera_sleep(MockConfigEntry(domain=DOMAIN, options=options)) is expected
+
+
 # ---------------------------------------------------------------------------
 # Sign-in
 # ---------------------------------------------------------------------------
@@ -116,6 +134,7 @@ async def test_sign_in_form_asks_nothing_about_care_logs(hass: HomeAssistant) ->
     fields = {str(key) for key in _as_dict(result)["data_schema"].schema}
     assert CONF_SHOW_CARE_LOG_NOTES not in fields
     assert CONF_CARE_LOG_STATISTICS not in fields
+    assert CONF_SAVE_CAMERA_SLEEP not in fields
     assert _LEFTOVER not in fields
 
 
@@ -133,6 +152,7 @@ async def test_new_sign_in_stores_nothing_about_care_logs(
     assert CONF_SHOW_CARE_LOG_NOTES not in entry.data
     assert is_show_care_log_notes(entry) is False
     assert is_care_log_statistics_enabled(entry) is False
+    assert is_save_camera_sleep(entry) is False
 
 
 async def test_a_sign_in_with_a_verification_code_stores_nothing_about_care_logs(
@@ -278,16 +298,21 @@ async def _open_care_logs(hass: HomeAssistant, entry: MockConfigEntry) -> Any:
 
 
 @pytest.mark.parametrize(
-    ("options", "statistics", "notes"),
+    ("options", "statistics", "camera_sleep", "notes"),
     [
-        ({}, False, False),
-        ({CONF_SHOW_CARE_LOG_NOTES: True}, False, True),
-        ({CONF_CARE_LOG_STATISTICS: True}, True, False),
-        ({_LEFTOVER: True, CONF_SHOW_CARE_LOG_NOTES: False}, False, False),
+        ({}, False, False, False),
+        ({CONF_SHOW_CARE_LOG_NOTES: True}, False, False, True),
+        ({CONF_CARE_LOG_STATISTICS: True}, True, False, False),
+        ({CONF_SAVE_CAMERA_SLEEP: True}, False, True, False),
+        ({_LEFTOVER: True, CONF_SHOW_CARE_LOG_NOTES: False}, False, False, False),
     ],
 )
 async def test_options_page_shows_the_current_choices(
-    hass: HomeAssistant, options: dict[str, Any], statistics: bool, notes: bool
+    hass: HomeAssistant,
+    options: dict[str, Any],
+    statistics: bool,
+    camera_sleep: bool,
+    notes: bool,
 ) -> None:
     entry = _options_entry(hass, options)
 
@@ -295,13 +320,17 @@ async def test_options_page_shows_the_current_choices(
 
     assert _schema_defaults(result) == {
         CONF_CARE_LOG_STATISTICS: statistics,
+        CONF_SAVE_CAMERA_SLEEP: camera_sleep,
         CONF_SHOW_CARE_LOG_NOTES: notes,
     }
 
 
-@pytest.mark.parametrize(("statistics", "show_notes"), [(True, False), (False, True)])
+@pytest.mark.parametrize(
+    ("statistics", "camera_sleep", "show_notes"),
+    [(True, False, False), (False, True, False), (False, False, True)],
+)
 async def test_options_page_saves_the_choices_explicitly_and_keeps_other_options(
-    hass: HomeAssistant, statistics: bool, show_notes: bool
+    hass: HomeAssistant, statistics: bool, camera_sleep: bool, show_notes: bool
 ) -> None:
     other = {
         CONF_READ_ONLY: True,
@@ -314,7 +343,11 @@ async def test_options_page_saves_the_choices_explicitly_and_keeps_other_options
     result = await _open_care_logs(hass, entry)
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
-        {CONF_CARE_LOG_STATISTICS: statistics, CONF_SHOW_CARE_LOG_NOTES: show_notes},
+        {
+            CONF_CARE_LOG_STATISTICS: statistics,
+            CONF_SAVE_CAMERA_SLEEP: camera_sleep,
+            CONF_SHOW_CARE_LOG_NOTES: show_notes,
+        },
     )
 
     result_data = _as_dict(result)
@@ -322,6 +355,7 @@ async def test_options_page_saves_the_choices_explicitly_and_keeps_other_options
     expected = {
         **other,
         CONF_CARE_LOG_STATISTICS: statistics,
+        CONF_SAVE_CAMERA_SLEEP: camera_sleep,
         CONF_SHOW_CARE_LOG_NOTES: show_notes,
     }
     assert result_data["data"] == expected

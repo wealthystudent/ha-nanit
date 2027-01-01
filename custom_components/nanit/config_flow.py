@@ -30,6 +30,7 @@ from .const import (
     CONF_NATIVE_WEBRTC,
     CONF_READ_ONLY,
     CONF_REFRESH_TOKEN,
+    CONF_SAVE_CAMERA_SLEEP,
     CONF_SHOW_CARE_LOG_NOTES,
     CONF_SPEAKER_IP,
     CONF_SPEAKER_IPS,
@@ -42,6 +43,7 @@ from .const import (
     is_care_log_statistics_enabled,
     is_native_webrtc,
     is_read_only,
+    is_save_camera_sleep,
     is_show_care_log_notes,
     is_stream_stills,
     local_stream_default,
@@ -595,12 +597,13 @@ class NanitOptionsFlow(OptionsFlow):
     async def async_step_care_logs(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Choose whether care log statistics are imported and the calendar shows notes."""
+        """Choose what is saved for charts and the calendar, and whether notes are shown."""
         if user_input is not None:
-            # Merge over the existing options. Both choices are stored
+            # Merge over the existing options. Every choice is stored
             # explicitly, on or off.
             new_options: dict[str, Any] = {**self.config_entry.options}
             new_options[CONF_CARE_LOG_STATISTICS] = bool(user_input[CONF_CARE_LOG_STATISTICS])
+            new_options[CONF_SAVE_CAMERA_SLEEP] = bool(user_input[CONF_SAVE_CAMERA_SLEEP])
             new_options[CONF_SHOW_CARE_LOG_NOTES] = bool(user_input[CONF_SHOW_CARE_LOG_NOTES])
             return self.async_create_entry(title="", data=new_options)
 
@@ -611,6 +614,10 @@ class NanitOptionsFlow(OptionsFlow):
                     vol.Required(
                         CONF_CARE_LOG_STATISTICS,
                         default=is_care_log_statistics_enabled(self.config_entry),
+                    ): cv.boolean,
+                    vol.Required(
+                        CONF_SAVE_CAMERA_SLEEP,
+                        default=is_save_camera_sleep(self.config_entry),
                     ): cv.boolean,
                     vol.Required(
                         CONF_SHOW_CARE_LOG_NOTES,

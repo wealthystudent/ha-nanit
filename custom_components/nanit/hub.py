@@ -37,12 +37,14 @@ from aionanit.models import BabiesFetch, Baby
 
 from .aionanit_sl.sound_light import NanitSoundLight
 from .baby_code import baby_code
+from .care_log_saved_sleep import SavedSleepFile
 from .const import (
     CONF_MANUAL_SPEAKERS,
     CONF_REFRESH_TOKEN,
     CONF_SPEAKER_IPS,
     CONF_UNPAIRED_SPEAKERS,
     DOMAIN,
+    is_save_camera_sleep,
 )
 from .coordinator import (
     NanitActivityCoordinator,
@@ -170,6 +172,7 @@ class NanitHub:
         self._manual_speakers: dict[str, str] = {}
         self._sound_lights: dict[str, NanitSoundLight] = {}
         self._care_log_coordinators: dict[str, NanitCareLogCoordinator] = {}
+        self._saved_sleep_file: SavedSleepFile | None = None
         # Each baby's sleep window from the newest /babies answer that gave
         # one, its subscription status and level as last given, and when (on
         # the loop's monotonic clock) /babies was last read or tried.
@@ -1017,6 +1020,7 @@ class NanitHub:
         failed to connect or who has no camera: Care Logs belong to the
         baby, not the camera. Only a camera that is set up gets the sensors.
         """
+        saved_sleep_file = await self._async_open_saved_sleep()
         for baby in self._babies:
             # A record without a uid has no Care Logs to read (the unpaired
             # speaker's placeholder baby is one), and a repeated uid is the
@@ -1024,7 +1028,7 @@ class NanitHub:
             if not baby.uid or baby.uid in self._care_log_coordinators:
                 continue
             self._care_log_coordinators[baby.uid] = NanitCareLogCoordinator(
-                self._hass, self._entry, self, baby
+                self._hass, self._entry, self, baby, saved_sleep_file
             )
 
         results = await asyncio.gather(
@@ -1042,6 +1046,35 @@ class NanitHub:
 
         for cam_data in self._camera_data.values():
             cam_data.care_log_coordinator = self._care_log_coordinators.get(cam_data.baby.uid)
+
+    async def _async_open_saved_sleep(self) -> SavedSleepFile | None:
+        """Return the file camera sleep is saved in, or None when that is off or it can't be used.
+
+        Whatever is wrong with the file, it is left as it is and the setup
+        goes on without it: what it holds can't be fetched again.
+        """
+        if not is_save_camera_sleep(self._entry):
+            return None
+        saved_sleep_file = SavedSleepFile(self._hass, self._entry.entry_id)
+        try:
+            await saved_sleep_file.async_load()
+        except Exception as err:
+            _LOGGER.warning(
+                "Camera sleep is not saved or shown from Home Assistant until the next "
+                "reload: its file, .storage/%s, can't be used (%s) and was left as it is",
+                saved_sleep_file.key,
+                type(err).__name__,
+            )
+            return None
+        # On unload and after a setup that fails from here on.
+        self._entry.async_on_unload(saved_sleep_file.async_close)
+        self._saved_sleep_file = saved_sleep_file
+        return saved_sleep_file
+
+    async def async_close_saved_sleep(self) -> None:
+        """Save no more camera sleep, for a sign-in removed without an unload."""
+        if self._saved_sleep_file is not None:
+            await self._saved_sleep_file.async_close()
 
     async def _async_first_care_log_fetch(self, coordinator: NanitCareLogCoordinator) -> None:
         """Run a Care Log reader's first fetch, keeping the reader if it fails."""

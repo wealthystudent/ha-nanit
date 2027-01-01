@@ -21,6 +21,7 @@ from aionanit.exceptions import NanitAuthError, NanitConnectionError
 
 from .baby_code import BABY_CODE_LENGTH, baby_code
 from .care_log_import import CareLogImporter
+from .care_log_saved_sleep import async_remove_saved_sleep
 from .const import (
     CONF_BABY_NAME,
     CONF_BABY_UID,
@@ -235,6 +236,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: NanitConfigEntry) -> bo
             await importer.async_stop()
         await entry.runtime_data.hub.async_close()
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete the camera sleep saved for a removed sign-in, also when saving was off."""
+    # Still there when the unload failed: its reader may go on polling until
+    # Home Assistant restarts, and must not write the file again.
+    if (data := getattr(entry, "runtime_data", None)) is not None:
+        await data.hub.async_close_saved_sleep()
+    await async_remove_saved_sleep(hass, entry.entry_id)
 
 
 async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:

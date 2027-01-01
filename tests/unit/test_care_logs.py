@@ -1677,7 +1677,9 @@ def _hub_entry(hass: HomeAssistant) -> MockConfigEntry:
 def _mock_reader(first_refresh: AsyncMock | None = None) -> Any:
     """A factory for mock readers, each keeping the baby it was created for."""
 
-    def create(_hass: HomeAssistant, _entry: Any, _hub: Any, baby: Baby) -> MagicMock:
+    def create(
+        _hass: HomeAssistant, _entry: Any, _hub: Any, baby: Baby, _saved_sleep_file: Any = None
+    ) -> MagicMock:
         return MagicMock(
             async_config_entry_first_refresh=first_refresh or AsyncMock(),
             async_shutdown=AsyncMock(),

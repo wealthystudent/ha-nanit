@@ -219,7 +219,7 @@ def mock_nanit_client():
             # Never held: Nanit has refused nothing.
             return await request()
 
-        def care_log_coordinator(_hass, _entry, _hub, baby):
+        def care_log_coordinator(_hass, _entry, _hub, baby, _saved_sleep_file=None):
             now = dt_util.utcnow()
             return MagicMock(
                 async_config_entry_first_refresh=AsyncMock(),

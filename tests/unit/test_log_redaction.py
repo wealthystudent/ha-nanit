@@ -44,6 +44,8 @@ MASKED = "rtmps://media-secured.nanit.com/nanit/baby123.***"
 EXPECTED_LOGGERS = (
     "homeassistant.components.stream",
     "homeassistant.components.go2rtc.server",
+    "homeassistant.components.camera",
+    "homeassistant.components.camera.webrtc",
     "haffmpeg.core",
 )
 CAMERA = "camera.nursery"

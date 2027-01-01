@@ -15,8 +15,12 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.components.camera.const import DOMAIN as CAMERA_DOMAIN
+from homeassistant.components.camera.const import PREF_ORIENTATION
+from homeassistant.components.camera.webrtc import CameraWebRTCProvider
 from homeassistant.components.ffmpeg import async_get_image as ffmpeg_get_image
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
+from homeassistant.components.stream import Orientation
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
@@ -34,6 +38,16 @@ from . import NanitConfigEntry
 from .const import DOMAIN, ENTRY_CLOUD_PUSH, is_native_webrtc, is_read_only, is_stream_stills
 from .coordinator import NanitPushCoordinator
 from .entity import NanitEntity
+from .go2rtc import (
+    GO2RTC_DOMAIN,
+    LocalOnlyProvider,
+    TrackedProvider,
+    ViewerSession,
+    async_go2rtc_plays_cloud,
+    async_go2rtc_preloads,
+    async_go2rtc_rotates,
+    async_go2rtc_watched,
+)
 from .hub import StreamStillInfo
 from .local_stream import (
     ACK_TIMEOUT,
@@ -134,6 +148,16 @@ _STREAM_STILL_STALL_TIMEOUT = 10.0
 _STREAM_STILL_TIMEOUT = 20.0
 # hass.data key for the shared, once-per-run check for the ffmpeg binary.
 _FFMPEG_CHECK = f"{DOMAIN}_stream_still_ffmpeg_check"
+# How soon a renewal is tried again when go2rtc doesn't say whether anyone watches,
+# or when a viewer came while the source was dropped.
+_RENEWAL_RETRY_DELAY = 60.0
+# How long after an offer replaced the source go2rtc is registered again for a
+# Preload on the old one. That makes a viewer still waiting for its answer start
+# over, so this one gets it first.
+_REPLACED_SOURCE_DELAY = 10.0
+# Handed to Home Assistant while it picks a WebRTC provider for the cloud
+# route. It only looks at the scheme, so there is no token in it.
+_CLOUD_PICK_SOURCE = "rtmps://media-secured.nanit.com/nanit/"
 
 
 async def async_setup_entry(
@@ -265,7 +289,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._turn_offs = 0
         self._local_idle_delay = _LOCAL_IDLE_STOP_AFTER
         self._derived_stop_attempts = 0
-        # go2rtc's WebRTC is offered only on the local route (see
+        # go2rtc's WebRTC is offered on the local route, and on the cloud one
+        # only while _cloud_webrtc is set (see
         # _async_get_supported_webrtc_provider); the camera's own WebRTC, when
         # that option is on, is the provider on every route. _provider_route is the route
         # the provider is being picked for, _settled_route the one the last
@@ -274,7 +299,48 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._provider_route: str | None = None
         self._settled_route: str | None = None
         self._published_route: str | None = None
+        # Whether Home Assistant's go2rtc can play the cloud stream, as of the
+        # last refresh. While set, go2rtc stays attached across route changes,
+        # and _registered_route is the route it was last registered on. None
+        # asks for a new register. Never set for a camera rotated in Home
+        # Assistant, which _rotated says (see async_registry_entry_updated).
+        # _rebind_requests counts what a refresh under way may have missed
+        # (such an ask, a wake, a rotation or a route change), so the route
+        # task refreshes once more.
+        self._cloud_webrtc = False
+        self._rotated = False
+        # Whether that go2rtc can play the cloud stream, rotated or not. While
+        # set, its views are tracked and can be told to start over. A rotated
+        # camera has them on the local stream only.
+        self._tracks_views = False
+        self._registered_route: str | None = None
+        self._rebind_requests = 0
+        # go2rtc's provider as this camera hands it out while _tracks_views is
+        # set, with the views opened through it. Made once and kept, since
+        # Home Assistant registers a provider again when it isn't the same one.
+        self._tracked_provider: TrackedProvider | None = None
+        # The tasks inside a call to it (see stream_source).
+        self._tracked_tasks: set[asyncio.Task[Any] | None] = set()
+        # Any other provider as handed out, kept for the same reason, and the
+        # tasks inside a call to one (see stream_source).
+        self._local_only_provider: LocalOnlyProvider | None = None
+        self._local_only_tasks: set[asyncio.Task[Any] | None] = set()
+        # The provider last registered again, for the removal to unregister.
+        self._rebound_provider: Any = None
+        # The route _write_route_state last saw.
+        self._seen_route: str | None = None
+        # go2rtc has to register again at the next keepalive or reconnect: its
+        # register failed or got no cloud source, or an offer replaced the
+        # source a Preload plays.
+        self._rebind_due = False
+        # The task registering a provider (see stream_source).
+        self._register_task: asyncio.Task[Any] | None = None
+        # No renewal is tried again before this.
+        self._renewal_retry_at = 0.0
+        # The task picking a provider for the cloud route (see stream_source).
+        self._provider_pick_task: asyncio.Task[Any] | None = None
         self._provider_lock = asyncio.Lock()
+        self._detached_lock = asyncio.Lock()
         # The task registering a provider for the local route, which may only
         # be handed the local URL (see stream_source).
         self._local_register_task: asyncio.Task[Any] | None = None
@@ -327,11 +393,26 @@ class NanitCameraEntity(NanitEntity, Camera):
         Otherwise, on a flip to local, stream_route changes only once the provider is
         registered, so the card's player sees WebRTC when it asks. A flip to
         cloud has already taken the provider away (_detach_provider_for_cloud).
+
+        A go2rtc that can play the cloud stream stays attached on both flips.
+        Its viewers are told to start over instead, and a Preload is set up
+        again (see _async_rebind_provider).
         """
         async with self._provider_lock:
+            if self._native_provider is None:
+                plays_cloud = await async_go2rtc_plays_cloud(self.hass)
+                # Here for a start with a rotated camera, which has no update.
+                self._rotated = self._is_rotated()
+                self._cloud_webrtc = plays_cloud and not self._rotated
+                self._tracks_views = plays_cloud
+                if self._cloud_webrtc:
+                    # A flip before go2rtc answered may have taken it off. Told
+                    # after a new register, it would turn a Preload off again.
+                    await self._async_unregister_detached()
             route = self._stream_route()
             self._provider_route = route
-            old_provider, old_published = self._webrtc_provider, self._published_route
+            old_provider = self._webrtc_provider
+            requests = self._rebind_requests
             if self._native_provider is not None:
                 # Not route-bound: the camera streams to the browser directly.
                 # A removal that timed out may have left it queued for another
@@ -346,30 +427,235 @@ class NanitCameraEntity(NanitEntity, Camera):
             else:
                 if route == "local":
                     self._local_register_task = asyncio.current_task()
+                self._register_task = asyncio.current_task()
                 try:
                     await super().async_refresh_providers(write_state=False)
+                    if not self._go2rtc_plays_cloud():
+                        pass
+                    elif self._webrtc_provider is not old_provider:
+                        # Core registered it (a wake, or go2rtc's integration
+                        # was reloaded), which moves no viewer.
+                        if self._publish_before_telling(route, write_state=write_state):
+                            old_provider = self._webrtc_provider
+                        self._tell_moved_viewers(unregistered=True)
+                    elif self._registered_route != route:
+                        requests = self._rebind_requests
+                        await self._async_rebind_provider(route)
+                    await self._async_restore_cloud_source()
                 finally:
-                    self._local_register_task = None
+                    self._local_register_task = self._register_task = None
+                self._registered_route = route if requests == self._rebind_requests else None
+                if self._tracked_provider is not None and self._tracked_provider.failed:
+                    # Not right away, since go2rtc may be down for a while.
+                    self._tracked_provider.failed = False
+                    self._plan_rebind()
             if self._stream_route() != route:
                 # Moved to cloud while a provider was being registered for local.
                 self._detach_provider_for_cloud()
+                if self._cloud_webrtc:
+                    if self._webrtc_provider is None:
+                        # The route that is gone had no source to pick with (a
+                        # local pick that waited for a trial that then missed).
+                        self._settled_route = None
+                    # The flip back may have found the old route still settled.
+                    self._ensure_route_task()
                 return
-            self._settled_route = self._published_route = route
-            changed = self._webrtc_provider is not old_provider or route != old_published
+            changed = self._webrtc_provider is not old_provider or route != self._published_route
+            self._published_route = route
+            # A wake during a pick that found no source needs another one.
+            self._settled_route = route if requests == self._rebind_requests else None
+            if self._settled_route is None:
+                # A refresh started by core has no route task to follow up.
+                self._ensure_route_task()
         if write_state and changed:
             self.async_write_ha_state()
+
+    def _is_rotated(self) -> bool:
+        """Return whether the camera's picture is rotated or mirrored in Home Assistant."""
+        entry = self.registry_entry
+        options: Mapping[str, Any] = (
+            entry.options.get(CAMERA_DOMAIN, {}) if entry is not None else {}
+        )
+        orientation = options.get(PREF_ORIENTATION, Orientation.NO_TRANSFORM)
+        return bool(orientation != Orientation.NO_TRANSFORM)
+
+    @callback
+    def async_registry_entry_updated(self) -> None:
+        """Take cloud WebRTC off a camera that was rotated, or offer it again.
+
+        go2rtc plays a rotated camera through ffmpeg, which would get the cloud
+        URL and its token on the command line. Home Assistant runs this inside
+        the settings update, before it tells the provider.
+        """
+        super().async_registry_entry_updated()
+        rotated = self._is_rotated()
+        if rotated == self._rotated or self._native_provider is not None:
+            return
+        self._rotated = rotated
+        if rotated:
+            self._cloud_webrtc = False
+        # Also for a refresh under way, which read the old setting.
+        self._settled_route = None
+        self._rebind_requests += 1
+        self._write_route_state()
+
+    def _go2rtc_plays_cloud(self) -> bool:
+        """Return whether the attached provider is a go2rtc that can play the cloud stream."""
+        return self._cloud_webrtc and _is_go2rtc(self._webrtc_provider)
+
+    async def _async_rebind_provider(self, route: str) -> None:
+        """Move the attached provider's viewers and a Preload to ``route``.
+
+        The route is published first, since the attached provider plays both and
+        an offer gets the new source already. Waiting for a Preload could take
+        long: its register asks the camera, which may be unreachable when it
+        fell back. Then the viewers on the other route are told, and their
+        players start over.
+
+        Only a Preload needs an unregister first. That also closes the
+        sessions, so then a viewer without an answer yet is told too, whatever
+        source it was given. It would wait for an answer that never comes.
+        Nothing is awaited between telling and that close, so a later offer
+        isn't cut off.
+
+        The register comes either way. Without a Preload it closes nothing and
+        reads no source, but it turns off one that go2rtc still has. That is
+        left when it was switched off while a register waited for the camera.
+        """
+        provider = self._webrtc_provider
+        self._rebind_due = False
+        preload = await async_go2rtc_preloads(self.hass, self)
+        if provider is None or self._webrtc_provider is not provider:
+            return
+        self._publish_before_telling(route)
+        self._tell_moved_viewers(unregistered=preload)
+        # Core can let go of it for a removal while it is registered again.
+        self._rebound_provider = provider
+        if preload:
+            await self._async_tell_provider(provider, "async_unregister_camera")
+            if self._webrtc_provider is not provider:
+                return
+        await self._async_tell_provider(provider, "async_register_camera")
+
+    @callback
+    def _publish_before_telling(self, route: str, *, write_state: bool = True) -> bool:
+        """Publish ``route`` if it is new and still the current one, and say if it was."""
+        if (
+            self._published_route in (None, route)
+            or route != self._stream_route()
+            or self._removed
+            or not write_state
+        ):
+            return False
+        self._published_route = route
+        self.async_write_ha_state()
+        return True
+
+    @callback
+    def _tell_moved_viewers(self, *, unregistered: bool) -> None:
+        """Have the viewers on another route, or from before a sleep, start over.
+
+        How soon the picture is back is up to go2rtc.
+
+        Also those without an answer if their session is closed by an unregister.
+        """
+        current = self._stream_route()
+        self._tell_viewers(
+            lambda session: (
+                session.woken
+                or session.route not in (None, current)
+                or (unregistered and not session.answered)
+            )
+        )
+
+    async def _async_restore_cloud_source(self) -> None:
+        """Read the cloud source again if a reset dropped it under a viewer.
+
+        A viewer already playing doesn't ask for one, and without it nothing
+        keeps the camera pushing. The viewer is told only if the URL is new.
+        """
+        if self._cached_stream_source is None and self._cloud_viewers() and not self._removed:
+            await self.stream_source()
+
+    @callback
+    def _tell_viewers(self, moved: Callable[[ViewerSession], bool]) -> None:
+        """Have the players of the WebRTC views that ``moved`` start over."""
+        if (
+            self._tracked_provider is not None
+            and self._tracks_views
+            and not self._removed
+            and not self._shutting_down
+        ):
+            self._tracked_provider.async_tell(moved)
+
+    @callback
+    def _tell_viewers_of_a_new_source(self) -> None:
+        """Have cloud views on another URL than the cached one start over."""
+        source = self._cached_stream_source
+        self._tell_viewers(lambda session: session.route == "cloud" and session.source != source)
+
+    def _cloud_viewers(self) -> int:
+        """Return how many go2rtc views were given the cloud stream."""
+        tracked = self._tracked_provider
+        return tracked.viewers("cloud") if self._cloud_webrtc and tracked is not None else 0
+
+    async def _async_tell_provider(self, provider: CameraWebRTCProvider, step: str) -> None:
+        # As core does: a provider's I/O must not break the route. Nor must a
+        # step that a later Home Assistant renamed.
+        try:
+            await getattr(provider, step)(self)
+        except Exception as err:  # noqa: BLE001
+            # The type only: the message can carry the source and its token.
+            _LOGGER.warning(
+                "Error registering WebRTC again for %s: %s", self.entity_id, type(err).__name__
+            )
+
+    @callback
+    def _request_rebind(self) -> None:
+        """Have the route task register go2rtc again, for a source that changed."""
+        self._rebind_requests += 1
+        self._registered_route = None
+        self._ensure_route_task()
+
+    @callback
+    def _plan_rebind(self) -> None:
+        """Have a go2rtc that can play the cloud stream registered again at the next keepalive.
+
+        On either route. A provider for the local stream only isn't tried
+        again, as before.
+        """
+        if self._removed or self._shutting_down:
+            return
+        self._rebind_due = True
+        if self._cancel_stream_keepalive_timer is None:
+            # Without a cloud source nothing else runs the keepalive.
+            self._schedule_stream_keepalive_timer()
+
+    @callback
+    def _restart_cloud_webrtc(self) -> None:
+        """Have a source read again after the cached one was dropped.
+
+        go2rtc's viewers and a Preload would otherwise stay on the old source
+        with nothing renewing it or keeping the camera pushing.
+        """
+        if self.is_on and self._go2rtc_plays_cloud() and self._stream_route() == "cloud":
+            self._request_rebind()
 
     @callback
     def _detach_provider_for_cloud(self) -> None:
         """Take WebRTC off the camera at once when it is on the cloud route.
 
-        A go2rtc unregister closes the camera's sessions and then awaits a REST
-        call, and a player whose session closed offers again straight away.
-        With the provider still set, that offer would reach go2rtc with the
-        cloud URL. The unregister itself runs in _async_publish_route.
+        A go2rtc unregister awaits REST calls, and a player can offer again
+        meanwhile. With the provider still set, that offer would reach go2rtc
+        with the cloud URL. The unregister itself runs in _async_publish_route.
+
+        A go2rtc that can play the cloud stream is kept (see
+        async_refresh_providers).
         """
         if self._stream_route() != "cloud" or self._native_provider is not None:
             # The native provider doesn't use the RTMP route, so it stays.
+            return
+        if self._go2rtc_plays_cloud():
             return
         self._provider_route = "cloud"
         provider = self._webrtc_provider
@@ -377,6 +663,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._webrtc_provider = None
             self._detach(provider)
             self._invalidate_capabilities()
+            # They get HLS now. One still waiting for its source gets an error.
+            # A camera asleep refuses new offers, so then they're told at the wake.
+            if self.is_on:
+                self._tell_viewers(lambda session: session.route is not None)
             # Also reached from a refresh core started, with no route task about.
             self._ensure_route_task()
 
@@ -395,32 +685,70 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._session_providers.append(provider)
 
     async def _async_unregister_detached(self) -> None:
-        while self._detached_providers:
-            # Removed only once told, so a cancel at removal leaves it for the
-            # removal's own pass.
-            provider = self._detached_providers[0]
-            # Providers have no unregister hook before HA 2026.8.
-            unregister = getattr(provider, "async_unregister_camera", None)
-            # As core does: a provider's I/O must not break the route or removal.
-            try:
-                if unregister is not None:
-                    await unregister(self)
-            except Exception:
-                _LOGGER.exception("Error unregistering WebRTC provider for %s", self.entity_id)
-            if self._detached_providers and self._detached_providers[0] is provider:
-                self._detached_providers.pop(0)
+        # One caller at a time: a second unregister answered late would turn off
+        # a Preload registered in between.
+        async with self._detached_lock:
+            while self._detached_providers:
+                # Removed only once told, so a cancel at removal leaves it for the
+                # removal's own pass.
+                provider = self._detached_providers[0]
+                # Providers have no unregister hook before HA 2026.8.
+                unregister = getattr(provider, "async_unregister_camera", None)
+                # As core does: a provider's I/O must not break the route or removal.
+                try:
+                    if unregister is not None:
+                        await unregister(self)
+                except Exception:
+                    _LOGGER.exception("Error unregistering WebRTC provider for %s", self.entity_id)
+                if self._detached_providers and self._detached_providers[0] is provider:
+                    self._detached_providers.pop(0)
 
     async def _async_get_supported_webrtc_provider[T](
         self, fn: Callable[[HomeAssistant, Camera], Coroutine[None, None, T | None]]
     ) -> T | None:
-        """Offer go2rtc's WebRTC only on the local route.
+        """Offer go2rtc's WebRTC on the local route, and on the cloud one if it can.
 
-        go2rtc panics on the Nanit cloud stream (AlexxIT/go2rtc#2061), which
-        takes WebRTC down for every camera, so cloud views use HLS.
+        go2rtc before 1.10.0 panics on the Nanit cloud stream
+        (AlexxIT/go2rtc#2061), which takes WebRTC down for every camera, so
+        cloud views use HLS there. On the cloud route only Home Assistant's own
+        go2rtc is accepted, since the source it is given carries the token.
         """
-        if self._provider_route != "local":
+        if self._provider_route == "local":
+            provider: T | None = self._track(await super()._async_get_supported_webrtc_provider(fn))
+            return provider
+        if not self._cloud_webrtc:
             return None
-        return await super()._async_get_supported_webrtc_provider(fn)
+        self._provider_pick_task = asyncio.current_task()
+        try:
+            provider = await super()._async_get_supported_webrtc_provider(fn)
+        finally:
+            self._provider_pick_task = None
+        provider = self._track(provider) if _is_go2rtc(provider) else None
+        return provider
+
+    def _track(self, provider: Any) -> Any:
+        """Return go2rtc's provider wrapped to track its viewers, if it plays the cloud.
+
+        Any other is wrapped so that it never gets the cloud URL. The same
+        wrapper each time, so Home Assistant sees no change.
+        """
+        if provider is None:
+            return None
+        if not self._tracks_views or not _is_go2rtc(provider):
+            local_only = self._local_only_provider
+            if local_only is None or local_only.provider is not provider:
+                local_only = self._local_only_provider = LocalOnlyProvider(
+                    provider, self._local_only_tasks
+                )
+            return local_only
+        tracked = self._tracked_provider
+        if tracked is None or tracked.provider is not provider:
+            # go2rtc itself keeps running when its integration is reloaded, and
+            # so do the views, so they stay tracked.
+            tracked = self._tracked_provider = TrackedProvider(
+                provider, self._tracked_tasks, None if tracked is None else tracked.sessions
+            )
+        return tracked
 
     @property
     def is_on(self) -> bool:
@@ -466,6 +794,21 @@ class NanitCameraEntity(NanitEntity, Camera):
         else:
             self._invalidate_stream_if_expired()
         self._update_local_accepting()
+        if prev_on is False and cur_on and (self._cloud_webrtc or self._rotated):
+            # The sleep dropped the source, and a refresh while asleep found
+            # none and took the provider off. Pick it and register it again. A
+            # rotated camera needs the pick for its local route.
+            # go2rtc's viewers are told then, since it can wait up to a minute
+            # before it tries a camera that slept for long again. On the local
+            # route starting over doesn't always shorten that: if a Preload or
+            # another view still reads the stream, a new view joins its old
+            # connection and waits with it.
+            if self._tracked_provider is not None:
+                for session in self._tracked_provider.sessions.values():
+                    session.woken = True
+            self._registered_route = self._settled_route = None
+            self._rebind_requests += 1
+            self._ensure_route_task()
 
         if (
             conn_state is ConnectionState.CONNECTED
@@ -477,7 +820,12 @@ class NanitCameraEntity(NanitEntity, Camera):
             # a cloud push even outlived an HA restart. aionanit's reconnect
             # handler does not re-send PUT_STREAMING, so resume the push now
             # and watched streams recover well inside HA's 30s demux timeout.
-            self._handle_stream_keepalive()
+            if self._renewal_overdue() and not self._rebind_due:
+                # Kept for go2rtc while the camera was away. Still a retry, so
+                # it doesn't reconnect again.
+                self._refresh_or_expire_stream_source("reconnect")
+            else:
+                self._handle_stream_keepalive()
 
         super()._handle_coordinator_update()
 
@@ -514,9 +862,14 @@ class NanitCameraEntity(NanitEntity, Camera):
         camera's push away from the replacement entity's stream.
         """
         self._removed = True
+        self._rebind_due = False
         if self._camera_sleepers is not None:
             # The power switch sets sleep on the camera directly again.
             self._camera_sleepers.pop(self._camera.uid, None)
+        if self._cloud_webrtc:
+            # First, since a register still running can start a cloud push,
+            # which the steps below then stop and forget.
+            await self._async_drop_webrtc_provider()
         self._invalidate_stream("entity removal")
         if self._local is not None:
             self._local.channel.start_callback = None
@@ -692,6 +1045,10 @@ class NanitCameraEntity(NanitEntity, Camera):
                 if self._webrtc_provider is not None:
                     self._detach(self._webrtc_provider)
                     self._webrtc_provider = None
+                rebound, self._rebound_provider = self._rebound_provider, None
+                if rebound is not None and not any(p is rebound for p in self._detached_providers):
+                    # Registered again while core still awaited its unregister.
+                    self._detach(rebound)
                 native = self._native_provider
                 if native is not None and not any(p is native for p in self._detached_providers):
                     # A refresh while core awaited its unregister attaches it
@@ -723,6 +1080,11 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def async_reset_stream(self) -> None:
         """Reset HA's cached Nanit stream so the next viewer gets a fresh RTMPS URL."""
         await self._async_invalidate_stream("frontend recovery request")
+        task = self._route_refresh_task
+        if self._go2rtc_plays_cloud() and task is not None and not task.done():
+            # The card opens its new player as soon as this returns, and an
+            # unregister still to come would make that one start over.
+            await asyncio.wait((task,), timeout=_PROVIDER_REFRESH_WAIT)
 
     async def _async_invalidate_stream(self, reason: str) -> None:
         """Discard the cached stream, then stop it.
@@ -739,6 +1101,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._stream_source_started_at = 0.0
         self._cancel_stream_timers()
         self._close_local_subscribers()
+        self._restart_cloud_webrtc()
         if old_stream is not None:
             await self._stop_discarded_stream(old_stream)
 
@@ -798,9 +1161,17 @@ class NanitCameraEntity(NanitEntity, Camera):
         except Exception:
             _LOGGER.debug("Failed to stop discarded Nanit stream", exc_info=True)
 
+    def _renewal_overdue(self) -> bool:
+        """Return whether a source past its age waits for a renewal retry."""
+        return (
+            self._stream_source_started_at != 0.0
+            and self._renewal_retry_at > self._stream_source_started_at
+            and time.monotonic() - self._stream_source_started_at >= _STREAM_SOURCE_MAX_AGE
+        )
+
     def _invalidate_stream_if_expired(self) -> None:
         """Renew or release the source shortly before its RTMPS token expires."""
-        if self._stream_source_started_at == 0.0:
+        if self._stream_source_started_at == 0.0 or time.monotonic() < self._renewal_retry_at:
             return
 
         stream_age = time.monotonic() - self._stream_source_started_at
@@ -818,6 +1189,10 @@ class NanitCameraEntity(NanitEntity, Camera):
             super().close_webrtc_session(session_id)
         except KeyError:
             _LOGGER.debug("WebRTC session %s was already closed", session_id)
+        tracked = self._tracked_provider
+        if tracked is not None and session_id in tracked.sessions:
+            # Core doesn't pass it on while the camera has no provider.
+            tracked.async_close_session(session_id)
         for provider in self._session_providers:
             if provider is self._webrtc_provider:
                 continue
@@ -854,10 +1229,66 @@ class NanitCameraEntity(NanitEntity, Camera):
         ``stream`` integration is missing), the only way to tell that apart
         from a failed stream is the absence of this line.
         """
+        source = await self._async_stream_source()
+        if source is None:
+            return None
+        local = self._local is not None and source == self._local.flv_url()
+        # Also asks what Home Assistant itself is about to read.
+        if not local and (
+            self._must_not_get_cloud()
+            or (
+                asyncio.current_task() in self._tracked_tasks
+                and await async_go2rtc_rotates(self.hass, self)
+            )
+        ):
+            _LOGGER.debug("No cloud stream for go2rtc from camera %s any more", self._camera.uid)
+            return None
+        tracked = self._tracked_provider
+        if tracked is not None:
+            noted = tracked.async_note_source("local" if local else "cloud", source)
+            if noted and self._cached_stream_source is not None:
+                # It can have been replaced while the camera was asked.
+                self._tell_viewers_of_a_new_source()
+            elif noted and not local and self.is_on and not self._removed:
+                # Or dropped, by an expiry that saw nobody watching yet. Its
+                # renewal is still due, so that comes soon.
+                self._cache_cloud_source(source)
+                self._schedule_renewal_retry(_RENEWAL_RETRY_DELAY)
+        return source
+
+    def _must_not_get_cloud(self) -> bool:
+        """Return whether the current task is a provider's that may not have the cloud URL.
+
+        A call to a provider can read the source only after its REST calls, a
+        trial or the camera's answer, by when a fallback may have moved the
+        route to cloud, or the camera may have been rotated. _local_only_tasks
+        covers every call to a provider that may never have the cloud URL,
+        which panics go2rtc before 1.10.0, and _tracked_tasks those to a go2rtc
+        that may have it unless the camera is rotated. _local_register_task
+        covers a refresh for the local route on any setup: the pick, and the
+        register of a go2rtc that may have it, which is registered again for
+        cloud anyway. Only those tasks are refused, so HLS and every other
+        caller still get the cloud.
+        """
+        task = asyncio.current_task()
+        return (
+            task in self._local_only_tasks
+            or (task in self._tracked_tasks and not self._cloud_webrtc)
+            or (self._local_register_task is not None and task is self._local_register_task)
+        )
+
+    async def _async_stream_source(self) -> str | None:
+        """Return the source for stream_source(), which says who is given it."""
         _LOGGER.debug("Stream source requested for camera %s", self._camera.uid)
         if not self.is_on:
             _LOGGER.debug("Camera %s is powered off — no stream source", self._camera.uid)
             return None
+        if self._provider_pick_task is not None and (
+            asyncio.current_task() is self._provider_pick_task
+        ):
+            # Home Assistant only wants to know the scheme. Nobody watches yet,
+            # so the camera is not asked to push.
+            return self._local_stream_source() or _CLOUD_PICK_SOURCE
 
         # Within this wait a trial's outcome decides the URL, and a cloud request
         # can't take the camera's push back from it.
@@ -868,17 +1299,14 @@ class NanitCameraEntity(NanitEntity, Camera):
             return None
         if (url := self._local_stream_source()) is not None:
             return url
-        # go2rtc's register with preload on reads the source only after its
-        # REST calls, by when a fallback may have moved the route to cloud.
-        # The refresh detaches the provider afterwards, but go2rtc would
-        # already have the cloud stream it panics on. Only the registering
-        # task is refused, so HLS and every other caller still get the cloud.
-        if self._local_register_task is not None and (
-            asyncio.current_task() is self._local_register_task
-        ):
+        if self._must_not_get_cloud():
             _LOGGER.debug("No local stream for camera %s to give go2rtc", self._camera.uid)
             return None
 
+        # A register's start is a background send, so it must not reconnect.
+        registering = self._register_task is not None and (
+            asyncio.current_task() is self._register_task
+        )
         source = self._cached_stream_source
         source_age = time.monotonic() - self._stream_source_started_at
         if (
@@ -890,14 +1318,24 @@ class NanitCameraEntity(NanitEntity, Camera):
                 source = await self._camera.async_get_stream_rtmps_url()
             except Exception:
                 _LOGGER.warning("Failed to build RTMPS stream URL", exc_info=True)
+                self._handle_failed_start(registering)
                 return None
 
-            if not await self._async_start_streaming_safe(source):
+            if not await self._async_start_streaming_safe(
+                source, reconnect_on_failure=not registering
+            ):
+                self._handle_failed_start(registering)
                 return None
             if self._local_reclaimed_stream(after_put=True):
                 return self._local_stream_source()
 
+            replaced = self._cached_stream_source
             self._cache_cloud_source(source)
+            if replaced not in (None, source) and self._go2rtc_plays_cloud() and not registering:
+                # The renewal is overdue, and a go2rtc Preload would stay on
+                # the old source.
+                self._rebind_due = True
+                self._schedule_stream_keepalive_timer(_REPLACED_SOURCE_DELAY)
             return source
 
         # Cached URL is still valid — re-send PUT_STREAMING with the same URL
@@ -908,20 +1346,38 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._camera.uid,
             source_age,
         )
-        if not await self._async_start_streaming_safe(source):
+        if not await self._async_start_streaming_safe(source, reconnect_on_failure=not registering):
+            self._handle_failed_start(registering)
             return None
         if self._local_reclaimed_stream(after_put=True):
             return self._local_stream_source()
-        # PUT_STREAMING just went out — restart the keepalive countdown.
-        self._schedule_stream_keepalive_timer()
+        # PUT_STREAMING just went out — restart the keepalive countdown, unless
+        # the next one is brought forward to register go2rtc again.
+        if not self._rebind_due or self._cancel_stream_keepalive_timer is None:
+            self._schedule_stream_keepalive_timer()
         return source
 
+    @callback
+    def _handle_failed_start(self, registering: bool) -> None:
+        """Have go2rtc registered again later after its register got no source.
+
+        A Preload or a viewer already playing needs it. Any other reader sees
+        the failure and asks again by itself.
+        """
+        if registering and self._cloud_webrtc:
+            self._plan_rebind()
+
     def _cache_cloud_source(self, source: str) -> None:
-        """Keep ``source`` as the cloud URL, with its renewal and keepalive timers."""
+        """Keep ``source`` as the cloud URL, with its renewal and keepalive timers.
+
+        WebRTC viewers on another URL are told to start over with this one.
+        """
         self._cached_stream_source = source
         self._stream_source_started_at = time.monotonic()
+        self._renewal_retry_at = 0.0
         self._schedule_stream_expiry_timer()
         self._schedule_stream_keepalive_timer()
+        self._tell_viewers_of_a_new_source()
 
     @property
     def _sleep_requested(self) -> bool:
@@ -964,7 +1420,7 @@ class NanitCameraEntity(NanitEntity, Camera):
             self._handle_stream_expiry,
         )
 
-    def _schedule_stream_keepalive_timer(self) -> None:
+    def _schedule_stream_keepalive_timer(self, delay: float = _STREAM_KEEPALIVE_INTERVAL) -> None:
         """Schedule the next PUT_STREAMING keepalive for the cached source."""
         if self._cancel_stream_keepalive_timer is not None:
             self._cancel_stream_keepalive_timer()
@@ -983,7 +1439,7 @@ class NanitCameraEntity(NanitEntity, Camera):
 
         self._cancel_stream_keepalive_timer = async_call_later(
             hass,
-            _STREAM_KEEPALIVE_INTERVAL,
+            delay,
             self._handle_stream_keepalive,
         )
 
@@ -996,7 +1452,9 @@ class NanitCameraEntity(NanitEntity, Camera):
         continuously watched stream starves at that mark, trips HA's 30s
         demux timeout ("Immediate exit requested"), and drops frames until
         frontend recovery re-requests the stream. Only streams with active
-        consumers are kept alive — an idle camera is left to lapse.
+        consumers are kept alive — an idle camera is left to lapse. WebRTC
+        viewers don't show on the HLS stream, so they are counted on their own,
+        and go2rtc is asked about a Preload.
 
         Also invoked directly on reconnect transitions to resume the push
         immediately; the pending timer is cancelled so it cannot double up.
@@ -1016,21 +1474,64 @@ class NanitCameraEntity(NanitEntity, Camera):
         # outlived a local miss still needs its keepalive.
         if self._local is not None and self._local.channel.consumer_count:
             self._handle_local_keepalive()
+        # Before a register below, which clears the route until it is done. One
+        # that fails early asks the camera for nothing, and a viewer needs it.
+        on_cloud = self._go2rtc_on_cloud()
+        # While asleep it stays due: at the wake core may only register, which
+        # leaves a Preload that go2rtc still has on its old source. There may be
+        # no timer until then. The wake drops the source, and that plans one
+        # (see _cancel_stream_timers).
+        if self._rebind_due and self.is_on and self._control_connected():
+            self._rebind_due = False
+            if self._go2rtc_plays_cloud():
+                self._request_rebind()
         source = self._cached_stream_source
         if source is None:
             return
         stream = self.stream
+        hls = stream is not None and bool(stream.outputs())
         if (
             self.is_on
-            and stream is not None
-            and stream.outputs()
+            and (hls or on_cloud)
             and (self._stream_keepalive_task is None or self._stream_keepalive_task.done())
         ):
             self._stream_keepalive_task = self.hass.async_create_task(
-                self._async_start_streaming_safe(source, reconnect_on_failure=False),
+                self._async_start_streaming_safe(source, reconnect_on_failure=False)
+                if hls
+                else self._async_webrtc_keepalive(source),
                 name=f"nanit_stream_keepalive_{self._camera.uid}",
             )
         self._schedule_stream_keepalive_timer()
+
+    def _go2rtc_on_cloud(self) -> bool:
+        """Return whether go2rtc may be playing the cloud stream."""
+        return self._go2rtc_plays_cloud() and self._registered_route == "cloud"
+
+    def _control_connected(self) -> bool:
+        """Return whether the camera can be asked for anything right now."""
+        data = self.coordinator.data
+        return data is None or data.connection.state is ConnectionState.CONNECTED
+
+    async def _async_webrtc_watched(self) -> bool | None:
+        """Return whether a WebRTC viewer or a go2rtc Preload uses the cloud stream.
+
+        go2rtc can leave viewers out, so ours are counted first. None if there
+        are none and go2rtc doesn't say.
+        """
+        return bool(self._cloud_viewers()) or await async_go2rtc_watched(self.hass, self)
+
+    async def _async_webrtc_keepalive(self, source: str) -> bool:
+        """Keep the cloud push going if go2rtc has viewers."""
+        if not self._control_connected():
+            # The CONNECTED transition calls the keepalive again. A Preload
+            # counts as a viewer for as long as the camera is unreachable.
+            return False
+        if not await self._async_webrtc_watched():
+            return False
+        if self._cached_stream_source != source or not self.is_on:
+            # Renewed, moved to local or put to sleep while go2rtc was asked.
+            return False
+        return await self._async_start_streaming_safe(source, reconnect_on_failure=False)
 
     @callback
     def _handle_stream_expiry(self, _now: object = None) -> None:
@@ -1046,13 +1547,18 @@ class NanitCameraEntity(NanitEntity, Camera):
 
     @callback
     def _cancel_stream_timers(self) -> None:
-        """Cancel the expiry and keepalive timers for the cached source."""
+        """Cancel the expiry and keepalive timers for the cached source.
+
+        A keepalive is still planned while go2rtc has to register again.
+        """
         if self._cancel_stream_expiry_timer is not None:
             self._cancel_stream_expiry_timer()
             self._cancel_stream_expiry_timer = None
         if self._cancel_stream_keepalive_timer is not None:
             self._cancel_stream_keepalive_timer()
             self._cancel_stream_keepalive_timer = None
+        if self._rebind_due:
+            self._plan_rebind()
 
     @callback
     def _refresh_or_expire_stream_source(self, reason: str) -> None:
@@ -1073,30 +1579,53 @@ class NanitCameraEntity(NanitEntity, Camera):
 
         A stream with active consumers is rotated in place via
         Stream.update_source() — stopping it would blank every open card
-        mid-viewing and set off the frontend recovery cascade. Without
-        consumers the stream and cache are discarded so the next viewer
-        starts fresh.
+        mid-viewing and set off the frontend recovery cascade. WebRTC viewers
+        can't be rotated. If the URL is new, which it is once per Nanit token
+        (about 3 hours), they are told to start over and go2rtc is registered
+        again for a Preload. Without consumers the stream and cache are
+        discarded so the next viewer starts fresh.
         """
+        old_source, started_at = self._cached_stream_source, self._stream_source_started_at
+        watched: bool | None = False
+        if self.is_on and self._go2rtc_on_cloud():
+            watched = await self._async_webrtc_watched()
+        if (self._cached_stream_source, self._stream_source_started_at) != (old_source, started_at):
+            # Renewed for a new viewer, or dropped, while go2rtc was asked.
+            return
         stream = self.stream
         if self._local_reclaimed_stream():
             return
-        if self.is_on and stream is not None and stream.outputs():
+        hls = stream is not None and bool(stream.outputs())
+        if self.is_on and watched is None and not hls:
+            # Dropping the source would leave viewers there may be without a
+            # keepalive, and renewing it would start a camera nobody may watch.
+            self._schedule_renewal_retry(_RENEWAL_RETRY_DELAY)
+            return
+        # With the source renewed for HLS anyway, moving nobody costs nothing.
+        webrtc = watched is not False
+        if self.is_on and webrtc and not hls and not self._control_connected():
+            self._schedule_renewal_retry(_STREAM_KEEPALIVE_INTERVAL)
+            return
+        if self.is_on and (hls or webrtc):
+            # A retry is a background send, so it must not reconnect (see
+            # _async_start_streaming_safe).
+            first_try = self._renewal_retry_at < started_at
             try:
                 source = await self._camera.async_get_stream_rtmps_url()
             except Exception:
                 # Leave the running stream alone — playing until the token
                 # actually dies beats killing it because renewal failed.
                 _LOGGER.warning("Failed to renew RTMPS stream URL", exc_info=True)
-                if self.stream is stream:
-                    self._expire_stream_source()
+                self._handle_failed_renewal(stream, old_source, webrtc=webrtc)
                 return
-            if not await self._async_start_streaming_safe(source):
-                if self.stream is stream:
-                    self._expire_stream_source()
+            if not await self._async_start_streaming_safe(source, reconnect_on_failure=first_try):
+                self._handle_failed_renewal(stream, old_source, webrtc=webrtc)
                 return
             # A stream discarded meanwhile would take the switch as a restart,
             # and the source and timers are a newer stream's by now.
-            if self._local_reclaimed_stream(after_put=True) or self.stream is not stream:
+            if self._local_reclaimed_stream(after_put=True) or (
+                self.stream is not stream and not webrtc
+            ):
                 return
             _LOGGER.debug(
                 "Rotating RTMPS source in place for camera %s after %s",
@@ -1104,11 +1633,52 @@ class NanitCameraEntity(NanitEntity, Camera):
                 reason,
             )
             self._cache_cloud_source(source)
-            self._switch_stream_source(stream, source)
+            if stream is not None and self.stream is stream:
+                if hls or stream.outputs():
+                    self._switch_stream_source(stream, source)
+                else:
+                    # It would hand its next viewer the old URL.
+                    self._drop_idle_stream(stream)
+            if webrtc and source != old_source:
+                # After the cache holds the new URL, so that is what a Preload
+                # gets.
+                self._request_rebind()
             return
 
         # No active consumers — discard so the next viewer starts fresh.
         self._invalidate_stream(reason)
+
+    @callback
+    def _handle_failed_renewal(
+        self, stream: Stream | None, old_source: str | None, *, webrtc: bool
+    ) -> None:
+        """Drop the source for the next viewer to renew, or keep it to try again.
+
+        A go2rtc Preload never asks for a source again by itself, and without
+        one nothing keeps the camera pushing, so for go2rtc it is tried again.
+        """
+        if not webrtc:
+            if self.stream is stream:
+                self._expire_stream_source()
+        elif old_source is not None and self._cached_stream_source == old_source:
+            self._schedule_renewal_retry(_STREAM_KEEPALIVE_INTERVAL)
+
+    def _schedule_renewal_retry(self, delay: float) -> None:
+        """Try the renewal again after ``delay``, and not on every camera update until then."""
+        if self._shutting_down:
+            return
+        self._renewal_retry_at = time.monotonic() + delay
+        self._schedule_stream_expiry_timer(delay)
+
+    @callback
+    def _drop_idle_stream(self, stream: Stream) -> None:
+        """Discard an HLS stream nobody reads, leaving the cached source alone."""
+        self.stream = None
+        if (hass := getattr(self, "hass", None)) is not None:
+            hass.create_task(
+                self._stop_discarded_stream(stream),
+                name=f"nanit_stop_discarded_stream_{self._camera.uid}",
+            )
 
     async def _async_start_streaming_safe(
         self,
@@ -1574,10 +2144,16 @@ class NanitCameraEntity(NanitEntity, Camera):
             return
         local.start_cooldown(reason, count_miss=count_miss)
         local.channel.accepting = False
-        # Published at once, with WebRTC taken off first, so before the HLS
-        # stream below has moved. A card remount before the move is fine: it
-        # joins the same stream, whose playlist waits for the cloud segments.
+        # Published at once with WebRTC taken off first, or just before
+        # go2rtc's viewers are told if it plays the cloud stream. That can be
+        # before the HLS stream below has moved. A card remount before the move
+        # is fine: it joins the same stream, whose playlist waits for the cloud
+        # segments.
         self._write_route_state()
+        if self._cached_stream_source is None and self._cloud_viewers():
+            # Dropped by a reset while the last cooldown had run out by the
+            # clock, so nothing read it again and no keepalive is due.
+            self._restart_cloud_webrtc()
         self._schedule_local_cooldown_end(max(0.0, local.cooldown_until - time.monotonic()))
         stream = self.stream
         hass = getattr(self, "hass", None)
@@ -1624,8 +2200,9 @@ class NanitCameraEntity(NanitEntity, Camera):
     async def _async_move_hls_to_cloud(self) -> None:
         """Point a running HLS stream at the cloud URL.
 
-        Cloud views get no WebRTC (_write_route_state takes the provider off
-        first), so the HLS stream is the only player to move.
+        WebRTC viewers are moved by the provider refresh that the route change
+        started, or lost WebRTC with it, so the HLS stream is the only player
+        to move here.
         """
         stream = self.stream
         if stream is None or self._local_reclaimed_stream():
@@ -1667,19 +2244,26 @@ class NanitCameraEntity(NanitEntity, Camera):
     def _write_route_state(self) -> None:
         """Publish stream_route once the entity is in Home Assistant.
 
-        A changed route refreshes the WebRTC provider first, and the state is
-        written when that is done.
+        A changed route refreshes the WebRTC provider first, and the refresh
+        writes the state.
         """
         if getattr(self, "hass", None) is None or not self.entity_id or not self.platform:
             return
         route = self._stream_route()
+        if self._cloud_webrtc and route != self._seen_route:
+            # A register under way may have read the source of the other route,
+            # also when the route is back by the time it ends.
+            self._seen_route = route
+            self._rebind_requests += 1
         if route == "cloud":
-            # WebRTC is gone before anyone sees the cloud route.
+            # WebRTC is gone before anyone sees the cloud route. If go2rtc can
+            # play it, the route task publishes it and then tells the viewers.
             self._detach_provider_for_cloud()
-            self._published_route = "cloud"
+            if not self._go2rtc_plays_cloud():
+                self._published_route = "cloud"
         if route == self._published_route:
             self.async_write_ha_state()
-        if self._detached_providers or not self._route_settled(route):
+        if self._detached_providers or self._go2rtc_plays_cloud() or not self._route_settled(route):
             self._ensure_route_task()
 
     @callback
@@ -1697,15 +2281,28 @@ class NanitCameraEntity(NanitEntity, Camera):
             while not self._removed:
                 await self._async_unregister_detached()
                 if self._route_settled(self._stream_route()):
+                    # A cooldown can run out by the clock before its timer
+                    # fires, and a view opened then is on a route that was
+                    # never moved to. A camera asleep refuses new offers, so
+                    # its viewers are told when it wakes. A rotated camera's
+                    # are told only here then, since its refresh tells nobody.
+                    if self.is_on and (self._go2rtc_plays_cloud() or self._rotated):
+                        self._tell_moved_viewers(unregistered=False)
                     return
                 await self.async_refresh_providers()
         except Exception:
-            # Fails safe, with no provider. The next route change tries again,
-            # so a camera that stays local keeps HLS only until then.
+            # Fails safe, with no provider or one that plays both routes. The
+            # next route change tries again, so a camera that stays local keeps
+            # HLS only until then.
             _LOGGER.exception("Error updating the WebRTC provider for %s", self.entity_id)
 
     def _route_settled(self, route: str) -> bool:
-        """Whether the provider was last picked for ``route`` and it is published."""
+        """Whether the provider was last picked for ``route`` and it is published.
+
+        A go2rtc kept across routes also has to be registered for this one.
+        """
+        if self._go2rtc_plays_cloud() and self._registered_route != route:
+            return False
         return route == self._settled_route == self._published_route
 
     @callback
@@ -1734,9 +2331,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         to stop pushing to the cloud URL. A watched HLS stream is switched
         in place to the local URL. The cached cloud URL and its timers are
         dropped so nothing later moves the push back. The Nanit card remounts
-        its player when the route turns local. Cloud views use HLS (see
-        _async_get_supported_webrtc_provider), so no WebRTC viewer is pulling
-        the cloud URL here.
+        its player when the route turns local. WebRTC viewers on the cloud
+        URL are moved by the provider refresh _write_route_state starts.
         """
         if self._cancel_local_cooldown_timer is not None:
             # Also reached early, from the repair's retry or the pause end.
@@ -1786,20 +2382,15 @@ class NanitCameraEntity(NanitEntity, Camera):
         else:
             # Drop only the idle HLS stream: local readers are already on
             # the URL we're switching to and keep the shared keepalive.
-            self.stream = None
-            if (hass := getattr(self, "hass", None)) is not None:
-                hass.create_task(
-                    self._stop_discarded_stream(stream),
-                    name=f"nanit_stop_discarded_stream_{self._camera.uid}",
-                )
+            self._drop_idle_stream(stream)
 
     def _cloud_stream_watched(self) -> bool:
         """Return True when someone may be watching the cloud stream.
 
-        HLS viewers show as outputs of a stream not on the local URL. Cloud
-        views get no WebRTC, but HomeKit and other stream_source() readers
-        pull the cloud URL directly and can't be counted, so a live cloud push
-        of ours stands in for them.
+        HLS viewers show as outputs of a stream not on the local URL. go2rtc's
+        WebRTC viewers, HomeKit and other stream_source() readers pull the
+        cloud URL directly and aren't counted here, so a live cloud push of
+        ours stands in for them.
         """
         if not self.is_on or self._local is None:
             return False
@@ -1826,7 +2417,8 @@ class NanitCameraEntity(NanitEntity, Camera):
         self._update_local_accepting()
         # The route is cloud again for the trial, so WebRTC goes first, as on
         # any move to cloud. A provider registered while the cooldown had
-        # lapsed (a host suspend) would otherwise be offered the cloud URL.
+        # lapsed (a host suspend) would otherwise be offered the cloud URL. A
+        # go2rtc that plays the cloud stream stays, registered for it again.
         self._write_route_state()
         # Ends the hold if the trial gives up without an outcome (the relay
         # reconnecting), and is replaced by a miss's own cooldown.
@@ -2310,6 +2902,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         async with self._power_lock:
             self._cancel_stream_still()
             self._invalidate_stream()
+            self._restart_cloud_webrtc()
             await self._camera.async_set_settings(sleep_mode=False)
 
     async def async_turn_off(self) -> None:
@@ -2322,6 +2915,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         # cloud push's release, or any request sent before the camera reports
         # itself asleep (#277).
         self._turn_offs += 1
+        done = False
         try:
             if self._local is not None:
                 self._local.channel.accepting = False
@@ -2335,11 +2929,19 @@ class NanitCameraEntity(NanitEntity, Camera):
                 except Exception:
                     _LOGGER.debug("Failed to stop streaming before sleep", exc_info=True)
                 await self._camera.async_set_settings(sleep_mode=True)
+                done = True
         finally:
             # Asleep now, or still awake if this failed or was cancelled: the
             # camera's own state decides again once no turn_off waits.
             self._turn_offs -= 1
             self._update_local_accepting()
+            if not done and not self._sleep_requested:
+                # The source was dropped above, and viewers may still be there.
+                self._restart_cloud_webrtc()
+
+
+def _is_go2rtc(provider: object) -> bool:
+    return getattr(provider, "domain", None) == GO2RTC_DOMAIN
 
 
 class _CameraAsleepError(Exception):

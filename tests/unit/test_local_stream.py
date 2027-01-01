@@ -140,6 +140,7 @@ def _cancel_entity_timers() -> Any:
     yield
     while _ENTITIES:
         entity = _ENTITIES.pop()
+        entity._rebind_due = False
         entity._cancel_stream_timers()
         entity._cancel_local_idle_stop()
         if entity._cancel_local_cooldown_timer is not None:
@@ -3687,7 +3688,8 @@ async def test_a_removed_entity_is_not_written_on_a_pause(hass: HomeAssistant) -
 
 
 # ----------------------------------------------------------------------
-# WebRTC only on the local route (go2rtc panics on the cloud stream)
+# WebRTC only on the local route (go2rtc before 1.10.0 panics on the cloud
+# stream; test_cloud_webrtc.py has the newer ones)
 # ----------------------------------------------------------------------
 
 
@@ -3738,7 +3740,8 @@ async def test_cloud_route_offers_no_webrtc_provider(hass: HomeAssistant) -> Non
     assert await entity._async_get_supported_webrtc_provider(fn) is None
     fn.assert_not_awaited()
     entity._provider_route = "local"
-    assert await entity._async_get_supported_webrtc_provider(fn) is provider
+    offered = await entity._async_get_supported_webrtc_provider(fn)
+    assert offered.provider is provider
     fn.assert_awaited_once_with(hass, entity)
 
 
@@ -3963,7 +3966,7 @@ async def test_a_register_on_the_local_route_is_handed_the_local_url(
         await entity.async_refresh_providers()
         await hass.async_block_till_done()
     assert sources == [FLV_URL, FLV_URL]
-    assert entity._webrtc_provider is provider
+    assert entity._webrtc_provider.provider is provider
     assert entity._local_register_task is None
 
 
@@ -4148,7 +4151,7 @@ async def test_a_provider_found_later_on_local_is_written(hass: HomeAssistant) -
     with _offers(provider), patch.object(NanitCameraEntity, "async_write_ha_state") as write:
         # go2rtc loading after the camera: core refreshes, the route is unchanged.
         await entity.async_refresh_providers()
-    assert entity._webrtc_provider is provider
+    assert entity._webrtc_provider.provider is provider
     write.assert_called_once()
 
 

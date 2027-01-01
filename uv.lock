@@ -1212,6 +1212,22 @@ wheels = [
 ]
 
 [[package]]
+name = "go2rtc-client"
+version = "0.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "aiohttp" },
+    { name = "awesomeversion" },
+    { name = "mashumaro" },
+    { name = "orjson" },
+    { name = "webrtc-models" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/89/80/8984b66ef28c034d015feecab3a13d588924781c182714e1b6f3d0951b12/go2rtc_client-0.4.0.tar.gz", hash = "sha256:9eff2630f8c9953a56d1aa8eb1eceb71d60c61c631aaadc3f8dc122831217858", size = 13426, upload-time = "2025-12-19T21:11:52.994Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/90/3a/f7229ca552b6ca5c017ec88cc2fe0454daad0df1e07e50e5ac6217c427f4/go2rtc_client-0.4.0-py3-none-any.whl", hash = "sha256:2e3c95f45e7b3e6b1d3af3ad9248d1b58884c01baa68b28c3f8b2d8d961e3908", size = 13526, upload-time = "2025-12-19T21:11:51.926Z" },
+]
+
+[[package]]
 name = "greenlet"
 version = "3.5.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1343,6 +1359,7 @@ source = { virtual = "." }
 dev = [
     { name = "aionanit" },
     { name = "av" },
+    { name = "go2rtc-client" },
     { name = "ha-ffmpeg" },
     { name = "homeassistant" },
     { name = "mypy" },
@@ -1367,6 +1384,7 @@ workflow-lint = [
 dev = [
     { name = "aionanit", editable = "packages/aionanit" },
     { name = "av", specifier = ">=19.1.0,<19.2" },
+    { name = "go2rtc-client", specifier = "==0.4.0" },
     { name = "ha-ffmpeg", specifier = "==3.2.2" },
     { name = "homeassistant", specifier = ">=2026.10.4,<2026.11" },
     { name = "mypy", specifier = ">=2.4.1,<3" },

@@ -1570,23 +1570,15 @@ class SoundLightTransport:
                     _LOGGER.debug("Settings[%s] sound: %s", source, track)
         if settings.HasField("color"):
             color = settings.color
-            if color.HasField("noColor"):
-                device_state["no_color"] = color.noColor
-            elif color.HasField("hue") or color.HasField("saturation"):
-                # hue/saturation without an explicit noColor implies color mode.
-                device_state["no_color"] = False
-            if color.HasField("hue"):
+            device_state["no_color"] = color.noColor
+            # The machine leaves out color fields that are 0, so a missing hue
+            # is red and a missing saturation is white. noColor true (the app's
+            # "Light off") says nothing about the stored color.
+            if not color.noColor:
                 hue = _unit_float(color.hue)
-                if hue is not None:
-                    device_state["hue"] = hue
-            elif color.HasField("saturation") and _unit_float(color.saturation) is not None:
-                # The machine leaves hue out when it is 0 (red), the same way
-                # it leaves out a default-false isCharging. A color that
-                # carries saturation but no hue is therefore red.
-                device_state["hue"] = 0.0
-            if color.HasField("saturation"):
                 saturation = _unit_float(color.saturation)
-                if saturation is not None:
+                if hue is not None and saturation is not None:
+                    device_state["hue"] = hue
                     device_state["saturation"] = saturation
         # A frame without color deliberately leaves existing color state alone.
 

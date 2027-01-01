@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 import aiohttp
 import pytest
 
+from aionanit import camera as camera_module
 from aionanit.auth import TokenManager
 from aionanit.camera import NanitCamera
 from aionanit.exceptions import (
@@ -420,7 +421,8 @@ class TestViewerCandidates:
         # No candidate; the close is in case the camera took the session.
         assert fake.commands() == ["session_description", "close"]
 
-    async def test_candidate_send_does_not_reconnect(self) -> None:
+    async def test_candidate_send_does_not_reconnect(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(camera_module, "_WEBRTC_SEND_TIMEOUT", 0.05)
         fake = FakeCamera()
         _, on_event = _collector()
         await fake.cam.async_webrtc_offer(SID, OFFER, on_event)
@@ -444,7 +446,8 @@ class TestClose:
         assert fake.sent[1].webrtc.close.session_id == SID
         assert fake.cam._webrtc_sessions == {}
 
-    async def test_close_errors_are_swallowed(self) -> None:
+    async def test_close_errors_are_swallowed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(camera_module, "_WEBRTC_SEND_TIMEOUT", 0.05)
         fake = FakeCamera()
         _, on_event = _collector()
         await fake.cam.async_webrtc_offer(SID, OFFER, on_event)

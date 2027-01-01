@@ -19,7 +19,7 @@ from aionanit.exceptions import (
     NanitConnectionError,
     NanitTransportError,
 )
-from aionanit.models import TransportKind
+from aionanit.models import ConnectionState, TransportKind
 from aionanit.rest import NanitRestClient
 
 
@@ -546,3 +546,55 @@ async def test_stop_fails_pending_send_with_camera_unavailable() -> None:
     with pytest.raises(NanitCameraUnavailable, match="stopped"):
         await asyncio.wait_for(send, timeout=1.0)
     assert camera._pending.pending_count == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_wakes_waiting_send_and_fails_it_without_reconnecting() -> None:
+    """A send waiting for the connection must wake on async_stop and fail.
+
+    It must not go on to reconnect the stopped camera.
+    """
+    camera, _ = _make_camera()
+
+    camera._transport = MagicMock()
+    camera._transport.connected = False
+    camera._transport.idle_seconds = 0.0
+    camera._transport.async_send = AsyncMock()
+    camera._transport.async_close = AsyncMock()
+    camera._async_reconnect = AsyncMock()
+    camera._connected_event.clear()
+
+    send = asyncio.create_task(
+        camera._send_request(
+            RequestType.GET_STATUS,
+            timeout=5.0,
+            get_status=GetStatus(all=True),
+        )
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not send.done()
+
+    await camera.async_stop()
+
+    with pytest.raises(NanitCameraUnavailable, match="stopped"):
+        await asyncio.wait_for(send, timeout=1.0)
+    camera._async_reconnect.assert_not_awaited()
+    camera._transport.async_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stopped_camera_does_not_reinit_after_reconnect() -> None:
+    """A CONNECTED after a reconnect must not re-initialize a stopped camera."""
+    camera, _ = _make_camera()
+    camera._async_on_reconnected = AsyncMock()
+    camera._stopped = True
+
+    camera._on_connection_change(ConnectionState.RECONNECTING, TransportKind.CLOUD, None)
+    assert camera.state.connection.reconnect_attempts == 1
+
+    camera._on_connection_change(ConnectionState.CONNECTED, TransportKind.CLOUD, None)
+
+    await asyncio.sleep(0.05)
+    camera._async_on_reconnected.assert_not_awaited()
+    assert camera._reconnected_task is None

@@ -839,17 +839,24 @@ export class NanitCard extends LitElement {
             <ha-icon icon="mdi:lightbulb${isOn ? "" : "-outline"}"></ha-icon>
           </button>
           <div class="slider-row">
-            <div class="nanit-slider" style="--slider-pct: ${brightnessPercent}%">
+            <div
+              class="nanit-slider ${isOn ? "" : "disabled"}"
+              style="--slider-pct: ${brightnessPercent}%"
+            >
               <input
                 type="range"
                 min="0"
                 max="100"
                 .value=${String(brightnessPercent)}
+                ?disabled=${!isOn}
                 @input=${(ev: Event) => {
                   const slider = (ev.target as HTMLInputElement).closest(".nanit-slider") as HTMLElement;
                   if (slider) slider.style.setProperty("--slider-pct", `${(ev.target as HTMLInputElement).value}%`);
                 }}
                 @change=${(ev: Event) => {
+                  // Never turn the light on from the slider: a stray touch while it
+                  // is off must not light up the nursery.
+                  if (this.hass.states[entityId]?.state !== "on") return;
                   const val = Number((ev.target as HTMLInputElement).value);
                   if (val === 0) {
                     this.hass.callService("light", "turn_off", {

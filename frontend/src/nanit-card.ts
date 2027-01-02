@@ -856,7 +856,7 @@ export class NanitCard extends LitElement {
                 @change=${(ev: Event) => {
                   // Never turn the light on from the slider: a stray touch while it
                   // is off must not light up the nursery.
-                  if (!isOn) return;
+                  if (this.hass.states[entityId]?.state !== "on") return;
                   const val = Number((ev.target as HTMLInputElement).value);
                   if (val === 0) {
                     this.hass.callService("light", "turn_off", {

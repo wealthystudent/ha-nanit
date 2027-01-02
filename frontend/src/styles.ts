@@ -555,10 +555,6 @@ export const cardStyles = css`
     pointer-events: none;
   }
 
-  .nanit-slider input[type="range"]:disabled {
-    cursor: not-allowed;
-  }
-
   .nanit-slider input[type="range"]:hover {
     box-shadow: 0 0 8px var(--nanit-slider-glow, var(--nanit-amber-glow));
   }

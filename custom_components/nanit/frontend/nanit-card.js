@@ -553,10 +553,6 @@ function t(t,e,i,s){var r,a=arguments.length,n=a<3?e:null===s?s=Object.getOwnPro
     pointer-events: none;
   }
 
-  .nanit-slider input[type="range"]:disabled {
-    cursor: not-allowed;
-  }
-
   .nanit-slider input[type="range"]:hover {
     box-shadow: 0 0 8px var(--nanit-slider-glow, var(--nanit-amber-glow));
   }
@@ -954,7 +950,7 @@ function t(t,e,i,s){var r,a=arguments.length,n=a<3?e:null===s?s=Object.getOwnPro
                 .value=${String(r)}
                 ?disabled=${!i}
                 @input=${t=>{const e=t.target.closest(".nanit-slider");e&&e.style.setProperty("--slider-pct",`${t.target.value}%`)}}
-                @change=${e=>{if(!i)return;const s=Number(e.target.value);0===s?this.hass.callService("light","turn_off",{entity_id:t}):this.hass.callService("light","turn_on",{entity_id:t,brightness:Math.round(s/100*255)})}}
+                @change=${e=>{if("on"!==this.hass.states[t]?.state)return;const i=Number(e.target.value);0===i?this.hass.callService("light","turn_off",{entity_id:t}):this.hass.callService("light","turn_on",{entity_id:t,brightness:Math.round(i/100*255)})}}
               />
             </div>
           </div>

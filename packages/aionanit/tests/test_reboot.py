@@ -164,8 +164,8 @@ async def test_stop_while_waiting_returns_quietly(monkeypatch: pytest.MonkeyPatc
     fake = FakeCamera()
     task = await _waiting(fake, monkeypatch)
 
-    fake.cam._stopped = True
-    fake.cam._pending.cancel_all()
+    fake.cam._transport.async_close = AsyncMock()
+    await fake.cam.async_stop()
     await task
 
     assert len(fake.sent) == 1

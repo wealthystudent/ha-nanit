@@ -303,7 +303,12 @@ class NanitCamera:
         self._cancel_track_lookup()
         self._cancel_reconnected_task()
         self._cancel_inline_reconnect()
-        self._pending.cancel_all()
+        # Fail in-flight requests with the camera's own error, not a bare
+        # CancelledError, so callers can tell a stopped camera apart.
+        self._pending.cancel_all(NanitCameraUnavailable(f"Camera {self._uid} is stopped"))
+        # Wake _send_request callers waiting for a connection; they re-check
+        # _stopped and fail instead of reconnecting.
+        self._connected_event.set()
         self._end_webrtc_sessions("Camera connection stopped")
         for task in self._webrtc_tasks:
             task.cancel()
@@ -607,11 +612,8 @@ class NanitCamera:
                 _DEFAULT_REQUEST_TIMEOUT,
             )
             return
-        except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                raise
-            # async_stop cancels pending requests, and the restart has gone out.
+        except NanitCameraUnavailable:
+            # async_stop fails pending requests, and the restart has gone out.
             _LOGGER.info("Camera %s stopped before it answered the restart", self._uid)
             return
         finally:
@@ -1205,7 +1207,12 @@ class NanitCamera:
         self._notify_subscribers(CameraEventKind.CONNECTION_CHANGE)
 
         # After a successful reconnect, re-initialize the session.
-        if state == ConnectionState.CONNECTED and old_conn.reconnect_attempts > 0:
+        # A stopped camera must not start re-initializing its session.
+        if (
+            state == ConnectionState.CONNECTED
+            and old_conn.reconnect_attempts > 0
+            and not self._stopped
+        ):
             self._cancel_reconnected_task()
             self._reconnected_task = asyncio.get_running_loop().create_task(
                 self._async_on_reconnected()
@@ -1304,6 +1311,9 @@ class NanitCamera:
                 await asyncio.wait_for(self._connected_event.wait(), timeout=15.0)
             except TimeoutError:
                 pass
+            # async_stop wakes these waiters; they must fail, not reconnect.
+            if self._stopped:
+                raise NanitCameraUnavailable(f"Camera {self._uid} is stopped")
 
         for attempt in range(2):
             # Pre-send gate: if the connection has been idle longer than

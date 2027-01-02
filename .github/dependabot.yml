@@ -27,6 +27,11 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    # aionanit's runtime dependencies. Home Assistant pins both, and aionanit
+    # can't be installed if its lower bound is above the pin.
+    ignore:
+      - dependency-name: aiohttp
+      - dependency-name: protobuf
     groups:
       python:
         patterns: ["*"]

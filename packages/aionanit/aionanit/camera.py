@@ -614,15 +614,6 @@ class NanitCamera:
             return
         except NanitCameraUnavailable:
             # async_stop fails pending requests, and the restart has gone out.
-            if not self._stopped:
-                raise
-            _LOGGER.info("Camera %s stopped before it answered the restart", self._uid)
-            return
-        except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                raise
-            # A cancelled pending request, failed the same way as async_stop.
             _LOGGER.info("Camera %s stopped before it answered the restart", self._uid)
             return
         finally:

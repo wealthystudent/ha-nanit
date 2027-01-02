@@ -1130,7 +1130,7 @@ class NanitCameraEntity(NanitEntity, Camera):
         """
         maybe_sent = False
         for attempt in range(1, _STREAM_START_ATTEMPTS + 1):
-            if self._shutting_down or not self.is_on or self._sleep_requested:
+            if self._removed or self._shutting_down or not self.is_on or self._sleep_requested:
                 # Home Assistant is stopping and our pushes were stopped
                 # (#279), or the camera sleeps or is being put to sleep (#277).
                 # Also while the request was prepared or a retry waited.
